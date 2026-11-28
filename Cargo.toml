@@ -82,6 +82,11 @@ name = "micro"
 path = "benches/micro.rs"
 harness = false
 
+[[bench]]
+name = "procon"
+path = "benches/procon.rs"
+harness = false
+
 [profile.release]
 opt-level = 3
 debug = false

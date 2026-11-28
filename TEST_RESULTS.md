@@ -21,8 +21,8 @@ Ortak bayraklar: `MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks"` (`ca
 
 | Hedef | Kapsam | Sonuç |
 |---|---|---|
-| `--lib --no-default-features` | Çekirdek (`class`, `classical`, `stats`, `lib`) | **20/20 PASS** |
-| `--test regressions --features stats` | `realloc_same_class_keeps_live_bytes_exact`, `concurrent_alloc_and_free_same_class`, `all_routed_classes_round_trip` | **3/3 PASS** |
+| `--lib --no-default-features` | Çekirdek (`class`, `classical` + `TRANSFER` sharded cache, `stats`, `lib`) | **20/20 PASS** |
+| `--test regressions --features stats` | `realloc_same_class_keeps_live_bytes_exact`, `concurrent_alloc_and_free_same_class` (`transfer_push`/`transfer_pop` dahil), `all_routed_classes_round_trip` | **3/3 PASS (3.89 s)** |
 | `--lib --no-default-features --features x-slab -- experimental::slab --skip churn_10k` | `x-slab` Miri alt kümesi | **3/3 PASS (2.47 s)** |
 | `--lib --no-default-features --features x-bitmap -- experimental::bitmap --skip churn_10k --skip stress_like` | `x-bitmap` Miri alt kümesi | **6/6 PASS (24.28 s)** |
 | `--lib --no-default-features --features x-arena -- experimental::arena --skip churn_10k` | `x-arena` Miri alt kümesi | **4/4 PASS (14.74 s)** |

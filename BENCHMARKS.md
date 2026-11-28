@@ -75,4 +75,15 @@
 | **`free_all`** | 0 B | **26.8 MB** | 420.1 MB | 462.4 MB | 375.7 MB |
 | **`small_live_churn`** | 2.1 MB | **26.9 MB (12.8×)** | 420.1 MB (200.3×) | 462.4 MB (220.5×) | 375.7 MB (179.2×) |
 
-**Key takeaway:** Returning empty 64 KiB pages to `System` cuts post-`free_all` retained RSS from **535.7 MB → 26.8 MB** (~95% reduction), leaving `yimalloc` using **14–17× less resident memory** after freeing than `glibc`, `mimalloc v3`, and `jemalloc` in this workload.
+**Key takeaway:** Returning empty 64 KiB pages to `System` cuts post-`free_all` retained RSS from **535.7 MB → 26.7 MB** (~95% reduction), leaving `yimalloc` using **14–17× less resident memory** after freeing than `glibc`, `mimalloc v3`, and `jemalloc` in this workload.
+
+## 8. Multi-thread producer-consumer, object migration & growth (`benches/procon.rs`, CPU-pinned `taskset -c 0-7`)
+
+4-shard `try_lock` `TRANSFER` chain cache + `cap <= 128`:
+
+| Scenario (8 threads) | `yimalloc` | `glibc` (System) | `mimalloc v3` | `jemalloc` |
+|---|---:|---:|---:|---:|
+| **`procon`** (4 producers → 4 consumers, 100% cross-thread free, Mops/s) | **234.0 – 305.1** | 17.7 | 125.2 | 221.6 |
+| **`larson`** (atomic slot migration, 16–1024 B, Mops/s) | **120.6 – 173.0** | 138.1 | 101.4 | 133.0 |
+| **`vec_grow`** (32 B → 16 KiB geometric realloc, Mops/s) | **284.1 – 294.2** | 146.4 | 192.0 | 142.7 |
+

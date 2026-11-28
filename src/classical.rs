@@ -36,19 +36,42 @@ pub(crate) const SMALL_CLASSES: usize = 80;
 const _: () = assert!(class_size(SMALL_CLASSES - 1) == crate::BIG_MAX);
 const _: () = assert!(class_align(SMALL_CLASSES - 1) < PAGE_SIZE);
 
-/// Max chains kept directly on `central.chains` for O(1) multi-thread handoff;
-/// excess flushes return blocks to their owning pages so empty pages reclaim.
-const MAX_CENTRAL_CHAINS: usize = 4;
+/// Max chains kept directly on `central.chains` for O(1) multi-thread handoff:
+/// ~64 KiB of blocks per class (clamped to 4..=64 chains) so producer-consumer
+/// bursts stay O(1) while idle memory stays tightly bounded for page reclaim.
+const fn max_chains_of(c: usize) -> usize {
+    let bytes_per_chain = (cap_of(c) as usize / 2) * class_size(c);
+    let mut n = 65536 / bytes_per_chain;
+    if n > 64 {
+        n = 64;
+    }
+    if n < 4 {
+        n = 4;
+    }
+    n
+}
+
+const fn build_max_chains() -> [usize; SMALL_CLASSES] {
+    let mut out = [0usize; SMALL_CLASSES];
+    let mut c = 0;
+    while c < SMALL_CLASSES {
+        out[c] = max_chains_of(c);
+        c += 1;
+    }
+    out
+}
+
+static MAX_CHAINS: [usize; SMALL_CLASSES] = build_max_chains();
 
 /// Per-thread large-block cache parameters.
 const LARGE_SLOTS: usize = 16;
 const MAX_LARGE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Per-class thread-cache cap: ~16 KiB of blocks, clamped to 4..=64 blocks.
+/// Per-class thread-cache cap: ~16 KiB of blocks, clamped to 4..=128 blocks.
 const fn cap_of(c: usize) -> u32 {
     let mut n = 16384 / class_size(c);
-    if n > 64 {
-        n = 64;
+    if n > 128 {
+        n = 128;
     }
     if n < 4 {
         n = 4;
@@ -313,6 +336,78 @@ unsafe fn return_blocks_to_pages(central: &mut Central, mut head: usize, c: usiz
     }
 }
 
+const TRANSFER_SHARDS: usize = 4;
+const MAX_SHARD_CHAINS: usize = 8;
+
+#[repr(C)]
+struct TransferBag {
+    head: usize,
+    count: usize,
+}
+
+#[repr(align(64))]
+struct TransferShard(Mutex<TransferBag>);
+
+#[allow(clippy::declare_interior_mutable_const)]
+const TRANSFER_INIT: TransferShard = TransferShard(Mutex::new(TransferBag { head: 0, count: 0 }));
+#[allow(clippy::declare_interior_mutable_const)]
+const TRANSFER_CLASS_INIT: [TransferShard; TRANSFER_SHARDS] = [TRANSFER_INIT; TRANSFER_SHARDS];
+
+static TRANSFER: [[TransferShard; TRANSFER_SHARDS]; SMALL_CLASSES] =
+    [TRANSFER_CLASS_INIT; SMALL_CLASSES];
+
+static NEXT_SHARD_HINT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn shard_hint(tc: &mut Tcache) -> usize {
+    let h = tc.shard;
+    if h != u8::MAX {
+        h as usize
+    } else {
+        let assigned = NEXT_SHARD_HINT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            & (TRANSFER_SHARDS - 1);
+        tc.shard = assigned as u8;
+        assigned
+    }
+}
+
+/// Try popping one full `batch(c)` chain from the sharded transfer cache.
+#[inline]
+fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
+    let shards = &TRANSFER[c];
+    for step in 0..TRANSFER_SHARDS {
+        let idx = (hint + step) & (TRANSFER_SHARDS - 1);
+        if let Ok(mut bag) = shards[idx].0.try_lock() {
+            if bag.head != 0 {
+                let h = bag.head;
+                bag.head = unsafe { chain_link(h) };
+                bag.count -= 1;
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
+/// Try pushing one full `batch(c)` chain into a non-full transfer shard.
+#[inline]
+fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
+    let shards = &TRANSFER[c];
+    let limit = (MAX_CHAINS[c] / TRANSFER_SHARDS).max(MAX_SHARD_CHAINS);
+    for step in 0..TRANSFER_SHARDS {
+        let idx = (hint + step) & (TRANSFER_SHARDS - 1);
+        if let Ok(mut bag) = shards[idx].0.try_lock() {
+            if bag.count < limit {
+                unsafe { set_chain_link(chain, bag.head) };
+                bag.head = chain;
+                bag.count += 1;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Fetch up to `want` blocks of class `c` as a 0-terminated list.
 fn refill(c: usize, want: usize) -> (usize, usize) {
     let stride = class_size(c);
@@ -461,6 +556,7 @@ struct Tcache {
     large_bytes: usize,
     large_cursor: usize,
     state: u8,
+    shard: u8,
 }
 
 thread_local! {
@@ -471,6 +567,7 @@ thread_local! {
             large_bytes: 0,
             large_cursor: 0,
             state: FRESH,
+            shard: u8::MAX,
         })
     };
 }
@@ -605,6 +702,17 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
         arm(tc);
     }
     let want = if tc.state == DEAD { 1 } else { batch(c) };
+    if want == batch(c) {
+        let hint = shard_hint(tc);
+        if let Some(h) = transfer_pop(c, hint) {
+            let bin = &mut tc.bins[c];
+            debug_assert!(bin.head == 0);
+            bin.head = unsafe { next_of(h) };
+            bin.len = (want - 1) as u32;
+            stats::note_alloc(size);
+            return h as *mut u8;
+        }
+    }
     let (head, n) = refill(c, want);
     if head == 0 {
         return core::ptr::null_mut();
@@ -647,8 +755,12 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
         chain
     };
     bin.len = keep as u32;
+    let hint = shard_hint(tc);
+    if transfer_push(c, hint, chain) {
+        return;
+    }
     let mut central = lock(&CENTRAL[c].0);
-    if central.num_chains < MAX_CENTRAL_CHAINS {
+    if central.num_chains < MAX_CHAINS[c] {
         // SAFETY: `chain` is a free block we own.
         unsafe { set_chain_link(chain, central.chains) };
         central.chains = chain;
@@ -797,7 +909,7 @@ mod tests {
     #[test]
     fn caps_and_batches_are_consistent() {
         for c in 0..SMALL_CLASSES {
-            assert!(CAPS[c] >= 4 && CAPS[c] <= 64);
+            assert!(CAPS[c] >= 4 && CAPS[c] <= 128);
             assert!(batch(c) >= 2 && batch(c) < CAPS[c] as usize);
         }
     }
