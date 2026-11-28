@@ -13,22 +13,30 @@ All lints, cross-target checks, Rust test profiles, package validation, and `glo
 
 ## 2. Unit, Integration & Feature Matrix (`cargo test`)
 
-Integration suites cover 10 binaries: `alignment` (3), `basic` (5), `concurrency_model` (3), `fork_safety` (3, Linux non-Miri), `global_alloc` (4), `hardening_cabi` (0 without features; 7 under `c-abi`; 7 under `hardening`; 14 under `c-abi hardening stats`; 14 under `--all-features`), `large_objects` (6), `regressions` (4), `stats` (3), and `stress` (1).
+Integration suites cover 12 binaries: `alignment` (3), `alloc_failure` (3, Linux non-Miri), `basic` (5), `concurrency_model` (3), `deep_stress` (5), `fork_safety` (3, Linux non-Miri), `global_alloc` (4), `hardening_cabi` (0 without features; 7 under `c-abi`; 7 under `hardening`; 14 under `c-abi hardening stats`; 14 under `--all-features`), `large_objects` (6), `regressions` (4), `stats` (3), and `stress` (1).
 
 `fork_safety` and `large_objects` were added during the production-readiness pass. The former covers registration idempotency and 8 fork cycles under 4 churning threads. The latter is the first coverage of the `> 1 MiB` standalone `mmap`/`mremap` path, the `LargeBins` bucket range, multi-segment page pressure, and large `alloc_zeroed`.
 
-| Command / Feature Set | Unit | Integration | Total Passed | Result |
-|---|---:|---:|---:|---|
-| `cargo test` (default) | 24 | 32 | **56** | pass |
-| `cargo test --features stats` | 24 | 32 | **56** | pass |
-| `cargo test --features hardening` | 24 | 32 | **56** | pass |
-| `cargo test --features c-abi` | 24 | 39 | **63** | pass |
-| `cargo test --features system-backing` | 22 | 32 | **54** | pass |
-| `cargo test --features x-freelist` / `x-slab` / `x-arena` / `x-bitmap` | 24 | 32 | **56** | pass |
-| `cargo test --release --features "c-abi hardening stats"` | 44 | 46 | **90** | pass |
-| `cargo test --all-features` | 44 | 46 | **90** | pass |
-| `cargo test --doc` | 0 | 0 | **0** | pass |
-| `cargo run --release --example global_smoke` | — | — | 1 example | pass (RSS 28.1 MB, peak 47.5 MB) |
+`deep_stress` and `alloc_failure` were added in the deep-experiment pass:
+
+- **`deep_stress`** (5): 8192 live 16 KiB blocks (= 64 segments) freed in Fisher-Yates order with per-block tags (directly exercises the new sorted segment table, `insert_at`/`remove` and binary-search lookup); cross-thread `realloc` + free of blocks spanning small/pooled/standalone routes; full-content canaries for all 80 routed classes with 8 live neighbours each; a 4-thread mixed-churn soak asserting RSS growth < 64 MiB over >100k ops; and `alloc_zeroed` reuse checks from the TLS large cache and global bins.
+- **`alloc_failure`** (3): forks a child, lowers `RLIMIT_AS` to current usage + 32 MiB, then asserts that 1 TiB `alloc`/`alloc_zeroed` return null, that a failing `realloc` leaves the original block byte-for-byte intact (ISO C), that the allocator still serves normal requests afterwards, and (under `--features c-abi`) the same for `yi_c_malloc`/`yi_c_realloc`. The child exiting by signal is reported as a hard failure, so an abort-on-OOM regression cannot be mistaken for a skip.
+
+| Command / Feature Set | Suites | Total Passed | Result |
+|---|---:|---:|---|
+| `cargo test` (default) | 14 | **64** | pass |
+| `cargo test --features stats` | 14 | **64** | pass |
+| `cargo test --features hardening` | 14 | **71** | pass |
+| `cargo test --features c-abi` | 14 | **71** | pass |
+| `cargo test --features system-backing` | 14 | **62** | pass |
+| `cargo test --features x-freelist` / `x-slab` / `x-arena` | 14 | **64** each | pass |
+| `cargo test --features x-bitmap` | 14 | **74** | pass |
+| `cargo test --release --features "c-abi hardening stats"` | 14 | **79** | pass |
+| `cargo test --all-features` | 14 | **98** | pass |
+| `cargo test --doc` | 1 | **0** | pass |
+| `cargo run --release --example global_smoke` | — | 1 example | pass (RSS 28.1 MB, peak 47.5 MB) |
+
+*(Each "suite" row is one `test result:` line: 13 integration binaries + the lib target. Under `--features system-backing` and `--all-features` the 2 direct-syscall `os::tests` are `#[cfg]`-skipped. Difference between rows comes from feature-gated tests: `hardening_cabi` contributes 0/7/7/14 and `x-bitmap` adds 10 lib tests.)*
 
 | `cargo package --allow-dirty` | — | — | 50 files (`496.8 KiB`) | pass |
 
@@ -44,6 +52,32 @@ cc -O2 preload/smoke.c -o /tmp/ysmoke-dyn && LD_PRELOAD=$PWD/preload/target/rele
 ```
 
 Both print `c smoke OK` (exit 0).
+
+### Real programs under `LD_PRELOAD` (deep-experiment pass)
+
+Interposing a real allocator can break programs that assume glibc behavior (alignment of `realloc`, `malloc_usable_size`, `fork()` with live threads). These were run with `LD_PRELOAD=preload/target/release/libyimalloc_preload.so` and all exited 0:
+
+| Program | Workload | Result |
+|---|---|---|
+| `git` | `log --oneline -50`, `status`, `diff --stat` | exit 0 |
+| `python3` | build/dump/reload a 3000-key JSON structure (60k floats) | `python ok 3000 60000` |
+| `cc` | compile `preload/smoke.c` to an object file | exit 0 |
+| `tar` | archive `/usr/include` (72 MB output) | exit 0 |
+| `bash` | 200-iteration subshell loop (fork + exec) | `bash_ok` |
+
+The `find … | head` pipeline exits 141 with **and** without preload: that is `SIGPIPE` from `head` closing the pipe, not an allocator fault.
+
+### Scaling measurements: treat with caution on this host
+
+`cargo bench --bench multithread` was run three times at `YIMALLOC_BENCH_OPS=200000`. Per-run `scratch` throughput for `classical`:
+
+```
+run 1: T1 164.8   T2 258.5   T4 514.4   T8 638.6  Mops/s
+run 2: T1 108.1   T2 356.7   T4 463.5   T8 358.6  Mops/s
+run 3: T1  85.1   T2 373.0   T4 149.1   T8 511.1  Mops/s
+```
+
+The spread (T1 85–165, T4 149–514) is far larger than any expected allocator effect: this VM has 8 vCPUs with no `taskset` pinning, and thread migration/CPU-frequency behaviour dominates. A single run showing "8 threads slower than 4" is **measurement noise, not negative scaling**; the README's pinned `taskset -c 0-7` numbers come from the dedicated Ryzen host described in `docs/environment.md`. No scaling claim is made from these runs, and none of the numbers above were used to edit `BENCHMARKS.md`.
 
 ### Re-run in this pass vs. not re-run
 
