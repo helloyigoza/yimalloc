@@ -20,7 +20,7 @@ use core::cell::{Cell, UnsafeCell};
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::alloc::{GlobalAlloc, Layout as StdLayout, System};
+use std::alloc::{GlobalAlloc, System};
 use std::sync::Mutex;
 use std::thread_local;
 
@@ -98,6 +98,24 @@ fn pop_abandoned(idx: usize) -> *mut u8 {
     }
 }
 
+/// Return a live, fully-owned page of class `idx` to the global abandoned list
+/// so another thread can reuse it instead of leaking it.
+///
+/// # Safety
+/// `page` must be a live page previously returned by `new_page` (or taken from
+/// `pop_abandoned`) for class `idx`, and must not be reachable by any other
+/// thread's shard table.
+unsafe fn push_abandoned(idx: usize, page: *mut u8) {
+    if page.is_null() {
+        return;
+    }
+    let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `page` is a live `new_page` result; `next_abandoned` is ours to
+    // overwrite because no shard table references this page any more.
+    unsafe { (*(page as *mut PageHdr)).next_abandoned = heads[idx] };
+    heads[idx] = page as usize;
+}
+
 const fn align_up_const(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
@@ -139,20 +157,16 @@ static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 static ALLOCATED_PAGES: AtomicUsize = AtomicUsize::new(0);
 
-/// Local copy of the size-class table (indices 0..=87). Kept module-private so
-/// this file does not depend on the exact visibility of `crate::class`.
+/// Capacity of class `idx` in bytes (0 for out-of-range indices).
+///
+/// Thin wrapper over [`crate::class::class_size`] so this module and the
+/// classical route always agree on the size-class table. Keeping a private
+/// copy here would let the two silently diverge: a stale (smaller) stride
+/// would hand out blocks too small for the class, and `dealloc` (which routes
+/// by `crate::class::size_class`) would compute a wrong block index.
+#[inline]
 fn class_size(idx: usize) -> usize {
-    const GEOMETRIC: [usize; 24] = [
-        1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10240, 12288,
-        14336, 16384, 20480, 24576, 28672, 32768, 40960, 49152, 57344, 65536,
-    ];
-    if idx < 64 {
-        (idx + 1) * 16
-    } else if idx - 64 < GEOMETRIC.len() {
-        GEOMETRIC[idx - 64]
-    } else {
-        0
-    }
+    crate::class::class_size(idx)
 }
 
 /// Allocate a zeroed 64 KiB page directly from System and initialise its header.
@@ -341,7 +355,11 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
             }
             debug_assert!(chosen < MAX_PAGES_PER_CLASS);
             if chosen == MAX_PAGES_PER_CLASS {
-                shards.count[idx as usize] += 1;
+                // Unreachable while `count` bookkeeping is correct (count < 32
+                // implies a free slot). Do not leak the freshly taken page and
+                // do not corrupt `count`: hand the page to the global abandoned
+                // list so a later thread can reuse it, then fall back.
+                unsafe { push_abandoned(idx as usize, page) };
                 return core::ptr::null_mut();
             }
             shards.pages[base + chosen] = page as usize;
@@ -405,7 +423,6 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         unsafe { crate::classical::dealloc(ptr, layout) };
         return;
     }
-    let _ = StdLayout::from_size_align(1, 1);
     let rel = addr - (base_addr + data_off);
     #[cfg(debug_assertions)]
     if rel % stride != 0 {

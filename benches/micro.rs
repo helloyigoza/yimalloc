@@ -68,7 +68,14 @@ unsafe fn sys_dealloc_ni(p: *mut u8, layout: Layout) {
     unsafe { System.dealloc(black_box(p), black_box(layout)) };
 }
 
-fn run_pair(suite: &str, route: &str, stats_on: bool, iters: usize, size: usize, align: usize) -> Vec<String> {
+fn run_pair(
+    suite: &str,
+    route: &str,
+    stats_on: bool,
+    iters: usize,
+    size: usize,
+    align: usize,
+) -> Vec<String> {
     let layout = Layout::from_size_align(size, align).expect("valid layout");
     let mut yi_raw = Vec::with_capacity(ROUNDS);
     let mut sys_raw = Vec::with_capacity(ROUNDS);
@@ -178,14 +185,29 @@ fn main() {
     }
     let mut oa_rows = Vec::new();
     for &(size, align) in &[(64usize, 64usize), (1024, 1024)] {
-        oa_rows.push(run_pair("micro_aligned", route, stats_on, iters, size, align));
+        oa_rows.push(run_pair(
+            "micro_aligned",
+            route,
+            stats_on,
+            iters,
+            size,
+            align,
+        ));
     }
 
     println!();
     println!("# standard align=16 ns/op per alloc+free pair (lower is better)");
     common::table(
         &[
-            "size/align", "yi_r1", "yi_r2", "yi_r3", "yi_med", "sys_r1", "sys_r2", "sys_r3", "sys_med",
+            "size/align",
+            "yi_r1",
+            "yi_r2",
+            "yi_r3",
+            "yi_med",
+            "sys_r1",
+            "sys_r2",
+            "sys_r3",
+            "sys_med",
         ],
         &rows,
     );
@@ -193,7 +215,15 @@ fn main() {
     println!("# over-aligned ns/op per alloc+free pair (System routes via posix_memalign)");
     common::table(
         &[
-            "size/align", "yi_r1", "yi_r2", "yi_r3", "yi_med", "sys_r1", "sys_r2", "sys_r3", "sys_med",
+            "size/align",
+            "yi_r1",
+            "yi_r2",
+            "yi_r3",
+            "yi_med",
+            "sys_r1",
+            "sys_r2",
+            "sys_r3",
+            "sys_med",
         ],
         &oa_rows,
     );

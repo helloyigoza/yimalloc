@@ -1,14 +1,18 @@
 //! C-ABI entrypoints (`yi_c_*`) backed by `yimalloc`.
 //!
 //! Small allocations (`<= BIG_MAX`) keep zero per-object header overhead:
-//! on Linux OS-VM builds, [`os::seg_bitmap_contains_small_page`] checks in O(1)
+//! on Linux OS-VM builds, `os::seg_bitmap_contains_small_page` checks in O(1)
 //! whether a freed pointer lies inside a `SmallSegmentPool` 2 MiB segment and
 //! reads the owning page's immutable `PageHdr` (`class`, `stride`) directly.
 //! Large allocations (or fallback builds where pages come from `System` or
 //! experimental routes) track `(ptr, size, align)` in a 64-shard `AllocMap`
 //! backed by `os::vm_alloc_raw` to avoid `libc` recursion under `LD_PRELOAD`.
 
-use crate::{class, classical, os, route, sync::{ForkMutex, ForkMutexGuard}, Route, BIG_MAX};
+use crate::{
+    class, classical, os, route,
+    sync::{ForkMutex, ForkMutexGuard},
+    Route, BIG_MAX,
+};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
@@ -296,8 +300,7 @@ pub unsafe fn yi_c_malloc_aligned(size: usize, align: usize) -> *mut u8 {
     if p.is_null() {
         return null_mut();
     }
-    let needs_map = !fast_small_tracked()
-        || !matches!(route(norm, align), Route::Classical);
+    let needs_map = !fast_small_tracked() || !matches!(route(norm, align), Route::Classical);
     if needs_map && !map_insert(p as usize, norm, align) {
         unsafe { crate::raw_dealloc(p, layout) };
         return null_mut();
@@ -343,8 +346,7 @@ pub unsafe fn yi_c_calloc(nmemb: usize, size: usize) -> *mut u8 {
     if p.is_null() {
         return null_mut();
     }
-    let needs_map = !fast_small_tracked()
-        || class::class_for_layout(norm, 16, BIG_MAX).is_none();
+    let needs_map = !fast_small_tracked() || class::class_for_layout(norm, 16, BIG_MAX).is_none();
     if needs_map && !map_insert(p as usize, norm, 16) {
         unsafe { crate::raw_dealloc(p, layout) };
         return null_mut();
@@ -415,7 +417,8 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
     }
     let addr = ptr as usize;
     if fast_small_tracked() && os::seg_bitmap_contains_small_page(addr) {
-        if let Some((old_stride, _old_class_align, c)) = unsafe { classical::cabi_small_info(ptr) } {
+        if let Some((old_stride, _old_class_align, c)) = unsafe { classical::cabi_small_info(ptr) }
+        {
             if let Some(nc) = class::class_for_layout(new_size, C_REALLOC_ALIGN, BIG_MAX) {
                 if nc == c {
                     return ptr;
@@ -442,13 +445,11 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
     let Ok(new_layout) = Layout::from_size_align(new_size, old_align) else {
         return null_mut();
     };
-    let needs_map = !fast_small_tracked()
-        || !matches!(route(new_size, old_align), Route::Classical);
+    let needs_map =
+        !fast_small_tracked() || !matches!(route(new_size, old_align), Route::Classical);
 
     // 1) In-place resize at the exact same address: never fails metadata update.
-    if needs_map
-        && unsafe { crate::try_realloc_in_place(ptr, old_layout, new_size) }.is_some()
-    {
+    if needs_map && unsafe { crate::try_realloc_in_place(ptr, old_layout, new_size) }.is_some() {
         let _ = map_update(addr, new_size, old_align);
         return ptr;
     }
@@ -502,9 +503,7 @@ pub unsafe fn yi_c_posix_memalign(
 ) -> core::ffi::c_int {
     const EINVAL: core::ffi::c_int = 22;
     const ENOMEM: core::ffi::c_int = 12;
-    if memptr.is_null()
-        || !alignment.is_power_of_two()
-        || alignment < core::mem::size_of::<usize>()
+    if memptr.is_null() || !alignment.is_power_of_two() || alignment < core::mem::size_of::<usize>()
     {
         return EINVAL;
     }
@@ -543,6 +542,12 @@ pub unsafe fn yi_c_valloc(size: usize) -> *mut u8 {
 /// Same preconditions as [`yi_c_malloc`].
 #[inline]
 pub unsafe fn yi_c_pvalloc(size: usize) -> *mut u8 {
-    let rounded = (size.max(1).saturating_add(4095)) & !4095;
+    // Round up to a page multiple. `checked_add` (not `saturating_add`) so a
+    // request near `usize::MAX` fails instead of wrapping to a *smaller*
+    // rounded size, which would hand out a block tinier than requested.
+    let Some(rounded) = size.max(1).checked_add(4095) else {
+        return null_mut();
+    };
+    let rounded = rounded & !4095;
     unsafe { yi_c_malloc_aligned(rounded, 4096) }
 }

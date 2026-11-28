@@ -33,13 +33,21 @@ fn realloc_same_class_keeps_live_bytes_exact() {
         let zb = A.alloc(l0_big);
         let zb = A.realloc(zb, l0_big, 32768);
         A.dealloc(zb, Layout::from_size_align(32768, 32768).unwrap());
-        assert_eq!(yimalloc::heap_stats().live_bytes, before, "zero->32K big drift");
+        assert_eq!(
+            yimalloc::heap_stats().live_bytes,
+            before,
+            "zero->32K big drift"
+        );
 
         let l0_big2 = Layout::from_size_align(0, 32768).unwrap();
         let zb2 = A.alloc(l0_big2);
         let zb2 = A.realloc(zb2, l0_big2, 65536);
         A.dealloc(zb2, Layout::from_size_align(65536, 32768).unwrap());
-        assert_eq!(yimalloc::heap_stats().live_bytes, before, "zero->64K big drift");
+        assert_eq!(
+            yimalloc::heap_stats().live_bytes,
+            before,
+            "zero->64K big drift"
+        );
     }
     assert_eq!(yimalloc::heap_stats().live_bytes, before);
 }
@@ -114,7 +122,9 @@ fn boundary_and_chaos_alloc_realloc_dealloc_preserves_contents_and_stats() {
                     assert!(!q.is_null());
                     assert_eq!((q as usize) % align, 0);
                     let check = old_size.min(new_size);
-                    assert!(std::slice::from_raw_parts(q, check).iter().all(|&b| b == tag));
+                    assert!(std::slice::from_raw_parts(q, check)
+                        .iter()
+                        .all(|&b| b == tag));
                     std::ptr::write_bytes(q, tag ^ 0x55, new_size);
                     assert!(std::slice::from_raw_parts(q, new_size)
                         .iter()
@@ -165,7 +175,9 @@ fn boundary_and_chaos_alloc_realloc_dealloc_preserves_contents_and_stats() {
             let i = rng.below(live.len());
             let (p, size, align, tag) = live.swap_remove(i);
             unsafe {
-                assert!(std::slice::from_raw_parts(p, size).iter().all(|&b| b == tag));
+                assert!(std::slice::from_raw_parts(p, size)
+                    .iter()
+                    .all(|&b| b == tag));
                 A.dealloc(p, Layout::from_size_align(size, align).unwrap());
             }
         } else {
@@ -183,7 +195,9 @@ fn boundary_and_chaos_alloc_realloc_dealloc_preserves_contents_and_stats() {
             assert_eq!((q as usize) % align, 0);
             let check = old_size.min(new_size);
             unsafe {
-                assert!(std::slice::from_raw_parts(q, check).iter().all(|&b| b == tag));
+                assert!(std::slice::from_raw_parts(q, check)
+                    .iter()
+                    .all(|&b| b == tag));
                 let new_tag = tag.wrapping_add(1) | 1;
                 std::ptr::write_bytes(q, new_tag, new_size);
                 live[i] = (q, new_size, align, new_tag);
@@ -192,7 +206,9 @@ fn boundary_and_chaos_alloc_realloc_dealloc_preserves_contents_and_stats() {
     }
     for (p, size, align, tag) in live {
         unsafe {
-            assert!(std::slice::from_raw_parts(p, size).iter().all(|&b| b == tag));
+            assert!(std::slice::from_raw_parts(p, size)
+                .iter()
+                .all(|&b| b == tag));
             A.dealloc(p, Layout::from_size_align(size, align).unwrap());
         }
     }

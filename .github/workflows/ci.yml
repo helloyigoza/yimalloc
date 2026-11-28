@@ -1,0 +1,125 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Allocator tests snapshot process-global counters; the repo config already
+  # forces this, repeat it here so CI is independent of local config.
+  RUST_TEST_THREADS: "1"
+
+jobs:
+  test:
+    name: test / ${{ matrix.features || 'default' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: ""
+          - features: "stats"
+          - features: "hardening"
+          - features: "c-abi"
+          - features: "system-backing"
+          - features: "x-freelist"
+          - features: "x-transfer"
+          - features: "x-slab"
+          - features: "x-arena"
+          - features: "x-bitmap"
+          - features: "c-abi hardening stats"
+          - features: "all"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: |
+          if [ "${{ matrix.features }}" = "all" ]; then
+            cargo build --all-features --all-targets
+          elif [ -n "${{ matrix.features }}" ]; then
+            cargo build --features "${{ matrix.features }}" --all-targets
+          else
+            cargo build --all-targets
+          fi
+      - name: Test
+        run: |
+          if [ "${{ matrix.features }}" = "all" ]; then
+            cargo test --all-features
+          elif [ -n "${{ matrix.features }}" ]; then
+            cargo test --features "${{ matrix.features }}"
+          else
+            cargo test
+          fi
+
+  release:
+    name: test / release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # `hardening` double-free detection is release-only meaningful: in debug
+      # builds the `debug_check` assertions fire first.
+      - run: cargo test --release --features "c-abi hardening stats"
+
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: clippy (no features)
+        run: cargo clippy --all-targets -- -D warnings
+
+  preload:
+    name: preload cdylib + staticlib
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path preload/Cargo.toml --release
+      - name: Static-link smoke test
+        run: |
+          cat > /tmp/smoke.c <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          int main(void) {
+              for (int i = 0; i < 1000; i++) {
+                  void *p = malloc(64 + (i % 512));
+                  if (!p) return 1;
+                  memset(p, i & 0xff, 64);
+                  p = realloc(p, 1024);
+                  if (!p) return 2;
+                  free(p);
+              }
+              printf("ok\n");
+              return 0;
+          }
+          EOF
+          cc -O2 /tmp/smoke.c preload/target/release/libyimalloc_preload.a -lpthread -o /tmp/smoke
+          /tmp/smoke
+
+  msrv:
+    name: MSRV 1.80
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.80.0
+      - run: cargo build --all-features
+      - run: cargo test --no-default-features
+
+  package:
+    name: cargo package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo package --allow-dirty

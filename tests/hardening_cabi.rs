@@ -55,18 +55,28 @@ mod cabi_tests {
             // Small -> big -> larger big -> small -> size 0 free
             let p2 = yi_c_realloc(p1, 24_000);
             assert!(!p2.is_null());
-            assert!(core::slice::from_raw_parts(p2, 24).iter().all(|&b| b == 0x11));
+            assert!(core::slice::from_raw_parts(p2, 24)
+                .iter()
+                .all(|&b| b == 0x11));
             core::ptr::write_bytes(p2.add(24), 0x22, 24_000 - 24);
 
             let p3 = yi_c_realloc(p2, 80_000);
             assert!(!p3.is_null());
-            assert!(core::slice::from_raw_parts(p3, 24).iter().all(|&b| b == 0x11));
-            assert!(core::slice::from_raw_parts(p3.add(24), 24_000 - 24).iter().all(|&b| b == 0x22));
+            assert!(core::slice::from_raw_parts(p3, 24)
+                .iter()
+                .all(|&b| b == 0x11));
+            assert!(core::slice::from_raw_parts(p3.add(24), 24_000 - 24)
+                .iter()
+                .all(|&b| b == 0x22));
 
             let p4 = yi_c_realloc(p3, 64);
             assert!(!p4.is_null());
-            assert!(core::slice::from_raw_parts(p4, 24).iter().all(|&b| b == 0x11));
-            assert!(core::slice::from_raw_parts(p4.add(24), 40).iter().all(|&b| b == 0x22));
+            assert!(core::slice::from_raw_parts(p4, 24)
+                .iter()
+                .all(|&b| b == 0x11));
+            assert!(core::slice::from_raw_parts(p4.add(24), 40)
+                .iter()
+                .all(|&b| b == 0x22));
 
             assert!(yi_c_realloc(p4, 0).is_null());
 
@@ -77,10 +87,14 @@ mod cabi_tests {
             let p6 = yi_c_realloc(p5, 16);
             assert!(!p6.is_null());
             assert!(yi_c_malloc_usable_size(p6) <= 64);
-            assert!(core::slice::from_raw_parts(p6, 16).iter().all(|&b| b == 0x33));
+            assert!(core::slice::from_raw_parts(p6, 16)
+                .iter()
+                .all(|&b| b == 0x33));
             // Overflow / usize::MAX realloc must fail gracefully without panicking.
             assert!(yi_c_realloc(p6, usize::MAX).is_null());
-            assert!(core::slice::from_raw_parts(p6, 16).iter().all(|&b| b == 0x33));
+            assert!(core::slice::from_raw_parts(p6, 16)
+                .iter()
+                .all(|&b| b == 0x33));
             yi_c_free(p6);
         }
     }
@@ -112,7 +126,10 @@ mod cabi_tests {
             yi_c_free(p4);
         }
         let after = yimalloc::heap_stats().live_bytes;
-        assert_eq!(after, before, "C-ABI stats must remain balanced (no underflow)");
+        assert_eq!(
+            after, before,
+            "C-ABI stats must remain balanced (no underflow)"
+        );
     }
 
     #[test]
@@ -148,6 +165,61 @@ mod cabi_tests {
     }
 
     #[test]
+    fn c_abi_realloc_shrink_does_not_pin_class_alignment() {
+        // Regression: a block in a naturally-over-aligned class (16384 B block
+        // has class_align 16384) must not force the replacement into the same
+        // huge class. `cabi_small_info` reports the *class* alignment, which is
+        // an upper bound, not the alignment the caller asked for; using it as
+        // the new allocation's alignment would pin 16 KiB for a 16-byte request.
+        // C/POSIX `realloc` only guarantees fundamental alignment, so shrinking
+        // must keep the block small.
+        unsafe {
+            for &(first, then) in &[(16384usize, 16usize), (16384, 64), (8192, 16)] {
+                let p = yi_c_malloc(first);
+                assert!(!p.is_null());
+                core::ptr::write_bytes(p, 0x3C, first);
+                let q = yi_c_realloc(p, then);
+                assert!(!q.is_null(), "realloc({first}->{then}) returned null");
+                assert_eq!(
+                    (q as usize) % 16,
+                    0,
+                    "realloc must keep at least fundamental alignment"
+                );
+                let usable = yi_c_malloc_usable_size(q);
+                assert!(
+                    usable <= 256,
+                    "shrink pinned a large class: usable={usable} for then={then}"
+                );
+                assert!(core::slice::from_raw_parts(q, then)
+                    .iter()
+                    .all(|&b| b == 0x3C));
+                yi_c_free(q);
+            }
+        }
+    }
+
+    #[test]
+    fn c_abi_pvalloc_near_usize_max_fails_instead_of_shrinking() {
+        unsafe {
+            // `pvalloc` rounds up to a page multiple. A `saturating_add` here
+            // would wrap down to a *smaller* size and hand out a block tinier
+            // than requested; oversized requests must simply fail.
+            assert!(yi_c_pvalloc(usize::MAX).is_null());
+            assert!(yi_c_pvalloc(usize::MAX - 1).is_null());
+            assert!(yi_c_pvalloc(usize::MAX - 4095).is_null());
+            // The largest size that still rounds up cleanly must not shrink:
+            // it fails on allocation size (not on a wrapped rounding).
+            assert!(yi_c_pvalloc(usize::MAX - 4096).is_null());
+
+            // Normal page rounding still works.
+            let p = yi_c_pvalloc(1);
+            assert!(!p.is_null());
+            assert!((yi_c_malloc_usable_size(p)) >= 4096);
+            yi_c_free(p);
+        }
+    }
+
+    #[test]
     fn c_abi_cross_thread_free_and_realloc() {
         #[derive(Clone, Copy)]
         struct SendPtr(*mut u8);
@@ -155,7 +227,11 @@ mod cabi_tests {
 
         let ptrs: Vec<SendPtr> = (0..512)
             .map(|i| unsafe {
-                let sz = if i % 16 == 0 { 24_576 } else { 16 + (i % 64) * 16 };
+                let sz = if i % 16 == 0 {
+                    24_576
+                } else {
+                    16 + (i % 64) * 16
+                };
                 let p = yi_c_malloc(sz);
                 assert!(!p.is_null());
                 core::ptr::write_bytes(p, (i & 0xFF) as u8, sz.min(64));

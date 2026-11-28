@@ -243,7 +243,10 @@ mod tests {
             for size in 0..=max {
                 if let Some(c) = class_for_layout(size, align, max) {
                     assert!(class_size(c) >= size, "size {size} align {align}");
-                    assert!(class_align(c) >= align, "size {size} align {align} class {c}");
+                    assert!(
+                        class_align(c) >= align,
+                        "size {size} align {align} class {c}"
+                    );
                 } else {
                     assert!((size + align - 1) & !(align - 1) > max);
                 }

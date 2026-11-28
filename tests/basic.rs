@@ -77,7 +77,9 @@ fn zeroed_allocation_is_zero() {
                 for dirty_pass in [false, true] {
                     if dirty_pass {
                         let dirty = unsafe {
-                            <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::alloc(&instance, layout)
+                            <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::alloc(
+                                &instance, layout,
+                            )
                         };
                         assert!(!dirty.is_null());
                         unsafe { std::ptr::write_bytes(dirty, 0xFE, size) };

@@ -65,8 +65,8 @@ fn explore_vyukov(
     *states_visited += 1;
 
     // Limit total token sequence so state space finishes quickly while crossing full ring wraparound.
-    let all_idle = prods.iter().all(|&p| p == ProdPhase::Idle)
-        && cons.iter().all(|&c| c == ConsPhase::Idle);
+    let all_idle =
+        prods.iter().all(|&p| p == ProdPhase::Idle) && cons.iter().all(|&c| c == ConsPhase::Idle);
     if next_token > max_tokens && all_idle && in_flight.is_empty() {
         return;
     }
@@ -332,7 +332,8 @@ fn real_multi_thread_transfer_and_reclaim_never_aliases() {
             let slots_ref = &slots;
             let seq_ref = &seq;
             s.spawn(move || {
-                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ ((wid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let mut x = 0x9E37_79B9_7F4A_7C15u64
+                    ^ ((wid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                 for _ in 0..rounds {
                     x ^= x << 13;
                     x ^= x >> 7;

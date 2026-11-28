@@ -19,7 +19,6 @@ exclude = [
     "/preload/target",
     "/preload/Cargo.lock",
     "/.cargo/config.toml",
-    "/research.md",
     "**/*.rs.bk",
 ]
 

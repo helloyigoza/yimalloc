@@ -106,7 +106,9 @@ fn main() {
     }
 
     println!();
-    println!("# standard alignment (align = 16 B) ns/op (lower is better); ratio = yimalloc/system");
+    println!(
+        "# standard alignment (align = 16 B) ns/op (lower is better); ratio = yimalloc/system"
+    );
     table(&headers, &rows);
     println!();
 
@@ -157,7 +159,14 @@ fn main() {
     }
     println!("# over-aligned churn (align = size, System routes via posix_memalign)");
     table(
-        &["size", "align", "yi_ns/op", "yi_Mops/s", "sys_ns/op", "sys_Mops/s"],
+        &[
+            "size",
+            "align",
+            "yi_ns/op",
+            "yi_Mops/s",
+            "sys_ns/op",
+            "sys_Mops/s",
+        ],
         &oa_rows,
     );
 }

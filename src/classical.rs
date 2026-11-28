@@ -1,6 +1,6 @@
 //! Classical allocator: size-classed thread caches over 64 KiB pages.
 //!
-//! Small 64 KiB pages and large-object backing come from [`crate::os`] (direct
+//! Small 64 KiB pages and large-object backing come from `crate::os` (direct
 //! Linux `mmap` / `madvise` / `mremap` segment pools on `x86_64` and `aarch64`,
 //! falling back to `std::alloc::System` elsewhere or under `system-backing`).
 //!
@@ -167,9 +167,15 @@ static HARDENING_COOKIE: core::sync::atomic::AtomicUsize = core::sync::atomic::A
 #[cold]
 fn init_hardening_cookie() -> usize {
     let stack_probe = 0usize;
+    // Kernel CSPRNG entropy when available (Linux direct-VM builds). Without it
+    // (non-Linux, Miri, `system-backing`, pre-3.17 kernels, seccomp-filtered
+    // getrandom) fall back to address mixing, which is weaker but still
+    // process-specific.
+    let seed = crate::os::random_seed().unwrap_or(0) as usize;
     #[cfg(target_pointer_width = "64")]
     let cookie = {
-        let s = (&stack_probe as *const usize as usize)
+        let s = seed
+            ^ (&stack_probe as *const usize as usize)
             ^ (&CENTRAL as *const _ as usize)
             ^ 0x9E37_79B9_7F4A_7C15usize;
         let mut z = s.wrapping_mul(0xBF58_476D_1CE4_E5B9usize);
@@ -178,7 +184,8 @@ fn init_hardening_cookie() -> usize {
     };
     #[cfg(not(target_pointer_width = "64"))]
     let cookie = {
-        let s = (&stack_probe as *const usize as usize)
+        let s = seed
+            ^ (&stack_probe as *const usize as usize)
             ^ (&CENTRAL as *const _ as usize)
             ^ 0x9E37_79B9usize;
         let mut z = s.wrapping_mul(0x85EB_CA6Busize);
@@ -349,6 +356,29 @@ pub(crate) unsafe fn atfork_child() {
         // SAFETY: resets lock word in single-threaded fork child.
         unsafe { slot.0.unlock_fork_child() };
     }
+    reset_transfer_shards();
+}
+
+/// Reinitialise every transfer ring after `fork()`.
+///
+/// A producer preempted between its `tail` CAS and the `seq` publication leaves
+/// a slot that no consumer will ever accept: the shard stays permanently
+/// "empty" or "full" and the chains queued in it are unreachable. The child
+/// owns the whole address space and no other thread exists, so rebuilding the
+/// ring is race-free. Chains stranded in the ring are abandoned (bounded by one
+/// chain per shard) but the shard itself becomes usable again.
+fn reset_transfer_shards() {
+    use core::sync::atomic::Ordering::Relaxed;
+    for class in TRANSFER.iter() {
+        for shard in class.iter() {
+            shard.head.0.store(0, Relaxed);
+            shard.tail.0.store(0, Relaxed);
+            for (j, slot) in shard.slots.iter().enumerate() {
+                slot.val.store(0, Relaxed);
+                slot.seq.store(ring_slot_idx(j), Relaxed);
+            }
+        }
+    }
 }
 
 /// Pointer to the mutable metadata at offset 16 (disjoint from `PageHdr` 0..16).
@@ -464,8 +494,15 @@ unsafe fn return_blocks_to_pages(
         #[cfg(any(debug_assertions, feature = "hardening"))]
         {
             let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
-            assert_eq!(hdr.magic, MAGIC, "classical return_blocks_to_pages: bad page magic");
-            assert_eq!(usize::from(hdr.class), c, "classical return_blocks_to_pages: class mismatch");
+            assert_eq!(
+                hdr.magic, MAGIC,
+                "classical return_blocks_to_pages: bad page magic"
+            );
+            assert_eq!(
+                usize::from(hdr.class),
+                c,
+                "classical return_blocks_to_pages: class mismatch"
+            );
         }
         let (in_use, in_avail) = {
             let p = unsafe { &mut *meta_ptr(base) };
@@ -600,8 +637,7 @@ fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
                     .is_ok()
                 {
                     let h = slot.val.load(Relaxed);
-                    slot.seq
-                        .store(pos.wrapping_add(TRANSFER_RING_CAP), Release);
+                    slot.seq.store(pos.wrapping_add(TRANSFER_RING_CAP), Release);
                     return Some(h);
                 }
             } else if dif < 0 {
@@ -939,7 +975,10 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
 
 #[cfg(feature = "hardening")]
 #[inline(always)]
-unsafe fn hardening_alloc_bit(addr: usize, c: usize) -> (&'static core::sync::atomic::AtomicU64, u64) {
+unsafe fn hardening_alloc_bit(
+    addr: usize,
+    c: usize,
+) -> (&'static core::sync::atomic::AtomicU64, u64) {
     let base = addr & !(PAGE_SIZE - 1);
     let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
     debug_assert_eq!(usize::from(hdr.class), c);
@@ -1014,6 +1053,27 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
     let t = tcache();
     // SAFETY: see `alloc_small`.
     let bin = unsafe { (*t).bins.get_unchecked_mut(c) };
+    // Debug-only best-effort double-free detection: without `hardening` the
+    // second free silently corrupts the free list (`in_use` underflows and the
+    // page can be reclaimed while still in use). Walking at most one cache's
+    // worth of links is cheap in debug builds and catches immediate and
+    // non-consecutive frees on the same thread. `hardening` uses the exact
+    // per-page bitmap instead, which also covers cross-thread frees.
+    #[cfg(all(debug_assertions, not(feature = "hardening")))]
+    {
+        let mut node = bin.head;
+        let mut steps = 0usize;
+        let cap = CAPS[c] as usize;
+        while node != 0 && steps <= cap {
+            assert_ne!(
+                node, ptr as usize,
+                "classical double free (block already on this thread's free list)"
+            );
+            // SAFETY: cached blocks are free blocks linked through word 0.
+            node = unsafe { next_of(node) };
+            steps += 1;
+        }
+    }
     // SAFETY: the block is being freed; word 0 becomes our intrusive link.
     unsafe { set_next(ptr as usize, bin.head) };
     bin.head = ptr as usize;
@@ -1192,7 +1252,12 @@ fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
 /// registration (on targets whose `std` uses heap-allocated TLS destructor lists)
 /// runs uncached without re-entering `try_arm` or aliasing `&mut Tcache`.
 unsafe fn try_arm(t: *mut Tcache) {
+    // Mark DEAD first (as before): `pthread_atfork` may allocate internally, and
+    // that re-entrant allocation must run uncached instead of re-entering here.
     unsafe { (*t).state = DEAD };
+    // Register fork handlers before this thread can hold any allocator lock.
+    // Cold: one relaxed load per process after the first slow path.
+    crate::fork_support::maybe_install();
     if exit_guard::arm() {
         let tc = unsafe { &mut *t };
         for c in 0..SMALL_CLASSES {
@@ -1249,7 +1314,11 @@ fn debug_check(ptr: *mut u8, c: usize) {
     // the 64 KiB base; it is copied out without forming a reference.
     let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
     assert_eq!(hdr.magic, MAGIC, "classical dealloc of a foreign pointer");
-    assert_eq!(usize::from(hdr.class), c, "classical dealloc with wrong class");
+    assert_eq!(
+        usize::from(hdr.class),
+        c,
+        "classical dealloc with wrong class"
+    );
     let (off, stride) = (hdr.data_off as usize, hdr.stride as usize);
     assert!(
         addr >= base + off && (addr - base - off) % stride == 0,
@@ -1566,6 +1635,9 @@ mod tests {
         for _ in 0..rounds {
             run();
         }
-        assert!(test_page_count() <= pages + 1, "TLS-dtor first alloc leaked");
+        assert!(
+            test_page_count() <= pages + 1,
+            "TLS-dtor first alloc leaked"
+        );
     }
 }

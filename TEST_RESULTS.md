@@ -13,24 +13,42 @@ All lints, cross-target checks, Rust test profiles, package validation, and `glo
 
 ## 2. Unit, Integration & Feature Matrix (`cargo test`)
 
-Integration suites cover 8 binaries: `alignment` (3), `basic` (5), `concurrency_model` (3), `global_alloc` (4), `hardening_cabi` (0 without features; 5 under `c-abi`; 7 under `hardening`; 13 under `c-abi hardening stats`; 12 under `--all-features` where 1 non-experimental test is gated), `regressions` (4), `stats` (3), and `stress` (1).
+Integration suites cover 10 binaries: `alignment` (3), `basic` (5), `concurrency_model` (3), `fork_safety` (3, Linux non-Miri), `global_alloc` (4), `hardening_cabi` (0 without features; 7 under `c-abi`; 7 under `hardening`; 14 under `c-abi hardening stats`; 14 under `--all-features`), `large_objects` (6), `regressions` (4), `stats` (3), and `stress` (1).
+
+`fork_safety` and `large_objects` were added during the production-readiness pass. The former covers registration idempotency and 8 fork cycles under 4 churning threads. The latter is the first coverage of the `> 1 MiB` standalone `mmap`/`mremap` path, the `LargeBins` bucket range, multi-segment page pressure, and large `alloc_zeroed`.
 
 | Command / Feature Set | Unit | Integration | Total Passed | Result |
 |---|---:|---:|---:|---|
-| `cargo test --no-default-features` | 24 | 23 | **47** | pass |
-| `cargo test --features stats` | 24 | 23 | **47** | pass |
-| `cargo test --features system-backing` | 22 | 23 | **45** | pass |
-| `cargo test --features c-abi --test hardening_cabi` | — | 5 | **5** | pass |
-| `cargo test --release --features hardening --test hardening_cabi` | — | 7 | **7** | pass |
-| `cargo test --release --features "c-abi hardening stats" --test hardening_cabi` | — | 13 | **13** | pass |
-| `cargo test --features x-bitmap --lib` | 34 | — | **34** | pass |
-| `cargo test --all-features` | 44 | 35 | **79** | pass |
+| `cargo test` (default) | 24 | 32 | **56** | pass |
+| `cargo test --features stats` | 24 | 32 | **56** | pass |
+| `cargo test --features hardening` | 24 | 32 | **56** | pass |
+| `cargo test --features c-abi` | 24 | 39 | **63** | pass |
+| `cargo test --features system-backing` | 22 | 32 | **54** | pass |
+| `cargo test --features x-freelist` / `x-slab` / `x-arena` / `x-bitmap` | 24 | 32 | **56** | pass |
+| `cargo test --release --features "c-abi hardening stats"` | 44 | 46 | **90** | pass |
+| `cargo test --all-features` | 44 | 46 | **90** | pass |
 | `cargo test --doc` | 0 | 0 | **0** | pass |
-| `cargo run --release --example global_smoke` | — | — | 1 example | pass (~30–32 MB RSS, ~49.6 MB peak RSS) |
+| `cargo run --release --example global_smoke` | — | — | 1 example | pass (RSS 28.1 MB, peak 47.5 MB) |
 
-| `cargo package` | — | — | 47 files (`456.3 KiB`) | pass |
+| `cargo package --allow-dirty` | — | — | 50 files (`496.8 KiB`) | pass |
 
 *(Under `--features system-backing` and `--all-features`, the 2 direct-syscall `os::tests` are `#[cfg]`-skipped because `system-backing` routes VM calls through `std::alloc::System`.)*
+
+### C static-link / `LD_PRELOAD` smoke test
+
+`preload/smoke.c` exercises the C-ABI surface (malloc/free churn, realloc across class and pool boundaries, calloc zeroing, `posix_memalign`/`valloc`/`pvalloc`/`memalign`, `malloc_usable_size`, 2–16 MiB standalone mappings, `EINVAL` for invalid `aligned_alloc` alignment):
+
+```
+cc -O2 preload/smoke.c preload/target/release/libyimalloc_preload.a -lpthread -o /tmp/ysmoke && /tmp/ysmoke
+cc -O2 preload/smoke.c -o /tmp/ysmoke-dyn && LD_PRELOAD=$PWD/preload/target/release/libyimalloc_preload.so /tmp/ysmoke-dyn
+```
+
+Both print `c smoke OK` (exit 0).
+
+### Re-run in this pass vs. not re-run
+
+- **Re-run and passing:** every row of the table above, `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo bench --no-run`, `cargo build --manifest-path preload/Cargo.toml --release`, and both C smoke variants.
+- **Not re-run in this pass:** Miri, ASan, TSan, and the C benchmark comparisons. Their results below predate the current tree and are kept for reference only; they are **not** claimed as covering it.
 
 ## 3. Dynamic Verification & Concurrency Model Checking (Nightly Miri, ASan, TSan)
 

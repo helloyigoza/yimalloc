@@ -153,7 +153,8 @@ unsafe fn sys_realloc_ni(p: *mut u8, old: usize, align: usize, new: usize) -> *m
     unsafe {
         std::alloc::realloc(
             std::hint::black_box(p),
-            Layout::from_size_align(std::hint::black_box(old), std::hint::black_box(align)).unwrap(),
+            Layout::from_size_align(std::hint::black_box(old), std::hint::black_box(align))
+                .unwrap(),
             std::hint::black_box(new),
         )
     }

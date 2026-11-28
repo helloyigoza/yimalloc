@@ -11,56 +11,30 @@ const ENOMEM: c_int = 12;
 
 #[cfg(target_os = "linux")]
 mod os_hooks {
-    use super::{cabi, c_int};
+    use super::c_int;
     use core::sync::atomic::{AtomicU8, Ordering};
 
-    static ATFORK_STATE: AtomicU8 = AtomicU8::new(0);
-
     extern "C" {
-        fn pthread_atfork(
-            prepare: Option<unsafe extern "C" fn()>,
-            parent: Option<unsafe extern "C" fn()>,
-            child: Option<unsafe extern "C" fn()>,
-        ) -> c_int;
         fn __errno_location() -> *mut c_int;
     }
 
-    unsafe extern "C" fn atfork_prepare() {
-        unsafe { cabi::atfork_prepare() };
-    }
+    /// 2 = installed. Cached locally so the hot `malloc` path pays one relaxed
+    /// load and a branch, not a cross-crate call.
+    static ATFORK_STATE: AtomicU8 = AtomicU8::new(0);
 
-    unsafe extern "C" fn atfork_parent() {
-        unsafe { cabi::atfork_parent() };
-    }
-
-    unsafe extern "C" fn atfork_child() {
-        unsafe { cabi::atfork_child() };
-    }
-
+    /// Idempotent: `yimalloc` registers the `pthread_atfork` handlers from a
+    /// process constructor, and this call covers static `.a` links where the
+    /// constructor's object file may be dropped by the linker. Registering the
+    /// handlers twice would acquire every `ForkMutex` twice in `prepare` and
+    /// deadlock, so this delegates to the crate's single registration point
+    /// instead of calling `pthread_atfork` again.
     #[inline(always)]
     pub(super) fn ensure_atfork() {
-        if ATFORK_STATE.load(Ordering::Acquire) == 2 {
+        if ATFORK_STATE.load(Ordering::Relaxed) == 2 {
             return;
         }
-        register_atfork_slow();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn register_atfork_slow() {
-        if ATFORK_STATE
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            // SAFETY: registers pure-Rust lock/unlock callbacks with glibc/POSIX.
-            unsafe {
-                pthread_atfork(
-                    Some(atfork_prepare),
-                    Some(atfork_parent),
-                    Some(atfork_child),
-                );
-            }
-            ATFORK_STATE.store(2, Ordering::Release);
+        if yimalloc::install_fork_handlers() {
+            ATFORK_STATE.store(2, Ordering::Relaxed);
         }
     }
 
@@ -165,7 +139,24 @@ pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_
 
 #[no_mangle]
 pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void {
-    unsafe { aligned_alloc(alignment, size) }
+    // glibc's `memalign` is more permissive than C11 `aligned_alloc`: a
+    // non-power-of-two alignment is rounded up instead of rejected. Keep that
+    // behavior so programs ported from glibc do not start seeing NULL.
+    if alignment == 0 {
+        unsafe { os_hooks::set_errno(EINVAL) };
+        return core::ptr::null_mut();
+    }
+    let rounded = alignment.checked_next_power_of_two().unwrap_or(0);
+    if rounded == 0 {
+        unsafe { os_hooks::set_errno(EINVAL) };
+        return core::ptr::null_mut();
+    }
+    os_hooks::ensure_atfork();
+    let p = unsafe { cabi::yi_c_malloc_aligned(size, rounded) };
+    if p.is_null() {
+        unsafe { os_hooks::set_errno(ENOMEM) };
+    }
+    p.cast::<c_void>()
 }
 
 #[no_mangle]

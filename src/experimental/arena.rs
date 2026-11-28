@@ -197,18 +197,16 @@ fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
 
+/// Capacity of class `idx` in bytes (0 for out-of-range indices).
+///
+/// Thin wrapper over [`crate::class::class_size`] so this module and the
+/// classical route always agree on the size-class table. Keeping a private
+/// copy here would let the two silently diverge: a stale (smaller) stride
+/// would hand out blocks too small for the class, and `dealloc` (which routes
+/// by `crate::class::size_class`) would push them onto the wrong free list.
+#[inline]
 fn class_size(idx: usize) -> usize {
-    const GEOMETRIC: [usize; 24] = [
-        1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10240, 12288,
-        14336, 16384, 20480, 24576, 28672, 32768, 40960, 49152, 57344, 65536,
-    ];
-    if idx < 64 {
-        (idx + 1) * 16
-    } else if idx - 64 < GEOMETRIC.len() {
-        GEOMETRIC[idx - 64]
-    } else {
-        0
-    }
+    crate::class::class_size(idx)
 }
 
 /// Bump-claim `stride` bytes from the arena, adding a chunk if necessary.

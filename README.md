@@ -1,6 +1,6 @@
 # yimalloc — Pure-Rust General-Purpose Allocator
 
-`yimalloc` is a general-purpose memory allocator written in **100% pure Rust**: zero C sources, no `build.rs`, no `libc` dependency, and **zero external crates** (`[dependencies]` is empty). On Linux (`x86_64` and `aarch64`), it talks directly to the kernel VM via inline `asm!` (`mmap`, `munmap`, `madvise`, `mremap`, and private `futex`), falling back cleanly to `std::alloc::System` on Windows, macOS, Miri, or `--features system-backing`.
+`yimalloc` is a general-purpose memory allocator written in **100% pure Rust**: zero C sources, no `build.rs`, no `libc` crate dependency, and **zero external crates** (`[dependencies]` is empty). On Linux (`x86_64` and `aarch64`), it talks directly to the kernel VM via inline `asm!` (`mmap`, `munmap`, `madvise`, `mremap`, `getrandom`, and private `futex`), falling back cleanly to `std::alloc::System` on Windows, macOS, Miri, or `--features system-backing`. The only libc symbols it ever touches are the ones a `#[global_allocator]` or `LD_PRELOAD` library must use on a glibc target: `pthread_atfork` (fork handlers) and `__errno_location` (the `preload/` errno ABI).
 
 Drop it into Rust as `#[global_allocator]` or link [`preload/`](preload/) into C/C++ binaries via `LD_PRELOAD` or static `.a` linking.
 
@@ -141,14 +141,16 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 ## API & Further Reading
 
 - `Yimalloc` / `Yimalloc::new()` — `const`-constructible `GlobalAlloc`.
-- `with_allocator(f)` — runs `f` against the internal allocator instance.
+- `with_allocator(f)` — thin passthrough kept for API compatibility (the allocator is a stateless ZST; internals are process-global).
+- `install_fork_handlers()` / `fork_handlers_installed()` — idempotent `pthread_atfork` registration and its status. On Linux the crate registers handlers automatically from a process constructor and lazily on allocator slow paths, so `#[global_allocator]` users need no setup; this API covers static links where the constructor object is dropped.
 - `benchmark_alloc(size, align)` / `unsafe benchmark_dealloc(p, size, align)` / `unsafe benchmark_realloc(p, old, align, new)` — direct allocator entry points.
 - `cabi::yi_c_*` (`--features c-abi`) — unsized C-ABI primitives powering [`preload/`](preload/).
 - `heap_stats()` / `reset_stats()` — global operation/byte counters (active under `--features stats` or `cfg(test)`).
 - `current_rss_bytes()` / `peak_rss_bytes()` — parses `VmRSS` / `VmHWM` from `/proc/self/status` on Linux.
 - [`BENCHMARKS.md`](BENCHMARKS.md) — complete Rust + C + RSS benchmark suite results.
-- [`TEST_RESULTS.md`](TEST_RESULTS.md) — Clippy, unit/integration matrix, Miri, ASan, TSan, `fork()`/`errno`, and Windows cross-check results.
+- [`TEST_RESULTS.md`](TEST_RESULTS.md) — lint, unit/integration matrix, C smoke tests, and (pre-change, clearly labelled) Miri/ASan/TSan runs.
 - [`docs/internals.md`](docs/internals.md) — internal page/segment/locking invariants and feature precedence.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — fmt, clippy `-D warnings`, 12-configuration test matrix, release/hardening, MSRV 1.80, `preload` build + C smoke test, `cargo package`.
 
 ## License
 

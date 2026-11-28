@@ -31,6 +31,172 @@ pub use stats::{
     current_rss_bytes, heap_stats, peak_rss_bytes, reset_stats, stats_enabled, HeapStats,
 };
 
+/// Register `pthread_atfork` handlers that serialize the allocator's internal
+/// locks across `fork()`.
+///
+/// On Linux the crate registers these automatically from a process constructor
+/// (`.init_array`), so `#[global_allocator]` users and `LD_PRELOAD` users are
+/// covered without any setup. This function exists for static-library links
+/// where the constructor object can be dropped, and is safe to call repeatedly:
+/// registration happens at most once per process.
+///
+/// Returns `true` when the handlers are installed, `false` on platforms without
+/// `pthread_atfork` or when registration failed.
+pub fn install_fork_handlers() -> bool {
+    fork_support::install()
+}
+
+/// True when the allocator's `pthread_atfork` handlers are registered.
+///
+/// On Linux they are normally installed by the crate's process constructor or
+/// lazily on the first allocator slow path, so this is `false` only before the
+/// allocator has been touched (or on platforms without `pthread_atfork`).
+/// Useful for diagnostics in long-running processes that rely on `fork()`.
+pub fn fork_handlers_installed() -> bool {
+    fork_support::installed()
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+mod fork_support {
+    use core::ffi::c_int;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    const UNINSTALLED: u8 = 0;
+    /// Another thread is inside `pthread_atfork` right now. Re-entrant callers
+    /// (e.g. a `malloc` performed by `pthread_atfork` itself) must not block,
+    /// so they return immediately and let the outer registration complete.
+    const INSTALLING: u8 = 1;
+    const INSTALLED: u8 = 2;
+
+    static STATE: AtomicU8 = AtomicU8::new(UNINSTALLED);
+
+    extern "C" {
+        fn pthread_atfork(
+            prepare: Option<unsafe extern "C" fn()>,
+            parent: Option<unsafe extern "C" fn()>,
+            child: Option<unsafe extern "C" fn()>,
+        ) -> c_int;
+    }
+
+    unsafe extern "C" fn prepare() {
+        // SAFETY: runs in the forking thread. Every lock is acquired in the
+        // same global order used at runtime (map -> central -> page pools), so
+        // no cycle exists and the child receives an unlocked allocator.
+        unsafe {
+            #[cfg(feature = "c-abi")]
+            {
+                crate::cabi::atfork_prepare();
+            }
+            #[cfg(not(feature = "c-abi"))]
+            {
+                crate::classical::atfork_prepare();
+                crate::os::atfork_prepare();
+            }
+        }
+    }
+
+    unsafe extern "C" fn parent() {
+        // SAFETY: balanced reverse-order release after `prepare`.
+        unsafe {
+            #[cfg(feature = "c-abi")]
+            {
+                crate::cabi::atfork_parent();
+            }
+            #[cfg(not(feature = "c-abi"))]
+            {
+                crate::os::atfork_parent();
+                crate::classical::atfork_parent();
+            }
+        }
+    }
+
+    unsafe extern "C" fn child() {
+        // SAFETY: resets lock words in the single-threaded fork child.
+        unsafe {
+            #[cfg(feature = "c-abi")]
+            {
+                crate::cabi::atfork_child();
+            }
+            #[cfg(not(feature = "c-abi"))]
+            {
+                crate::os::atfork_child();
+                crate::classical::atfork_child();
+            }
+        }
+    }
+
+    pub(super) fn install() -> bool {
+        loop {
+            match STATE.load(Ordering::Acquire) {
+                INSTALLED => return true,
+                // A concurrent registration is in flight. Never block here: a
+                // re-entrant `malloc` inside `pthread_atfork` must not wait.
+                INSTALLING => return false,
+                _ => {}
+            }
+            if STATE
+                .compare_exchange(UNINSTALLED, INSTALLING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // SAFETY: first and only registration of these handlers in this
+                // state. A failure is NOT latched: early process constructors can
+                // run before libc's atfork list is ready on some loaders, and a
+                // later allocator slow path should be able to retry.
+                let rc = unsafe { pthread_atfork(Some(prepare), Some(parent), Some(child)) };
+                if rc == 0 {
+                    STATE.store(INSTALLED, Ordering::Release);
+                    return true;
+                }
+                STATE.store(UNINSTALLED, Ordering::Release);
+                return false;
+            }
+            // Lost the race to another installer; re-read the state and retry.
+        }
+    }
+
+    /// Register on allocator slow paths as well as from the constructor: the
+    /// `.init_array` entry can be dropped by the linker when this object file
+    /// is not otherwise referenced, so lazy registration makes `fork()` safety
+    /// independent of link-time reachability. One relaxed load on cold paths
+    /// only — the fast path never observes it.
+    #[inline]
+    pub(crate) fn maybe_install() {
+        if STATE.load(Ordering::Relaxed) == UNINSTALLED {
+            install();
+        }
+    }
+
+    pub(super) fn installed() -> bool {
+        STATE.load(Ordering::Acquire) == INSTALLED
+    }
+
+    // Process constructor: register before `main`, so a `fork()` racing with
+    // allocations in other threads cannot leave locks held in the child.
+    #[used]
+    #[link_section = ".init_array"]
+    static INIT_ARRAY_ENTRY: unsafe extern "C" fn() = {
+        unsafe extern "C" fn init() {
+            install();
+        }
+        init
+    };
+}
+
+#[cfg(not(all(target_os = "linux", not(miri))))]
+mod fork_support {
+    pub(super) fn install() -> bool {
+        false
+    }
+
+    /// No-op: these platforms have no `pthread_atfork` registration to perform.
+    #[inline(always)]
+    pub(crate) fn maybe_install() {}
+
+    pub(super) fn installed() -> bool {
+        false
+    }
+}
+
 use core::alloc::{GlobalAlloc, Layout};
 
 /// The allocator type. Downstream binaries declare their own
@@ -161,6 +327,9 @@ fn big_sys_layout(layout: Layout) -> Option<Layout> {
 /// `System` fallback) with a small thread-local reuse cache in `classical`.
 #[inline(never)]
 unsafe fn big_alloc(layout: Layout) -> *mut u8 {
+    // Fork handlers must exist before this thread takes a page-pool lock, even
+    // in a process that has only ever made large allocations.
+    crate::fork_support::maybe_install();
     let sys_layout = match big_sys_layout(layout) {
         Some(l) => l,
         None => return core::ptr::null_mut(),
@@ -545,7 +714,8 @@ unsafe impl GlobalAlloc for Yimalloc {
             return ptr;
         }
 
-        // Big -> big: delegate to System.realloc when alignment is <= 16.
+        // Big -> big: resized through the `os` backend (`LargeSegmentPool`
+        // in-place growth/shrink, or `mremap` for standalone mappings).
         if old_class.is_none() && new_class.is_none() {
             // SAFETY: both layouts route to the big path.
             return unsafe { big_realloc_system(ptr, layout, new_size) };
@@ -570,6 +740,10 @@ unsafe impl GlobalAlloc for Yimalloc {
 }
 
 /// Run `f` with the internal instance of the allocator.
+///
+/// The allocator is a stateless ZST with process-global internals, so there is
+/// no per-instance state to enter or leave: this is a thin passthrough kept for
+/// API compatibility and for call sites that want to express intent.
 pub fn with_allocator<R>(f: impl FnOnce() -> R) -> R {
     f()
 }

@@ -78,6 +78,7 @@ mod imp {
         pub(super) const SYS_MUNMAP: usize = 11;
         pub(super) const SYS_MREMAP: usize = 25;
         pub(super) const SYS_MADVISE: usize = 28;
+        pub(super) const SYS_GETRANDOM: usize = 318;
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -87,6 +88,7 @@ mod imp {
         pub(super) const SYS_MUNMAP: usize = 215;
         pub(super) const SYS_MREMAP: usize = 216;
         pub(super) const SYS_MADVISE: usize = 233;
+        pub(super) const SYS_GETRANDOM: usize = 278;
     }
 
     #[inline(always)]
@@ -251,6 +253,24 @@ mod imp {
         }
     }
 
+    /// Kernel CSPRNG sample used to seed the `hardening` freelist cookie.
+    ///
+    /// `None` when the syscall is unavailable (pre-3.17 kernels, seccomp
+    /// filters) so callers can mix whatever other entropy they have instead of
+    /// failing hardening entirely.
+    #[cfg_attr(not(feature = "hardening"), allow(dead_code))]
+    pub(crate) fn random_seed() -> Option<u64> {
+        let mut out: u64 = 0;
+        // SAFETY: `out` is a valid, aligned, writable 8-byte buffer and the
+        // kernel writes at most `8` bytes into it.
+        let ret = unsafe { syscall3(sys::SYS_GETRANDOM, &mut out as *mut u64 as usize, 8, 0) };
+        if ret == 8 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
     #[cfg_attr(not(feature = "hardening"), allow(dead_code))]
     #[inline]
     unsafe fn raw_mprotect(ptr: *mut u8, len: usize, prot: usize) -> bool {
@@ -261,16 +281,7 @@ mod imp {
     #[inline]
     unsafe fn raw_mremap(ptr: *mut u8, old_len: usize, new_len: usize, may_move: bool) -> *mut u8 {
         let flags = if may_move { MREMAP_MAYMOVE } else { 0 };
-        let ret = unsafe {
-            syscall5(
-                sys::SYS_MREMAP,
-                ptr as usize,
-                old_len,
-                new_len,
-                flags,
-                0,
-            )
-        };
+        let ret = unsafe { syscall5(sys::SYS_MREMAP, ptr as usize, old_len, new_len, flags, 0) };
         if is_syscall_ok(ret) {
             ret as *mut u8
         } else {
@@ -472,12 +483,32 @@ mod imp {
             Some(idx)
         }
 
-        fn swap_remove(&mut self, i: usize) -> T {
-            let last = self.len - 1;
+        /// Insert `val` at `i`, shifting the tail right. `i <= self.len`.
+        fn insert_at(&mut self, i: usize, val: T) -> bool {
+            debug_assert!(i <= self.len);
+            // Grow first so a failed allocation leaves the vector untouched.
+            if self.push(val).is_none() {
+                return false;
+            }
+            let mut j = self.len - 1;
+            while j > i {
+                let prev = *self.get(j - 1);
+                *self.get_mut(j) = prev;
+                j -= 1;
+            }
+            *self.get_mut(i) = val;
+            true
+        }
+
+        /// Remove `i`, shifting the tail left so index order is preserved.
+        fn remove(&mut self, i: usize) -> T {
             let removed = *self.get(i);
-            if i != last {
-                let tail = *self.get(last);
-                *self.get_mut(i) = tail;
+            let last = self.len - 1;
+            let mut j = i;
+            while j < last {
+                let next = *self.get(j + 1);
+                *self.get_mut(j) = next;
+                j += 1;
             }
             self.len = last;
             removed
@@ -515,10 +546,39 @@ mod imp {
         avail_hint: 0,
     });
 
+    /// Binary search over segments sorted by `base`.
+    ///
+    /// `segs` is kept in ascending `base` order (`insert_at` / `remove`), so a
+    /// free only costs O(log n) instead of scanning every live segment. The old
+    /// linear scan made page frees O(n) and dominated large heaps.
     fn find_small_seg(pool: &SmallPool, seg_base: usize) -> Option<usize> {
-        (0..pool.segs.len)
-            .rev()
-            .find(|&i| pool.segs.get(i).base == seg_base)
+        let mut lo = 0usize;
+        let mut hi = pool.segs.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match pool.segs.get(mid).base.cmp(&seg_base) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    /// Position at which a segment with `base` must be inserted to keep `segs`
+    /// sorted (also the position of an existing equal base).
+    fn small_insert_pos(pool: &SmallPool, base: usize) -> usize {
+        let mut lo = 0usize;
+        let mut hi = pool.segs.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if pool.segs.get(mid).base < base {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     pub(crate) fn alloc_small_page() -> *mut u8 {
@@ -570,12 +630,17 @@ mod imp {
             unsafe { raw_munmap(mem, SEG_SIZE) };
             return null_mut();
         }
-        if let Some(idx) = pool.segs.push(SmallSeg {
-            base: seg_base,
-            free_mask: !1u32, // slice 0 taken
-            dirty_mask: 0,
-        }) {
-            pool.avail_hint = idx;
+        // Keep `segs` sorted by `base` so `find_small_seg` can binary search.
+        let pos = small_insert_pos(&pool, seg_base);
+        if pool.segs.insert_at(
+            pos,
+            SmallSeg {
+                base: seg_base,
+                free_mask: !1u32, // slice 0 taken
+                dirty_mask: 0,
+            },
+        ) {
+            pool.avail_hint = pos;
         } else {
             let _ = set_seg_bitmap(seg_base, false);
             unsafe { raw_munmap(mem, SEG_SIZE) };
@@ -601,10 +666,15 @@ mod imp {
                     let seg = pool.segs.get(i);
                     (seg.free_mask | bit) == u32::MAX
                 };
-                if will_be_full && segs_len > 2 {
+                // Keep at most one fully empty segment resident, matching the
+                // cold path below. The two paths used to disagree (>2 here,
+                // >1 below), so whether a segment was unmapped depended on
+                // which path freed its last slice.
+                if will_be_full && segs_len > 1 {
                     let dirty_count = pool.segs.get(i).dirty_mask.count_ones() as usize;
                     pool.warm_dirty -= dirty_count;
-                    pool.segs.swap_remove(i);
+                    // Order-preserving removal: `segs` must stay sorted by base.
+                    pool.segs.remove(i);
                     if pool.avail_hint >= pool.segs.len {
                         pool.avail_hint = 0;
                     }
@@ -636,11 +706,15 @@ mod imp {
                     let seg = pool.segs.get_mut(i);
                     seg.free_mask |= bit;
                     seg.dirty_mask &= !bit;
-                    (seg.free_mask == u32::MAX, seg.dirty_mask.count_ones() as usize)
+                    (
+                        seg.free_mask == u32::MAX,
+                        seg.dirty_mask.count_ones() as usize,
+                    )
                 };
                 if full_free && segs_len > 1 {
                     pool.warm_dirty -= dirty_count;
-                    pool.segs.swap_remove(i);
+                    // Order-preserving removal: `segs` must stay sorted by base.
+                    pool.segs.remove(i);
                     if pool.avail_hint >= pool.segs.len {
                         pool.avail_hint = 0;
                     }
@@ -722,10 +796,35 @@ mod imp {
         avail_hint: 0,
     });
 
+    /// Position at which a large segment with `base` must be inserted to keep
+    /// `segs` sorted by base (also the position of an existing equal base).
+    fn large_insert_pos(pool: &LargePool, base: usize) -> usize {
+        let mut lo = 0usize;
+        let mut hi = pool.segs.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if pool.segs.get(mid).base < base {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Binary search over large segments sorted by `base`.
     fn find_large_seg(pool: &LargePool, seg_base: usize) -> Option<usize> {
-        (0..pool.segs.len)
-            .rev()
-            .find(|&i| pool.segs.get(i).base == seg_base)
+        let mut lo = 0usize;
+        let mut hi = pool.segs.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match pool.segs.get(mid).base.cmp(&seg_base) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
     }
 
     #[inline]
@@ -836,9 +935,14 @@ mod imp {
                     if free_cnt < granules {
                         continue;
                     }
-                    if let Some(start) = find_contiguous_run(&pool.segs.get(i).free_bits, granules) {
+                    if let Some(start) = find_contiguous_run(&pool.segs.get(i).free_bits, granules)
+                    {
                         let base = pool.segs.get(i).base;
-                        let LargePool { segs, warm_dirty, avail_hint } = &mut *pool;
+                        let LargePool {
+                            segs,
+                            warm_dirty,
+                            avail_hint,
+                        } = &mut *pool;
                         let had_dirty = claim_run(segs.get_mut(i), start, granules, warm_dirty);
                         *avail_hint = i;
                         found = Some(((base + start * OS_PAGE) as *mut u8, had_dirty));
@@ -860,8 +964,11 @@ mod imp {
                     dirty_bits: [0; BITMAP_WORDS],
                 };
                 clear_bits(&mut seg.free_bits, 0, granules);
-                if let Some(idx) = pool.segs.push(seg) {
-                    pool.avail_hint = idx;
+                // Keep `segs` sorted by `base` so `find_large_seg` can binary
+                // search instead of scanning every live segment.
+                let pos = large_insert_pos(&pool, seg.base);
+                if pool.segs.insert_at(pos, seg) {
+                    pool.avail_hint = pos;
                 } else {
                     unsafe { raw_munmap(mem, SEG_SIZE) };
                     return null_mut();
@@ -885,14 +992,17 @@ mod imp {
             let mut pool = lock(&LARGE_POOL);
             if let Some(i) = find_large_seg(&pool, seg_base) {
                 let segs_len = pool.segs.len;
-                let will_be_full = (pool.segs.get(i).free_count as usize + granules) == GRANULES_PER_SEG;
-                if will_be_full && segs_len > 2 {
+                let will_be_full =
+                    (pool.segs.get(i).free_count as usize + granules) == GRANULES_PER_SEG;
+                // Same hysteresis as the cold path below: retain one segment.
+                if will_be_full && segs_len > 1 {
                     let mut dirty = 0usize;
                     for &w in &pool.segs.get(i).dirty_bits {
                         dirty += w.count_ones() as usize;
                     }
                     pool.warm_dirty -= dirty;
-                    pool.segs.swap_remove(i);
+                    // Order-preserving removal: `segs` must stay sorted by base.
+                    pool.segs.remove(i);
                     if pool.avail_hint >= pool.segs.len {
                         pool.avail_hint = 0;
                     }
@@ -933,7 +1043,8 @@ mod imp {
                 };
                 if full_free && segs_len > 1 {
                     pool.warm_dirty -= dirty_count;
-                    pool.segs.swap_remove(i);
+                    // Order-preserving removal: `segs` must stay sorted by base.
+                    pool.segs.remove(i);
                     if pool.avail_hint >= pool.segs.len {
                         pool.avail_hint = 0;
                     }
@@ -993,7 +1104,9 @@ mod imp {
                 return false;
             }
         }
-        let LargePool { segs, warm_dirty, .. } = &mut *pool;
+        let LargePool {
+            segs, warm_dirty, ..
+        } = &mut *pool;
         let _ = claim_run(segs.get_mut(i), start + old_g, grow, warm_dirty);
         true
     }
@@ -1002,9 +1115,7 @@ mod imp {
 
     #[inline]
     fn uses_large_pool(layout: Layout) -> bool {
-        !cfg!(feature = "hardening")
-            && layout.size() <= LARGE_POOL_MAX
-            && layout.align() <= OS_PAGE
+        !cfg!(feature = "hardening") && layout.size() <= LARGE_POOL_MAX && layout.align() <= OS_PAGE
     }
 
     unsafe fn standalone_mmap(layout: Layout) -> *mut u8 {
@@ -1012,10 +1123,7 @@ mod imp {
         let align = layout.align().max(OS_PAGE);
         #[cfg(feature = "hardening")]
         {
-            let total = match req
-                .checked_add(align)
-                .and_then(|v| v.checked_add(OS_PAGE))
-            {
+            let total = match req.checked_add(align).and_then(|v| v.checked_add(OS_PAGE)) {
                 Some(t) => t,
                 None => return null_mut(),
             };
@@ -1264,6 +1372,14 @@ mod imp {
         false
     }
 
+    /// No `getrandom` on the `System`-backed path (non-Linux, Miri, or
+    /// `system-backing`); the hardening cookie falls back to address mixing.
+    #[cfg_attr(not(feature = "hardening"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn random_seed() -> Option<u64> {
+        None
+    }
+
     pub(crate) fn alloc_small_page() -> *mut u8 {
         let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) else {
             return core::ptr::null_mut();
@@ -1352,6 +1468,9 @@ mod imp {
     }
 }
 
+/// Only the `hardening` build consumes the CSPRNG seed.
+#[cfg(feature = "hardening")]
+pub(crate) use imp::random_seed;
 #[cfg_attr(not(feature = "c-abi"), allow(unused_imports))]
 pub(crate) use imp::{
     alloc_small_page, atfork_child, atfork_parent, atfork_prepare, big_alloc, big_alloc_zeroed,
