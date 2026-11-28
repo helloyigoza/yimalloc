@@ -50,6 +50,14 @@ off-by-one that rejected the first block of a page at exactly `base + data_off`.
 Both were bugs in the checker, not in the allocator, and are recorded here
 because they show the checks are tight enough to catch link-accounting errors.
 
+The auditors walk raw allocator memory (`next_of`, `chain_link`, `meta_ptr`), so
+they were themselves run under Miri:
+
+- `MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo +nightly miri test --lib invariants`:
+  **5 passed, 0 failed** (94.43s) — no undefined behavior in the auditing code
+  or in the state it reads.
+
+
 | Command / Feature Set | Suites | Total Passed | Result |
 |---|---:|---:|---|
 | `cargo test` (default) | 14 | **72** | pass |
