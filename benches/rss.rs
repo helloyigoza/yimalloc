@@ -31,7 +31,18 @@ unsafe fn do_dealloc(system: bool, p: *mut u8, size: usize, align: usize) {
     if system {
         unsafe { sys_dealloc(p, size, align) }
     } else {
-        yimalloc::benchmark_dealloc(p, size, align);
+        // SAFETY: forwarded caller contract.
+        unsafe { yimalloc::benchmark_dealloc(p, size, align) };
+    }
+}
+
+fn settle_if_configured() {
+    if let Ok(ms) = std::env::var("YIMALLOC_RSS_SETTLE_MS") {
+        if let Ok(ms) = ms.parse::<u64>() {
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
     }
 }
 
@@ -99,11 +110,14 @@ fn main() {
     let hwm3 = yimalloc::peak_rss_bytes();
     report_phase(route, "refill_holes", live_bytes, rss3, hwm3);
 
-    // Phase 4: free everything.
-    for (p, size) in &kept {
+    // Phase 4: free everything and drop the pointer vector before measuring RSS
+    // so the Vec buffer itself does not pin the top of the system brk heap.
+    for (p, size) in kept.drain(..) {
         // SAFETY: pointers allocated in phases 1/3 with matching layouts.
-        unsafe { do_dealloc(system, *p, *size, ALIGN) };
+        unsafe { do_dealloc(system, p, size, ALIGN) };
     }
+    drop(kept);
+    settle_if_configured();
     let rss4 = yimalloc::current_rss_bytes().unwrap_or(0);
     let hwm4 = yimalloc::peak_rss_bytes();
     report_phase(route, "free_all", 0, rss4, hwm4);
@@ -133,6 +147,7 @@ fn main() {
         // SAFETY: pointer allocated in phase 5.
         unsafe { do_dealloc(system, p, small, 16) };
     }
+    settle_if_configured();
     let rss6 = yimalloc::current_rss_bytes().unwrap_or(0);
     let hwm6 = yimalloc::peak_rss_bytes();
     report_phase(route, "small_churn_done", 0, rss6, hwm6);

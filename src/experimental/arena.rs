@@ -1,24 +1,23 @@
 //! Feature-gated arena experiment (`x-arena`), talc-style simplification.
 //!
-//! One global `Mutex<Arena>` owns up to 64 chunks of 176 KiB obtained directly
+//! One global `Mutex<Arena>` owns up to 1024 chunks of 176 KiB obtained directly
 //! from `std::alloc::System` (never the process global allocator, so no
 //! recursion when yimalloc is the `#[global_allocator]`). Chunks are bump
 //! allocated; freed blocks are recycled through per-class free lists held in
-//! fixed static arrays behind one mutex per class. This is a deliberate
-//! simplification of talc: no coalescing and no cross-class reuse, but the
-//! per-class recycling bounds fragmentation for size-class workloads.
+//! fixed static arrays behind one mutex per class. Ownership checks in
+//! `dealloc` fast-reject out-of-range pointers atomically via `MIN_BASE`/`MAX_END`
+//! and otherwise binary-search sorted chunk bases (`O(log n)`).
 //!
 //! Since deallocation receives the exact `Layout`, the class is recovered from
 //! the request size and no page header is needed. Blocks are stored as
 //! intrusive free lists inside the user memory (first 8 bytes = next pointer);
 //! class sizes are at least 16 bytes and alignment at most 16, so this is safe.
 //!
-//! Limits: 1024 chunks (~176 MiB bump capacity) and 512 recycled blocks per
-//! class; on exhaustion the module returns null and the dispatcher falls back
-//! to the classical route. Chunks are never returned to the OS.
+//! Limits: 1024 chunks (~176 MiB bump capacity); on exhaustion the module returns
+//! null and the dispatcher falls back to the classical route. Chunks are never
+//! returned to the OS.
 
 use core::alloc::Layout;
-#[cfg(test)]
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::{GlobalAlloc, System};
 use std::sync::Mutex;
@@ -27,7 +26,6 @@ const CHUNK_SIZE: usize = 176 * 1024;
 const CHUNK_ALIGN: usize = 4096;
 // 1024 chunks x 176 KiB = ~176 MiB bump capacity; tests never exhaust this.
 const MAX_CHUNKS: usize = 1024;
-const MAX_FREE_PER_CLASS: usize = 512;
 
 /// Test-only override so the chunk cap can be forced cheaply (a real cap is
 /// ~176 MiB, far too much for a unit test). `usize::MAX` = use `MAX_CHUNKS`.
@@ -57,20 +55,24 @@ struct ChunkRec {
 }
 
 struct Arena {
-    chunks: [ChunkRec; MAX_CHUNKS],
+    active: ChunkRec,
+    sorted_bases: [usize; MAX_CHUNKS],
     nchunks: usize,
 }
 
 impl Arena {
     const fn new() -> Self {
         Self {
-            chunks: [ChunkRec { base: 0, used: 0 }; MAX_CHUNKS],
+            active: ChunkRec { base: 0, used: 0 },
+            sorted_bases: [0; MAX_CHUNKS],
             nchunks: 0,
         }
     }
 }
 
 static ARENA: Mutex<Arena> = Mutex::new(Arena::new());
+static MIN_BASE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MAX_END: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 struct FreeNode {
@@ -216,11 +218,10 @@ fn class_size(idx: usize) -> usize {
 unsafe fn bump(stride: usize) -> *mut u8 {
     let mut arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
     if arena.nchunks > 0 {
-        let last = arena.nchunks - 1;
-        let start = align_up(arena.chunks[last].used, 16);
+        let start = align_up(arena.active.used, 16);
         if start + stride <= CHUNK_SIZE {
-            arena.chunks[last].used = start + stride;
-            return (arena.chunks[last].base + start) as *mut u8;
+            arena.active.used = start + stride;
+            return (arena.active.base + start) as *mut u8;
         }
     }
     if arena.nchunks >= chunk_cap() {
@@ -241,13 +242,16 @@ unsafe fn bump(stride: usize) -> *mut u8 {
     debug_assert_eq!(base % 16, 0);
     // SAFETY: `base` points to a fresh, properly aligned System allocation of
     // CHUNK_SIZE bytes; we only hand out slices inside it and never free it.
-    let p = (base + align_up(0, 16)) as *mut u8;
-    let slot = arena.nchunks;
-    arena.chunks[slot] = ChunkRec { base, used: stride };
-    arena.nchunks = slot + 1;
+    let n = arena.nchunks;
+    let pos = arena.sorted_bases[..n].partition_point(|&b| b < base);
+    arena.sorted_bases.copy_within(pos..n, pos + 1);
+    arena.sorted_bases[pos] = base;
+    arena.active = ChunkRec { base, used: stride };
+    arena.nchunks = n + 1;
+    MIN_BASE.fetch_min(base, Ordering::Release);
+    MAX_END.fetch_max(base + CHUNK_SIZE, Ordering::Release);
     #[cfg(test)]
     ALLOCATED_CHUNKS.fetch_add(1, Ordering::Relaxed);
-    let _ = p; // first block starts at offset 0; keep arithmetic explicit
     base as *mut u8
 }
 
@@ -303,24 +307,18 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     }
     // Ownership test: arena blocks live inside one of our chunks. A fallback
     // block came from a classical page and is not inside any chunk, so it is
-    // returned to classical instead of being adopted into our free list (which
-    // would permanently steal it from classical). The ARENA lock is released
-    // before FREE[idx] is taken, so there is no lock-order inversion with
-    // `bump` (which takes ARENA without holding a FREE lock).
+    // returned to classical instead of being adopted into our free list.
+    // Fast-reject pointers outside [MIN_BASE, MAX_END) without taking ARENA;
+    // otherwise binary-search sorted chunk bases (O(log n)).
     let addr = ptr as usize;
-    let owns = {
+    let owns = if addr < MIN_BASE.load(Ordering::Acquire) || addr >= MAX_END.load(Ordering::Acquire)
+    {
+        false
+    } else {
         let arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
-        let mut found = false;
-        let mut i = 0;
-        while i < arena.nchunks {
-            let c = arena.chunks[i];
-            if addr >= c.base && addr < c.base + CHUNK_SIZE {
-                found = true;
-                break;
-            }
-            i += 1;
-        }
-        found
+        let bases = &arena.sorted_bases[..arena.nchunks];
+        let pos = bases.partition_point(|&b| b <= addr);
+        pos > 0 && addr < bases[pos - 1] + CHUNK_SIZE
     };
     if !owns {
         // SAFETY: `ptr`/`layout` satisfy classical's dealloc contract.
@@ -336,13 +334,9 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     };
     // Class sizes are >= 16 bytes and alignment <= 16, so the block can hold
     // an intrusive next pointer. SAFETY: caller guarantees a live, writable
-    // block of this class.
+    // block of this class; keep all freed blocks on the intrusive free list so
+    // none are permanently leaked.
     let mut list = FREE[idx].lock().unwrap_or_else(|e| e.into_inner());
-    if list.len == MAX_FREE_PER_CLASS {
-        // Recycling cap reached: drop the block (no coalescing, no OS return).
-        crate::stats::note_dealloc(layout.size());
-        return;
-    }
     // SAFETY: `ptr` is writable for at least 16 bytes; writing the next
     // pointer over user data after the caller stopped using it is allowed.
     *(ptr as *mut FreeNode) = FreeNode { next: list.head };
@@ -513,7 +507,7 @@ mod tests {
             }
             drained.push(p);
             assert!(
-                drained.len() <= MAX_FREE_PER_CLASS + 8,
+                drained.len() <= (MAX_CHUNKS * CHUNK_SIZE) / 64,
                 "free list not bounded"
             );
         }

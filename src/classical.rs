@@ -8,18 +8,21 @@
 //!   at the page base hold an immutable header written before publication;
 //!   bytes `16..` hold central-only mutable metadata protected by `CENTRAL[c]`
 //!   (no `&mut` to the immutable header ever exists). Blocks start at
-//!   `data_off >= class_align(c)` and are `class_size(c)` apart, so every block
-//!   is aligned to the class's natural alignment.
-//! * **Thread cache.** Per class an intrusive LIFO list with a byte-budgeted
-//!   cap, plus a 4-slot large-block reuse cache (`<= 16 MiB`). The alloc/free
-//!   hit paths touch only thread-local memory: no atomics, no locks, no
-//!   page-header load, no division.
+//!   `data_off = align_up(size_of::<PageFull>(), class_align(c))` and are
+//!   `class_size(c)` apart, so every block is aligned to the class's natural
+//!   alignment on both 32-bit and 64-bit targets.
+//! * **Thread cache.** Two-list per-class LIFO cache (`head` up to `batch(c)`,
+//!   plus a `batch(c)`-sized `spare` list for O(1) batch transfer/flush), plus
+//!   a 16-slot large-block reuse cache (`<= 16 MiB`). The alloc/free hit paths
+//!   touch only thread-local memory: no atomics, no locks, no page-header load,
+//!   no division.
 //! * **Reclamation.** Excess flushed chains and thread-exit drains return
-//!   blocks to their owning 64 KiB pages under `CENTRAL[c]`. When a page's
-//!   `in_use` count reaches 0 (zero live blocks and zero cached blocks in any
-//!   tcache or central chain), excess empty pages are returned to `System`.
-//! * **Thread exit.** On glibc Linux a TLS guard drains the thread cache and
-//!   large-block cache when the thread exits.
+//!   blocks to their owning 64 KiB pages under `CENTRAL[c]`. Empty pages
+//!   (`in_use == 0`, beyond one hysteresis page per class) are collected under
+//!   the lock and unmapped via `System.dealloc` *after* releasing `CENTRAL[c]`.
+//! * **Thread exit.** A TLS exit guard drains the thread cache and large-block
+//!   cache when the thread exits; if TLS teardown is already past guard
+//!   registration, the thread falls back to uncached mode (`DEAD`).
 
 use crate::class::{class_align, class_size};
 use crate::stats;
@@ -130,6 +133,25 @@ struct PageFull {
 
 const _: () = assert!(core::mem::size_of::<PageHdr>() == 16);
 const _: () = assert!(core::mem::offset_of!(PageFull, meta) == 16);
+
+const fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
+}
+
+const fn page_data_off(c: usize) -> usize {
+    align_up(core::mem::size_of::<PageFull>(), class_align(c))
+}
+
+const _: () = {
+    let mut c = 0;
+    while c < SMALL_CLASSES {
+        let off = page_data_off(c);
+        assert!(off >= core::mem::size_of::<PageFull>());
+        assert!(off % class_align(c) == 0);
+        assert!((PAGE_SIZE - off) / class_size(c) >= 1);
+        c += 1;
+    }
+};
 
 // ---------------------------------------------------------------- raw links
 
@@ -243,7 +265,7 @@ fn new_page(c: usize) -> Option<usize> {
     }
     let base = base_ptr as usize;
     let stride = class_size(c);
-    let data_off = class_align(c).max(core::mem::size_of::<PageFull>());
+    let data_off = page_data_off(c);
     let capacity = (PAGE_SIZE - data_off) / stride;
     debug_assert!(capacity >= 1);
     // SAFETY: fresh, exclusive, 64 KiB-aligned page.
@@ -286,11 +308,16 @@ unsafe fn reset_page_empty(base: usize) {
 }
 
 /// Return a list of blocks (word-0 linked, 0-terminated) to their owning pages.
-/// Caller holds `CENTRAL[c]` lock. Any excess empty pages are returned to `System`.
-unsafe fn return_blocks_to_pages(central: &mut Central, mut head: usize, c: usize) {
+/// Caller holds `CENTRAL[c]` lock. Any excess empty pages are prepended to
+/// `unmap_head` (linked via `PageMeta::next_avail`) so the caller can unmap
+/// them via [`unmap_pages`] *after* releasing `CENTRAL[c]`.
+unsafe fn return_blocks_to_pages(
+    central: &mut Central,
+    mut head: usize,
+    c: usize,
+    unmap_head: &mut usize,
+) {
     let _ = c;
-    let mut to_unmap: [usize; 16] = [0; 16];
-    let mut unmap_n = 0usize;
 
     while head != 0 {
         let block = head;
@@ -302,36 +329,43 @@ unsafe fn return_blocks_to_pages(central: &mut Central, mut head: usize, c: usiz
             debug_assert_eq!(hdr.magic, MAGIC);
             debug_assert_eq!(usize::from(hdr.class), c);
         }
-        let p = unsafe { &mut *meta_ptr(base) };
-        unsafe { set_next(block, p.free_list) };
-        p.free_list = block;
-        p.in_use -= 1;
+        let (in_use, in_avail) = {
+            let p = unsafe { &mut *meta_ptr(base) };
+            unsafe { set_next(block, p.free_list) };
+            p.free_list = block;
+            p.in_use -= 1;
+            (p.in_use, p.in_avail)
+        };
 
-        if p.in_use == 0 {
+        if in_use == 0 {
             unsafe { avail_remove(central, base) };
             if central.empty_page == 0 {
                 unsafe { reset_page_empty(base) };
                 central.empty_page = base;
-            } else if unmap_n < to_unmap.len() {
-                to_unmap[unmap_n] = base;
-                unmap_n += 1;
             } else {
-                // Buffer full: unmap immediately (still safe, 0 blocks live).
-                if let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
-                    unsafe { System.dealloc(base as *mut u8, layout) };
-                }
+                unsafe { (*meta_ptr(base)).next_avail = *unmap_head };
+                *unmap_head = base;
             }
-        } else if p.in_avail == 0 {
+        } else if in_avail == 0 {
             unsafe { avail_push(central, base) };
         }
     }
+}
 
-    if unmap_n > 0 {
-        if let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
-            for &base in &to_unmap[..unmap_n] {
-                // SAFETY: `in_use == 0` and unlinked from `avail_head` and `empty_page`.
-                unsafe { System.dealloc(base as *mut u8, layout) };
-            }
+/// Unmap empty pages collected by `return_blocks_to_pages` without holding `CENTRAL[c]`.
+#[cold]
+#[inline(never)]
+unsafe fn unmap_pages(mut head: usize) {
+    if head == 0 {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
+        while head != 0 {
+            // SAFETY: `head` is an empty page (`in_use == 0`) exclusively queued here.
+            let next = unsafe { (*meta_ptr(head)).next_avail };
+            // SAFETY: `in_use == 0`, unlinked from `avail_head` and `empty_page`.
+            unsafe { System.dealloc(head as *mut u8, layout) };
+            head = next;
         }
     }
 }
@@ -393,7 +427,7 @@ fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
 #[inline]
 fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
     let shards = &TRANSFER[c];
-    let limit = (MAX_CHAINS[c] / TRANSFER_SHARDS).max(MAX_SHARD_CHAINS);
+    let limit = (MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS);
     for step in 0..TRANSFER_SHARDS {
         let idx = (hint + step) & (TRANSFER_SHARDS - 1);
         if let Ok(mut bag) = shards[idx].0.try_lock() {
@@ -500,13 +534,13 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
             n += 1;
         }
 
-        // 4b) Carve from bump region.
+        // 4b) Carve from bump region in reverse so blocks pop in ascending order.
         if n < want && p.bump < p.end {
             let k = (want - n).min((p.end - p.bump) / stride);
             let start = p.bump;
             p.bump += k * stride;
             p.in_use += k as u16;
-            for i in 0..k {
+            for i in (0..k).rev() {
                 let b = start + i * stride;
                 unsafe { set_next(b, head) };
                 head = b;
@@ -552,6 +586,7 @@ const DEAD: u8 = 2;
 
 struct Tcache {
     bins: [Bin; SMALL_CLASSES],
+    spares: [usize; SMALL_CLASSES],
     large: [LargeSlot; LARGE_SLOTS],
     large_bytes: usize,
     large_cursor: usize,
@@ -563,6 +598,7 @@ thread_local! {
     static TC: UnsafeCell<Tcache> = const {
         UnsafeCell::new(Tcache {
             bins: [Bin { head: 0, len: 0, cap: 0 }; SMALL_CLASSES],
+            spares: [0; SMALL_CLASSES],
             large: [LargeSlot::EMPTY; LARGE_SLOTS],
             large_bytes: 0,
             large_cursor: 0,
@@ -598,54 +634,67 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
     if size > MAX_LARGE_BYTES {
         return false;
     }
-    let tc = unsafe { &mut *tcache() };
-    if tc.state == DEAD {
-        return false;
+    let t = tcache();
+    if unsafe { (*t).state } == FRESH {
+        unsafe { try_arm(t) };
     }
-    if tc.state == FRESH {
-        arm(tc);
-    }
-    // Free slots until we have room within MAX_LARGE_BYTES and an empty slot.
-    let mut empty_idx = None;
-    for (i, slot) in tc.large.iter().enumerate() {
-        if slot.ptr == 0 {
-            empty_idx = Some(i);
-            break;
+    let mut evicted = [LargeSlot::EMPTY; LARGE_SLOTS];
+    let mut n_evicted = 0usize;
+    let stored = {
+        let tc = unsafe { &mut *t };
+        if tc.state == DEAD {
+            return false;
         }
-    }
-    if empty_idx.is_none() || tc.large_bytes + size > MAX_LARGE_BYTES {
-        for _ in 0..LARGE_SLOTS {
-            let idx = tc.large_cursor % LARGE_SLOTS;
-            tc.large_cursor = tc.large_cursor.wrapping_add(1);
-            let slot = tc.large[idx];
-            if slot.ptr != 0 {
-                tc.large[idx] = LargeSlot::EMPTY;
-                tc.large_bytes -= slot.size;
-                if let Ok(l) = Layout::from_size_align(slot.size, slot.align) {
-                    // SAFETY: slot holds a live System allocation with this layout.
-                    unsafe { System.dealloc(slot.ptr as *mut u8, l) };
-                }
-                if empty_idx.is_none() {
-                    empty_idx = Some(idx);
-                }
-                if tc.large_bytes + size <= MAX_LARGE_BYTES {
-                    break;
+        // Free slots until we have room within MAX_LARGE_BYTES and an empty slot.
+        let mut empty_idx = None;
+        for (i, slot) in tc.large.iter().enumerate() {
+            if slot.ptr == 0 {
+                empty_idx = Some(i);
+                break;
+            }
+        }
+        if empty_idx.is_none() || tc.large_bytes + size > MAX_LARGE_BYTES {
+            for _ in 0..LARGE_SLOTS {
+                let idx = tc.large_cursor % LARGE_SLOTS;
+                tc.large_cursor = tc.large_cursor.wrapping_add(1);
+                let slot = tc.large[idx];
+                if slot.ptr != 0 {
+                    tc.large[idx] = LargeSlot::EMPTY;
+                    tc.large_bytes -= slot.size;
+                    evicted[n_evicted] = slot;
+                    n_evicted += 1;
+                    if empty_idx.is_none() {
+                        empty_idx = Some(idx);
+                    }
+                    if tc.large_bytes + size <= MAX_LARGE_BYTES {
+                        break;
+                    }
                 }
             }
         }
-    }
-    if tc.large_bytes + size <= MAX_LARGE_BYTES {
-        if let Some(i) = empty_idx {
-            tc.large[i] = LargeSlot {
-                ptr: ptr as usize,
-                size,
-                align,
-            };
-            tc.large_bytes += size;
-            return true;
+        if tc.large_bytes + size <= MAX_LARGE_BYTES {
+            if let Some(i) = empty_idx {
+                tc.large[i] = LargeSlot {
+                    ptr: ptr as usize,
+                    size,
+                    align,
+                };
+                tc.large_bytes += size;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    for slot in &evicted[..n_evicted] {
+        if let Ok(l) = Layout::from_size_align(slot.size, slot.align) {
+            // SAFETY: slot holds a live System allocation with this layout.
+            unsafe { System.dealloc(slot.ptr as *mut u8, l) };
         }
     }
-    false
+    stored
 }
 
 /// Allocate one block of class `c` (`size` is only used for statistics).
@@ -697,9 +746,20 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
 #[cold]
 #[inline(never)]
 unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
+    if unsafe { (*t).state } == FRESH {
+        unsafe { try_arm(t) };
+    }
     let tc = unsafe { &mut *t };
-    if tc.state == FRESH {
-        arm(tc);
+    let spare = tc.spares[c];
+    if spare != 0 {
+        tc.spares[c] = 0;
+        let bin = &mut tc.bins[c];
+        debug_assert!(bin.head == 0);
+        // SAFETY: `spare` is a non-empty `batch(c)` list of free blocks.
+        bin.head = unsafe { next_of(spare) };
+        bin.len = (batch(c) - 1) as u32;
+        stats::note_alloc(size);
+        return spare as *mut u8;
     }
     let want = if tc.state == DEAD { 1 } else { batch(c) };
     if want == batch(c) {
@@ -728,92 +788,119 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
 #[cold]
 #[inline(never)]
 unsafe fn flush_slow(t: *mut Tcache, c: usize) {
-    let tc = unsafe { &mut *t };
-    match tc.state {
-        FRESH => {
-            arm(tc);
-            if tc.bins[c].len <= tc.bins[c].cap {
-                return;
-            }
-        }
-        DEAD => {
-            drain_bin_to_pages(tc, c);
-            return;
-        }
-        _ => {}
+    if unsafe { (*t).state } == FRESH {
+        unsafe { try_arm(t) };
     }
-    let bin = &mut tc.bins[c];
-    let keep = bin.len as usize - batch(c);
-    // SAFETY: the bin holds `len` linked free blocks.
-    let chain = unsafe {
-        let mut last = bin.head;
-        for _ in 1..keep {
-            last = next_of(last);
-        }
-        let chain = next_of(last);
-        set_next(last, 0);
-        chain
-    };
-    bin.len = keep as u32;
-    let hint = shard_hint(tc);
-    if transfer_push(c, hint, chain) {
+    let tc = unsafe { &mut *t };
+    if tc.state == DEAD {
+        drain_bin_to_pages(tc, c);
         return;
     }
-    let mut central = lock(&CENTRAL[c].0);
-    if central.num_chains < MAX_CHAINS[c] {
-        // SAFETY: `chain` is a free block we own.
-        unsafe { set_chain_link(chain, central.chains) };
-        central.chains = chain;
-        central.num_chains += 1;
-    } else {
-        // Central chain cache is full: return blocks directly to owning pages
-        // so empty pages can be returned to System.
-        unsafe { return_blocks_to_pages(&mut central, chain, c) };
+    if tc.bins[c].len <= tc.bins[c].cap {
+        return;
     }
+    let b = batch(c);
+    let bin = &mut tc.bins[c];
+    debug_assert_eq!(bin.len as usize, b + 1);
+    // O(1) split: keep the newly freed `bin.head` and detach the `b`-block tail.
+    let keep_head = bin.head;
+    let chain = unsafe { next_of(keep_head) };
+    unsafe { set_next(keep_head, 0) };
+    bin.head = keep_head;
+    bin.len = 1;
+
+    if tc.spares[c] == 0 {
+        tc.spares[c] = chain;
+        return;
+    }
+    // Retain the fresher `chain` in `spares[c]` and flush the colder batch.
+    let to_flush = tc.spares[c];
+    tc.spares[c] = chain;
+
+    let hint = shard_hint(tc);
+    if transfer_push(c, hint, to_flush) {
+        return;
+    }
+    let mut unmap = 0usize;
+    {
+        let mut central = lock(&CENTRAL[c].0);
+        if central.num_chains < MAX_CHAINS[c] {
+            // SAFETY: `to_flush` is a free block we own.
+            unsafe { set_chain_link(to_flush, central.chains) };
+            central.chains = to_flush;
+            central.num_chains += 1;
+        } else {
+            // Central chain cache is full: return blocks directly to owning pages
+            // so empty pages can be unmapped after dropping CENTRAL[c].
+            unsafe { return_blocks_to_pages(&mut central, to_flush, c, &mut unmap) };
+        }
+    }
+    unsafe { unmap_pages(unmap) };
 }
 
 /// Move every cached block of class `c` back to its owning page.
 fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
-    let bin = &mut tc.bins[c];
-    let head = bin.head;
-    if head == 0 {
+    let head = tc.bins[c].head;
+    let spare = tc.spares[c];
+    if head == 0 && spare == 0 {
         return;
     }
-    bin.head = 0;
-    bin.len = 0;
-    let mut central = lock(&CENTRAL[c].0);
-    unsafe { return_blocks_to_pages(&mut central, head, c) };
+    tc.bins[c].head = 0;
+    tc.bins[c].len = 0;
+    tc.spares[c] = 0;
+    let mut unmap = 0usize;
+    {
+        let mut central = lock(&CENTRAL[c].0);
+        if head != 0 {
+            unsafe { return_blocks_to_pages(&mut central, head, c, &mut unmap) };
+        }
+        if spare != 0 {
+            unsafe { return_blocks_to_pages(&mut central, spare, c, &mut unmap) };
+        }
+    }
+    unsafe { unmap_pages(unmap) };
 }
 
-fn arm(tc: &mut Tcache) {
-    exit_guard::arm();
-    for (bin, &cap) in tc.bins.iter_mut().zip(CAPS.iter()) {
-        bin.cap = cap;
+/// Arm `tcache` before forming any `&mut Tcache` reference.
+///
+/// Marks `state = DEAD` first so any re-entrant allocation during TLS destructor
+/// registration (on targets whose `std` uses heap-allocated TLS destructor lists)
+/// runs uncached without re-entering `try_arm` or aliasing `&mut Tcache`.
+unsafe fn try_arm(t: *mut Tcache) {
+    unsafe { (*t).state = DEAD };
+    if exit_guard::arm() {
+        let tc = unsafe { &mut *t };
+        for c in 0..SMALL_CLASSES {
+            tc.bins[c].cap = batch(c) as u32;
+        }
+        tc.state = ARMED;
     }
-    tc.state = ARMED;
 }
 
 /// Called by the exit guard: drain small & large caches and run uncached from now on.
-#[allow(dead_code)]
 fn thread_exit() {
-    let tc = unsafe { &mut *tcache() };
-    tc.state = DEAD;
-    for c in 0..SMALL_CLASSES {
-        tc.bins[c].cap = 0;
-        drain_bin_to_pages(tc, c);
-    }
-    for slot in &mut tc.large {
+    let t = tcache();
+    let large = {
+        let tc = unsafe { &mut *t };
+        tc.state = DEAD;
+        for c in 0..SMALL_CLASSES {
+            tc.bins[c].cap = 0;
+            drain_bin_to_pages(tc, c);
+        }
+        let saved = tc.large;
+        tc.large = [LargeSlot::EMPTY; LARGE_SLOTS];
+        tc.large_bytes = 0;
+        saved
+    };
+    for slot in large {
         if slot.ptr != 0 {
             if let Ok(l) = Layout::from_size_align(slot.size, slot.align) {
                 unsafe { System.dealloc(slot.ptr as *mut u8, l) };
             }
-            *slot = LargeSlot::EMPTY;
         }
     }
-    tc.large_bytes = 0;
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod exit_guard {
     struct Guard;
     impl Drop for Guard {
@@ -824,14 +911,9 @@ mod exit_guard {
     std::thread_local! {
         static GUARD: Guard = const { Guard };
     }
-    pub(super) fn arm() {
-        let _ = GUARD.try_with(|_| {});
+    pub(super) fn arm() -> bool {
+        GUARD.try_with(|_| {}).is_ok()
     }
-}
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-mod exit_guard {
-    pub(super) fn arm() {}
 }
 
 #[cfg(debug_assertions)]
@@ -1029,9 +1111,8 @@ mod tests {
         assert_eq!(test_page_count(), pages, "new page after warm churn");
     }
 
-    /// Thread churn must not leak thread caches (exit guard on glibc).
+    /// Thread churn must not leak thread caches (exit guard across platforms).
     #[test]
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn exited_threads_return_their_caches() {
         let _g = locked();
         let layout = Layout::from_size_align(256, 16).unwrap();
@@ -1058,5 +1139,89 @@ mod tests {
             run();
         }
         assert!(test_page_count() <= pages + 2, "thread caches leaked");
+    }
+
+    /// Touch user TLS dropper *before* arming classical so LIFO TLS teardown
+    /// drops GUARD first (setting `DEAD`) and then DROPPER allocates/frees uncached.
+    #[test]
+    fn tls_teardown_after_guard_drop_runs_uncached_without_leak() {
+        let _g = locked();
+        struct LateDropper;
+        impl Drop for LateDropper {
+            fn drop(&mut self) {
+                let layout = Layout::from_size_align(128, 16).unwrap();
+                let c = crate::class::size_class(128).unwrap();
+                let tc = unsafe { &*tcache() };
+                assert_eq!(tc.state, DEAD, "GUARD must drop before LateDropper");
+                let p = unsafe { super::alloc(layout, c) };
+                assert!(!p.is_null());
+                unsafe { std::ptr::write_bytes(p, 0x5c, 128) };
+                unsafe { super::dealloc(p, layout) };
+                assert_eq!(unsafe { &*tcache() }.bins[usize::from(c)].head, 0);
+            }
+        }
+        thread_local! {
+            static LATE_DROPPER: LateDropper = const { LateDropper };
+        }
+        let run = || {
+            std::thread::spawn(|| {
+                LATE_DROPPER.with(|_| {});
+                let layout = Layout::from_size_align(128, 16).unwrap();
+                let c = crate::class::size_class(128).unwrap();
+                let p = unsafe { super::alloc(layout, c) };
+                assert!(!p.is_null());
+                unsafe { super::dealloc(p, layout) };
+            })
+            .join()
+            .unwrap();
+        };
+        run();
+        let pages = test_page_count();
+        let rounds = if cfg!(miri) { 12 } else { 100 };
+        for _ in 0..rounds {
+            run();
+        }
+        assert!(test_page_count() <= pages + 1, "DEAD-path teardown leaked");
+    }
+
+    /// Very first classical allocation occurs inside a user TLS destructor.
+    #[test]
+    fn first_alloc_inside_tls_teardown_is_safe_and_does_not_leak() {
+        let _g = locked();
+        struct FirstAllocInDrop;
+        impl Drop for FirstAllocInDrop {
+            fn drop(&mut self) {
+                let layout = Layout::from_size_align(256, 16).unwrap();
+                let c = crate::class::size_class(256).unwrap();
+                let p = unsafe { super::alloc(layout, c) };
+                assert!(!p.is_null());
+                unsafe { std::ptr::write_bytes(p, 0x33, 256) };
+                unsafe { super::dealloc(p, layout) };
+                // Also exercise large cache push during TLS teardown.
+                let big_layout = Layout::from_size_align(64 * 1024, 16).unwrap();
+                let big = unsafe { System.alloc(big_layout) };
+                assert!(!big.is_null());
+                if !large_cache_push(big, big_layout.size(), big_layout.align()) {
+                    unsafe { System.dealloc(big, big_layout) };
+                }
+            }
+        }
+        thread_local! {
+            static FIRST_DROPPER: FirstAllocInDrop = const { FirstAllocInDrop };
+        }
+        let run = || {
+            std::thread::spawn(|| {
+                FIRST_DROPPER.with(|_| {});
+            })
+            .join()
+            .unwrap();
+        };
+        run();
+        let pages = test_page_count();
+        let rounds = if cfg!(miri) { 12 } else { 100 };
+        for _ in 0..rounds {
+            run();
+        }
+        assert!(test_page_count() <= pages + 1, "TLS-dtor first alloc leaked");
     }
 }

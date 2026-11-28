@@ -16,11 +16,11 @@
 //!   free of an already-free block silently clears an already-zero bit.
 
 use core::alloc::Layout;
+use core::cell::{Cell, UnsafeCell};
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::{GlobalAlloc, Layout as StdLayout, System};
-use std::cell::RefCell;
 use std::thread_local;
 
 // 64 KiB pages match classical pages and fit every routed class (<= 16384 B).
@@ -65,7 +65,15 @@ impl ShardSet {
 }
 
 thread_local! {
-    static SHARDS: RefCell<ShardSet> = const { RefCell::new(ShardSet::new()) };
+    static SHARDS: UnsafeCell<ShardSet> = const { UnsafeCell::new(ShardSet::new()) };
+    static IN_ALLOC: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ReentrancyGuard;
+impl Drop for ReentrancyGuard {
+    fn drop(&mut self) {
+        IN_ALLOC.with(|c| c.set(false));
+    }
 }
 
 #[cfg(test)]
@@ -105,8 +113,7 @@ unsafe fn new_page(idx: u8, stride: usize) -> *mut u8 {
     if page.is_null() {
         return page;
     }
-    // The bitmap covers at most 4096 blocks; with a 1 MiB page small classes
-    // have more room than that, so clamp instead of rejecting the page.
+    // The bitmap holds at most 4096 bits; clamp defensively for small strides.
     let nblocks = ((PAGE_SIZE - DATA_OFFSET) / stride).min(MAX_WORDS * 64);
     if nblocks == 0 {
         // SAFETY: `page` was just allocated from `System` with this exact layout.
@@ -146,8 +153,8 @@ unsafe fn new_page(idx: u8, stride: usize) -> *mut u8 {
     #[cfg(test)]
     ALLOCATED_PAGES.fetch_add(1, Ordering::Relaxed);
     // Record ownership in the non-dereferencing table. Without this the
-    // deallocator could not tell one of our 1 MiB pages from a classical
-    // fallback block (masking a foreign pointer to 1 MiB may be unmapped).
+    // deallocator could not tell one of our 64 KiB pages from a foreign or
+    // classical fallback block without risking a header dereference.
     // If the table is full we must not hand the page out: return null so the
     // dispatcher serves the request from classical instead.
     if !crate::experimental::registry::register(page as usize) {
@@ -218,11 +225,25 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
     }
     let stride = stride.max(layout.align());
 
+    // Guard against unexpected re-entrancy when installed as #[global_allocator]:
+    // return null so the dispatcher falls back to `classical` instead of panicking.
+    let already_active = IN_ALLOC.with(|c| {
+        let was = c.get();
+        if !was {
+            c.set(true);
+        }
+        was
+    });
+    if already_active {
+        return core::ptr::null_mut();
+    }
+    let _guard = ReentrancyGuard;
+
     SHARDS
         .with(|cell| {
-            // SAFETY: no user code or global-allocator call occurs while borrowed,
-            // so the RefCell cannot be re-entered on this thread.
-            let mut shards = cell.borrow_mut();
+            // SAFETY: `IN_ALLOC` guarantees single non-re-entrant mutable access
+            // to this thread's `ShardSet` on this thread.
+            let shards = unsafe { &mut *cell.get() };
             let base = idx as usize * MAX_PAGES_PER_CLASS;
             let start = shards.next[idx as usize] as usize % MAX_PAGES_PER_CLASS;
             for k in 0..MAX_PAGES_PER_CLASS {
@@ -294,10 +315,9 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     }
     let addr = ptr as usize;
     let base_addr = addr & !PAGE_MASK;
-    // Ownership test WITHOUT dereferencing the candidate address: our pages are
-    // 1 MiB, so masking a foreign (classical fallback) pointer could land in
-    // unmapped memory and reading a magic there would fault. The registry
-    // compares stored addresses only.
+    // Ownership test WITHOUT dereferencing the candidate address: masking a
+    // foreign pointer could land outside our 64 KiB pages and reading a magic
+    // there could fault or alias. The registry compares stored addresses only.
     if !crate::experimental::registry::contains(base_addr) {
         // Not ours: return the block to the route that produced it.
         // SAFETY: `ptr`/`layout` satisfy classical's dealloc contract.
@@ -305,7 +325,7 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         return;
     }
     // SAFETY: `base_addr` was registered by `new_page`, so it is the start of a
-    // live, mapped 1 MiB page whose header this module initialised.
+    // live, mapped 64 KiB page whose header this module initialised.
     let hdr = &*(base_addr as *const PageHdr);
     if hdr.magic != MAGIC {
         debug_assert!(false, "bitmap dealloc: registered page with bad magic");
@@ -480,7 +500,7 @@ mod tests {
     }
 
     thread_local! {
-        static TAG_SIZES: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
+        static TAG_SIZES: core::cell::RefCell<HashMap<u64, usize>> = core::cell::RefCell::new(HashMap::new());
     }
     use std::collections::HashMap;
 

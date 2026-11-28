@@ -9,7 +9,7 @@
 //! * `ops_per_s = achieved_ops / elapsed`, and both operands are printed so a
 //!   reader can re-derive the rate;
 //! * TOTAL work is constant across thread counts (`cycles_per_thread =
-//!   TOTAL_CYCLES / threads`, floor 20_000), so wall time shrinks with threads;
+//!   TOTAL_CYCLES / threads`, floor 1), so wall time shrinks with threads;
 //! * `YIMALLOC_MT_BUDGET_S` (default 60 s) may truncate; truncated rows still
 //!   report achieved ops over the measured window only.
 //! * a loud `check=implausible_scaling` line is emitted if a thread count's
@@ -18,15 +18,14 @@
 mod common;
 
 use common::{
-    alloc_name, bench_line, fmt3, run_threads, scaled_ops, sys_alloc, sys_dealloc, table,
-    threads_of_interest,
+    alloc_name, bench_line, fmt3, scaled_ops, sys_alloc, sys_dealloc, table, threads_of_interest,
 };
+use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
 const SET_SIZE: usize = 64;
 const BLOCK_SIZE: usize = 64;
-const DEFAULT_TOTAL_CYCLES: usize = 3_125; // 200_000 allocation pairs / 64
-const MIN_CYCLES_PER_THREAD: usize = 20_000;
+const DEFAULT_TOTAL_CYCLES: usize = 200_000; // 12,800,000 allocation pairs total across threads
 const DEFAULT_BUDGET_S: f64 = 60.0;
 
 struct ScenarioResult {
@@ -61,7 +60,7 @@ fn main() {
     let mut yi_single = 0.0f64;
 
     for &t in &threads {
-        let cycles_per_thread = (total_cycles / t).max(MIN_CYCLES_PER_THREAD);
+        let cycles_per_thread = (total_cycles / t).max(1);
         let yi = run_scratch(t, cycles_per_thread, false, wall_budget);
         let sys = run_scratch(t, cycles_per_thread, true, wall_budget);
         if t == 1 {
@@ -97,7 +96,7 @@ fn main() {
             yi.truncated.to_string(),
         ]);
 
-        let cross = run_cross_free(t, cycles_per_thread * SET_SIZE, wall_budget);
+        let cross = run_cross_free(t, total_cycles * SET_SIZE, wall_budget);
         bench_line(
             "multithread",
             route,
@@ -174,47 +173,62 @@ fn run_scratch(
     system: bool,
     wall_budget: Duration,
 ) -> ScenarioResult {
-    let start = Instant::now();
-    let completed: Vec<(u64, bool)> = run_threads(threads, |_id, barrier| {
-        barrier.wait();
-        let mut slots: Vec<*mut u8> = Vec::with_capacity(SET_SIZE);
-        let mut cycles_done = 0usize;
-        for _ in 0..cycles_per_thread {
-            slots.clear();
-            for _ in 0..SET_SIZE {
-                let p = if system {
-                    // SAFETY: valid non-empty layout; freed below with the same layout.
-                    unsafe { sys_alloc(BLOCK_SIZE, 16) }
-                } else {
-                    // SAFETY: internal instance, size <= 65536, matching dealloc below.
-                    yimalloc::benchmark_alloc(BLOCK_SIZE, 16)
-                };
-                assert!(!p.is_null(), "allocation failed");
-                // SAFETY: block has >= BLOCK_SIZE writable bytes.
-                unsafe { std::ptr::write_bytes(p, 0x5a, BLOCK_SIZE) };
-                slots.push(p);
-            }
-            for &p in &slots {
-                if system {
-                    // SAFETY: pointer came from sys_alloc with this layout.
-                    unsafe { sys_dealloc(p, BLOCK_SIZE, 16) };
-                } else {
-                    // SAFETY: pointer came from benchmark_alloc with this layout.
-                    yimalloc::benchmark_dealloc(p, BLOCK_SIZE, 16);
+    let ready_barrier = Barrier::new(threads + 1);
+    let go_barrier = Barrier::new(threads + 1);
+    let (start, completed) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let rb = &ready_barrier;
+            let gb = &go_barrier;
+            handles.push(scope.spawn(move || {
+                let mut slots: Vec<*mut u8> = Vec::with_capacity(SET_SIZE);
+                rb.wait();
+                gb.wait();
+                let worker_start = Instant::now();
+                let mut cycles_done = 0usize;
+                let mut truncated = false;
+                for _ in 0..cycles_per_thread {
+                    slots.clear();
+                    for _ in 0..SET_SIZE {
+                        let p = if system {
+                            // SAFETY: valid non-empty layout; freed below with the same layout.
+                            unsafe { sys_alloc(BLOCK_SIZE, 16) }
+                        } else {
+                            // SAFETY: internal instance, size <= 65536, matching dealloc below.
+                            yimalloc::benchmark_alloc(BLOCK_SIZE, 16)
+                        };
+                        assert!(!p.is_null(), "allocation failed");
+                        // SAFETY: block has >= BLOCK_SIZE writable bytes.
+                        unsafe { std::ptr::write_bytes(p, 0x5a, BLOCK_SIZE) };
+                        slots.push(p);
+                    }
+                    for &p in &slots {
+                        if system {
+                            // SAFETY: pointer came from sys_alloc with this layout.
+                            unsafe { sys_dealloc(p, BLOCK_SIZE, 16) };
+                        } else {
+                            // SAFETY: pointer came from benchmark_alloc with this layout.
+                            unsafe { yimalloc::benchmark_dealloc(p, BLOCK_SIZE, 16) };
+                        }
+                    }
+                    cycles_done += 1;
+                    if (cycles_done & 1023) == 0 && worker_start.elapsed() >= wall_budget {
+                        truncated = true;
+                        break;
+                    }
                 }
-            }
-            cycles_done += 1;
-            if start.elapsed() >= wall_budget {
-                break;
-            }
+                ((cycles_done * SET_SIZE) as u64, truncated)
+            }));
         }
-        (
-            (cycles_done * SET_SIZE) as u64,
-            start.elapsed() >= wall_budget,
-        )
+        ready_barrier.wait();
+        let start = Instant::now();
+        go_barrier.wait();
+        let completed: Vec<(u64, bool)> = handles
+            .into_iter()
+            .map(|h| h.join().expect("bench worker panicked"))
+            .collect();
+        (start, completed)
     });
-    // `run_threads` joins every worker before returning: the region from
-    // `start` to here contains only the workers' allocation work.
     let achieved: u64 = completed.iter().map(|c| c.0).sum();
     let truncated = completed.iter().any(|c| c.1);
     finish(achieved, start, truncated)
@@ -237,51 +251,73 @@ fn run_cross_free(threads: usize, total_blocks: usize, wall_budget: Duration) ->
     let per_thread = (total_blocks / threads).max(SET_SIZE);
     let queue: Arc<Mutex<Vec<TransferPtr>>> =
         Arc::new(Mutex::new(Vec::with_capacity(per_thread * threads)));
-    let start = Instant::now();
-    let done: Vec<(u64, bool)> = run_threads(threads, |_id, barrier| {
-        barrier.wait();
-        let mut local = Vec::with_capacity(64);
-        let mut truncated = false;
-        for _ in 0..per_thread {
-            // SAFETY: matching dealloc in the drain phase below; size <= 65536.
-            let p = yimalloc::benchmark_alloc(BLOCK_SIZE, 16);
-            assert!(!p.is_null(), "allocation failed");
-            // SAFETY: block has >= BLOCK_SIZE writable bytes.
-            unsafe { std::ptr::write_bytes(p, 0xa5, BLOCK_SIZE) };
-            local.push(TransferPtr(p));
-            if start.elapsed() >= wall_budget {
-                truncated = true;
-                break;
-            }
-        }
-        {
-            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.extend(local);
-        }
-        barrier.wait(); // all published blocks are visible before any drain starts
-        let mut freed = 0usize;
-        loop {
-            let batch = {
-                let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                if q.is_empty() {
-                    break;
+    let ready_barrier = Barrier::new(threads + 1);
+    let go_barrier = Barrier::new(threads + 1);
+    let worker_barrier = Barrier::new(threads);
+
+    let (start, done) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let rb = &ready_barrier;
+            let gb = &go_barrier;
+            let wb = &worker_barrier;
+            let qref = &queue;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(per_thread);
+                rb.wait();
+                gb.wait();
+                let worker_start = Instant::now();
+                let mut truncated = false;
+                for i in 0..per_thread {
+                    // SAFETY: matching dealloc in the drain phase below; size <= 65536.
+                    let p = yimalloc::benchmark_alloc(BLOCK_SIZE, 16);
+                    assert!(!p.is_null(), "allocation failed");
+                    // SAFETY: block has >= BLOCK_SIZE writable bytes.
+                    unsafe { std::ptr::write_bytes(p, 0xa5, BLOCK_SIZE) };
+                    local.push(TransferPtr(p));
+                    if (i & 1023) == 1023 && worker_start.elapsed() >= wall_budget {
+                        truncated = true;
+                        break;
+                    }
                 }
-                let split_at = q.len().saturating_sub(64);
-                q.split_off(split_at)
-            };
-            let freed_batch = batch.len();
-            for p in batch {
-                // SAFETY: pointer allocated in the publish phase with matching layout.
-                yimalloc::benchmark_dealloc(p.0, BLOCK_SIZE, 16);
-            }
-            freed += freed_batch;
-            if start.elapsed() >= wall_budget {
-                truncated = true;
-                break;
-            }
+                {
+                    let mut q = qref.lock().unwrap_or_else(PoisonError::into_inner);
+                    q.extend(local);
+                }
+                wb.wait(); // all published blocks are visible before any drain starts
+                let mut freed = 0usize;
+                loop {
+                    let batch = {
+                        let mut q = qref.lock().unwrap_or_else(PoisonError::into_inner);
+                        if q.is_empty() {
+                            break;
+                        }
+                        let split_at = q.len().saturating_sub(64);
+                        q.split_off(split_at)
+                    };
+                    let freed_batch = batch.len();
+                    for p in batch {
+                        // SAFETY: pointer allocated in the publish phase with matching layout.
+                        unsafe { yimalloc::benchmark_dealloc(p.0, BLOCK_SIZE, 16) };
+                    }
+                    freed += freed_batch;
+                    if (freed & 1023) == 0 && worker_start.elapsed() >= wall_budget {
+                        truncated = true;
+                        break;
+                    }
+                }
+                wb.wait(); // keep the timer honest: all threads finished draining
+                (freed as u64, truncated)
+            }));
         }
-        barrier.wait(); // keep the timer honest: all threads finished draining
-        (freed as u64, truncated)
+        ready_barrier.wait();
+        let start = Instant::now();
+        go_barrier.wait();
+        let done: Vec<(u64, bool)> = handles
+            .into_iter()
+            .map(|h| h.join().expect("bench worker panicked"))
+            .collect();
+        (start, done)
     });
     let achieved: u64 = done.iter().map(|d| d.0).sum();
     let truncated = done.iter().any(|d| d.1);

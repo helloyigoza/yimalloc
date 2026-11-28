@@ -29,10 +29,10 @@
 
 ### Key engineering properties
 
-- **Zero-overhead fast path:** `alloc_small` and `dealloc_small` touch only thread-local memory (`const`-initialized `UnsafeCell<Tcache>` with an explicit TLS exit guard on glibc Linux) — no atomics, no `RefCell` borrow checks, no page-header loads, and no runtime division.
-- **Natural alignment routing:** `classical` pages place blocks of class `c` at `data_off >= class_align(c)` (`trailing_zeros` of `class_size(c)`), so over-aligned requests up to 16 KiB share the fast path via `class::class_for_layout`.
-- **Automatic empty-page reclamation:** Excess flushed chains and thread-exit drains return blocks to their owning 64 KiB pages under `CENTRAL[c]`. Once `in_use == 0` (zero live or cached blocks), excess empty pages are returned via `System.dealloc`, cutting post-`free_all` RSS by ~95% (535.7 MB → 26.8 MB in `benches/rss.rs`).
-- **Large-object reuse cache:** Allocations above 16 KiB route directly to `std::alloc::System` (with two-sub-bucket-per-power-of-two sizing in `16 KiB..1 MiB`) backed by a 16-slot thread-local cache up to 16 MiB.
+- **Zero-overhead fast path:** `alloc_small` and `dealloc_small` touch only thread-local memory (`const`-initialized `UnsafeCell<Tcache>` with a two-list `head`/`spare` split for O(1) batch transfer/flush and a TLS exit guard) — no atomics, no `RefCell` borrow checks, no page-header loads, and no runtime division.
+- **Natural alignment routing:** `classical` pages place blocks of class `c` at `data_off = align_up(size_of::<PageFull>(), class_align(c))`, so over-aligned requests up to 16 KiB share the fast path via `class::class_for_layout`.
+- **Automatic empty-page reclamation:** Excess flushed chains and thread-exit drains return blocks to their owning 64 KiB pages under `CENTRAL[c]`. Once `in_use == 0` (zero live or cached blocks), excess empty pages are collected under the lock and unmapped via `System.dealloc` after releasing `CENTRAL[c]`.
+- **Large-object reuse cache:** Allocations above 16 KiB route directly to `std::alloc::System` (with two-sub-bucket-per-power-of-two sizing in `16 KiB..1 MiB`, `System.alloc_zeroed` on `alloc_zeroed` misses, and an in-place fast path when `old_sys == new_sys`) backed by a 16-slot thread-local cache up to 16 MiB.
 
 ## Quickstart
 
@@ -64,7 +64,7 @@ static A: yimalloc::Yimalloc = yimalloc::Yimalloc;
 
 - `Yimalloc` / `Yimalloc::new()` — `const`-constructible `GlobalAlloc`.
 - `with_allocator(f)` — runs `f` against the internal allocator instance.
-- `benchmark_alloc(size, align)` / `benchmark_dealloc(p, size, align)` / `benchmark_realloc(p, old, align, new)` — direct allocator entry points.
+- `benchmark_alloc(size, align)` / `unsafe benchmark_dealloc(p, size, align)` / `unsafe benchmark_realloc(p, old, align, new)` — direct allocator entry points.
 - `heap_stats()` / `reset_stats()` — global operation/byte counters (active under `--features stats` or `cfg(test)`).
 - `current_rss_bytes()` / `peak_rss_bytes()` — parses `VmRSS` / `VmHWM` from `/proc/self/status` on Linux.
 

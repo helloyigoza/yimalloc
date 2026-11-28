@@ -33,7 +33,7 @@ fn exhaustive_small_alignment_grid() {
                 // SAFETY: block has >= size bytes writable.
                 unsafe { std::ptr::write_bytes(p, 0x5a, size) };
                 // SAFETY: pointer allocated above.
-                yimalloc::benchmark_dealloc(p, size, align);
+                unsafe { yimalloc::benchmark_dealloc(p, size, align) };
             }
         }
     });
@@ -64,7 +64,7 @@ fn sampled_large_alignment_grid() {
                 // SAFETY: >= size bytes writable.
                 unsafe { std::ptr::write_bytes(p, 0x33, size.min(4096)) };
                 // SAFETY: pointer allocated above.
-                yimalloc::benchmark_dealloc(p, size, align);
+                unsafe { yimalloc::benchmark_dealloc(p, size, align) };
             }
         }
     });
@@ -86,7 +86,7 @@ fn sixty_four_kib_alignments() {
                 // SAFETY: >= size bytes writable.
                 unsafe { std::ptr::write_bytes(p, 0x77, size) };
                 // SAFETY: pointer allocated above.
-                yimalloc::benchmark_dealloc(p, size, align);
+                unsafe { yimalloc::benchmark_dealloc(p, size, align) };
             }
         }
     });

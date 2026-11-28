@@ -38,16 +38,16 @@ fn main() {
                     // SAFETY: block has >= size writable bytes.
                     unsafe { std::ptr::write_volatile(p, 0x5a) };
                     // SAFETY: pointer from benchmark_alloc(size,16).
-                    yimalloc::benchmark_dealloc(p, size, 16);
+                    unsafe { yimalloc::benchmark_dealloc(p, size, 16) };
                 }
                 sampler.push_ns(start.elapsed().as_nanos() as u64);
             }
             let ps = sampler.percentiles();
-            for (p, ns) in ps {
-                let label = match p as usize {
-                    50 => "p50",
-                    99 => "p99",
-                    100 => "p999",
+            for (i, (_p, ns)) in ps.iter().enumerate() {
+                let metric_label = match i {
+                    0 => "p50",
+                    1 => "p99",
+                    2 => "p999",
                     _ => "p9999",
                 };
                 bench_line(
@@ -55,9 +55,9 @@ fn main() {
                     if system { "system" } else { route },
                     &[
                         ("size", size.to_string()),
-                        ("metric", label.into()),
+                        ("metric", metric_label.into()),
                         ("value_ns", ns.to_string()),
-                        ("value_us", format!("{:.3}", ns as f64 / 1000.0)),
+                        ("value_us", format!("{:.3}", *ns as f64 / 1000.0)),
                     ],
                 );
             }

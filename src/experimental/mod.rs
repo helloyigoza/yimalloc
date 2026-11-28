@@ -8,8 +8,8 @@ pub(crate) mod arena;
 pub(crate) mod bitmap;
 #[cfg(feature = "x-freelist")]
 pub(crate) mod freelist;
-// Non-dereferencing page-ownership table: bitmap pages are 1 MiB, so masking a
-// foreign (classical) pointer's address could land in unmapped memory.
+// Non-dereferencing page-ownership table: avoids masking and dereferencing
+// foreign pointers that may not belong to `bitmap`'s 64 KiB pages.
 #[cfg(feature = "x-bitmap")]
 pub(crate) mod registry;
 #[cfg(feature = "x-slab")]

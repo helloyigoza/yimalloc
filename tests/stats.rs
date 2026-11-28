@@ -22,7 +22,7 @@ fn balanced_churn(rounds: usize, size: usize, align: usize) {
         // SAFETY: block has >= size writable bytes.
         unsafe { std::ptr::write_bytes(p, 0x7f, size) };
         // SAFETY: pointer allocated above.
-        benchmark_dealloc(p, size, align);
+        unsafe { benchmark_dealloc(p, size, align) };
     }
 }
 

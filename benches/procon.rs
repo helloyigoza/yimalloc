@@ -12,6 +12,7 @@
 mod common;
 
 use common::{alloc_name, bench_line, fmt3, scaled_ops, sys_alloc, sys_dealloc, table, Lcg};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::Layout;
 use std::sync::Barrier;
@@ -27,8 +28,12 @@ struct PaddedAtomic(AtomicUsize);
 
 struct RingSlot {
     ready: PaddedAtomic,
-    ptrs: [usize; BATCH],
+    ptrs: UnsafeCell<[usize; BATCH]>,
 }
+
+// SAFETY: `ptrs` is only accessed exclusively by the producer while `ready == 0`
+// and by the consumer while `ready != 0`, synchronized by Acquire/Release on `ready`.
+unsafe impl Sync for RingSlot {}
 
 struct LockFreeRing {
     slots: Vec<RingSlot>,
@@ -40,7 +45,7 @@ impl LockFreeRing {
         for _ in 0..cap {
             slots.push(RingSlot {
                 ready: PaddedAtomic(AtomicUsize::new(0)),
-                ptrs: [0; BATCH],
+                ptrs: UnsafeCell::new([0; BATCH]),
             });
         }
         Self { slots }
@@ -102,25 +107,26 @@ fn main() {
 fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, u128, f64) {
     let batches_per_pair = (total_ops / pairs / BATCH).max(64);
     let rings: Vec<LockFreeRing> = (0..pairs).map(|_| LockFreeRing::new(RING_CAP)).collect();
-    let barrier = Barrier::new(pairs * 2);
+    let ready_barrier = Barrier::new(pairs * 2 + 1);
+    let go_barrier = Barrier::new(pairs * 2 + 1);
 
-    let start = Instant::now();
-    std::thread::scope(|s| {
+    let start = std::thread::scope(|s| {
         for ring in &rings {
-            let b = &barrier;
+            let rb = &ready_barrier;
+            let gb = &go_barrier;
             s.spawn(move || {
-                b.wait();
+                rb.wait();
+                gb.wait();
                 for step in 0..batches_per_pair {
                     let slot_idx = step % RING_CAP;
                     // Wait for consumer to finish reading this slot (ready == 0).
                     while ring.slots[slot_idx].ready.0.load(Ordering::Acquire) != 0 {
                         core::hint::spin_loop();
                     }
-                    // SAFETY: producer exclusively owns slot_idx while ready == 0.
-                    let slot = unsafe {
-                        &mut *(ring.slots.as_ptr().add(slot_idx) as *mut RingSlot)
-                    };
-                    for item in &mut slot.ptrs {
+                    // SAFETY: producer exclusively owns `ptrs` while `ready == 0`
+                    // (established via Acquire above); `ready` is outside UnsafeCell.
+                    let ptrs = unsafe { &mut *ring.slots[slot_idx].ptrs.get() };
+                    for item in ptrs.iter_mut() {
                         let p = if system {
                             unsafe { sys_alloc(PROCON_SIZE, 16) }
                         } else {
@@ -130,29 +136,36 @@ fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, u128, f64
                         unsafe { std::ptr::write_volatile(p, 0x3A) };
                         *item = p as usize;
                     }
-                    slot.ready.0.store(1, Ordering::Release);
+                    ring.slots[slot_idx].ready.0.store(1, Ordering::Release);
                 }
             });
             s.spawn(move || {
-                b.wait();
+                rb.wait();
+                gb.wait();
                 for step in 0..batches_per_pair {
                     let slot_idx = step % RING_CAP;
                     while ring.slots[slot_idx].ready.0.load(Ordering::Acquire) == 0 {
                         core::hint::spin_loop();
                     }
-                    let slot = &ring.slots[slot_idx];
-                    for &addr in &slot.ptrs {
+                    // SAFETY: consumer exclusively reads `ptrs` while `ready != 0`.
+                    let ptrs = unsafe { &*ring.slots[slot_idx].ptrs.get() };
+                    for &addr in ptrs.iter() {
                         let p = addr as *mut u8;
                         if system {
                             unsafe { sys_dealloc(p, PROCON_SIZE, 16) };
                         } else {
-                            yimalloc::benchmark_dealloc(p, PROCON_SIZE, 16);
+                            // SAFETY: `p` came from `benchmark_alloc(PROCON_SIZE, 16)`.
+                            unsafe { yimalloc::benchmark_dealloc(p, PROCON_SIZE, 16) };
                         }
                     }
-                    slot.ready.0.store(0, Ordering::Release);
+                    ring.slots[slot_idx].ready.0.store(0, Ordering::Release);
                 }
             });
         }
+        ready_barrier.wait();
+        let start = Instant::now();
+        go_barrier.wait();
+        start
     });
     let elapsed_ns = start.elapsed().as_nanos().max(1);
     let achieved = (pairs * batches_per_pair * BATCH) as u64;
@@ -185,15 +198,17 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
         })
         .collect();
 
-    let barrier = Barrier::new(workers);
-    let start = Instant::now();
-    std::thread::scope(|s| {
+    let ready_barrier = Barrier::new(workers + 1);
+    let go_barrier = Barrier::new(workers + 1);
+    let start = std::thread::scope(|s| {
         for tid in 0..workers {
             let slots_ref = &slots;
-            let b = &barrier;
+            let rb = &ready_barrier;
+            let gb = &go_barrier;
             s.spawn(move || {
                 let mut rng = Lcg::new(0x9E37_79B9_7F4A_7C15 ^ (tid as u64 + 1));
-                b.wait();
+                rb.wait();
+                gb.wait();
                 for _ in 0..ops_per_worker {
                     let idx = rng.below(TABLE_LEN);
                     let new_size = 16 + rng.below(64) * 16;
@@ -214,19 +229,25 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
                         if system {
                             unsafe { sys_dealloc(old_p as *mut u8, old_size, 16) };
                         } else {
-                            yimalloc::benchmark_dealloc(old_p as *mut u8, old_size, 16);
+                            // SAFETY: `old_p` came from `benchmark_alloc(old_size, 16)`.
+                            unsafe { yimalloc::benchmark_dealloc(old_p as *mut u8, old_size, 16) };
                         }
                     } else {
                         // Slot temporarily claimed by another thread: drop new_p directly.
                         if system {
                             unsafe { sys_dealloc(new_p, new_size, 16) };
                         } else {
-                            yimalloc::benchmark_dealloc(new_p, new_size, 16);
+                            // SAFETY: `new_p` came from `benchmark_alloc(new_size, 16)`.
+                            unsafe { yimalloc::benchmark_dealloc(new_p, new_size, 16) };
                         }
                     }
                 }
             });
         }
+        ready_barrier.wait();
+        let start = Instant::now();
+        go_barrier.wait();
+        start
     });
     let elapsed_ns = start.elapsed().as_nanos().max(1);
 
@@ -237,7 +258,8 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
             if system {
                 unsafe { sys_dealloc(p as *mut u8, size, 16) };
             } else {
-                yimalloc::benchmark_dealloc(p as *mut u8, size, 16);
+                // SAFETY: `p` came from `benchmark_alloc(size, 16)`.
+                unsafe { yimalloc::benchmark_dealloc(p as *mut u8, size, 16) };
             }
         }
     }
@@ -250,13 +272,15 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
 fn bench_vec_grow(workers: usize, ops: usize, system: bool) -> (u64, u128, f64) {
     const STEPS: [usize; 10] = [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
     let ops_per_worker = (ops / workers).max(2_000);
-    let barrier = Barrier::new(workers);
-    let start = Instant::now();
-    std::thread::scope(|s| {
+    let ready_barrier = Barrier::new(workers + 1);
+    let go_barrier = Barrier::new(workers + 1);
+    let start = std::thread::scope(|s| {
         for _ in 0..workers {
-            let b = &barrier;
+            let rb = &ready_barrier;
+            let gb = &go_barrier;
             s.spawn(move || {
-                b.wait();
+                rb.wait();
+                gb.wait();
                 for _ in 0..ops_per_worker {
                     let mut sz = STEPS[0];
                     let mut p = if system {
@@ -275,7 +299,8 @@ fn bench_vec_grow(workers: usize, ops: usize, system: bool) -> (u64, u128, f64) 
                                 )
                             }
                         } else {
-                            yimalloc::benchmark_realloc(p, sz, 16, next)
+                            // SAFETY: `p` came from `benchmark_alloc`/`benchmark_realloc`.
+                            unsafe { yimalloc::benchmark_realloc(p, sz, 16, next) }
                         };
                         assert!(!p.is_null());
                         unsafe { std::ptr::write_volatile(p, 0x42) };
@@ -284,11 +309,16 @@ fn bench_vec_grow(workers: usize, ops: usize, system: bool) -> (u64, u128, f64) 
                     if system {
                         unsafe { sys_dealloc(p, sz, 16) };
                     } else {
-                        yimalloc::benchmark_dealloc(p, sz, 16);
+                        // SAFETY: `p` came from `benchmark_alloc`/`benchmark_realloc`.
+                        unsafe { yimalloc::benchmark_dealloc(p, sz, 16) };
                     }
                 }
             });
         }
+        ready_barrier.wait();
+        let start = Instant::now();
+        go_barrier.wait();
+        start
     });
     let elapsed_ns = start.elapsed().as_nanos().max(1);
     let achieved = (workers * ops_per_worker * STEPS.len()) as u64;

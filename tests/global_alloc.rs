@@ -14,17 +14,19 @@ use std::sync::mpsc;
 
 #[test]
 fn std_collections_and_threads_under_global_allocator() {
+    let n_map = if cfg!(miri) { 150u64 } else { 5_000u64 };
+    let n_per_prod = if cfg!(miri) { 60usize } else { 2_000usize };
     let mut map: HashMap<String, Vec<u64>> = HashMap::new();
     let mut btree: BTreeMap<u64, String> = BTreeMap::new();
-    for i in 0..5_000u64 {
+    for i in 0..n_map {
         let k = format!("key-{i:05}");
         let v: Vec<u64> = (0..(i % 64) + 1).map(|j| i ^ j).collect();
         map.insert(k.clone(), v);
         btree.insert(i, k);
     }
-    assert_eq!(map.len(), 5_000);
-    assert_eq!(btree.len(), 5_000);
-    for i in 0..5_000u64 {
+    assert_eq!(map.len(), n_map as usize);
+    assert_eq!(btree.len(), n_map as usize);
+    for i in 0..n_map {
         let k = btree.get(&i).unwrap();
         assert_eq!(map.get(k).unwrap().len(), ((i % 64) + 1) as usize);
     }
@@ -35,7 +37,7 @@ fn std_collections_and_threads_under_global_allocator() {
         .map(|tid| {
             let tx = tx.clone();
             std::thread::spawn(move || {
-                for i in 0..2_000usize {
+                for i in 0..n_per_prod {
                     let size = 16 + ((i * 97 + tid * 31) % 24_000);
                     let mut buf = vec![(tid as u8).wrapping_add(i as u8); size];
                     buf[size - 1] = 0xEE;
@@ -51,7 +53,7 @@ fn std_collections_and_threads_under_global_allocator() {
         assert_eq!(*buf.last().unwrap(), 0xEE);
         received += 1;
     }
-    assert_eq!(received, 8_000);
+    assert_eq!(received, 4 * n_per_prod);
     for h in producers {
         h.join().unwrap();
     }
@@ -114,6 +116,29 @@ fn allocation_during_tls_teardown_is_safe() {
         seed.push(1);
         std::hint::black_box(&seed);
         DROPPER.with(|_| {});
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn allocation_during_tls_teardown_with_early_dropper_is_safe() {
+    struct TlsDrop;
+    impl Drop for TlsDrop {
+        fn drop(&mut self) {
+            let v: Vec<u64> = (0..128).collect();
+            assert_eq!(v.iter().sum::<u64>(), 127 * 64);
+            let big: Vec<u8> = vec![0xCD; 32 * 1024];
+            assert_eq!(big[32 * 1024 - 1], 0xCD);
+        }
+    }
+    thread_local! {
+        static EARLY_DROPPER: TlsDrop = const { TlsDrop };
+    }
+
+    std::thread::spawn(|| {
+        // Touch EARLY_DROPPER before any explicit heap allocation in the closure.
+        EARLY_DROPPER.with(|_| {});
     })
     .join()
     .unwrap();

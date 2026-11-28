@@ -14,13 +14,10 @@
 //! All backing memory comes from `std::alloc::System` explicitly, so installing
 //! this crate as `#[global_allocator]` never recurses.
 
-#![cfg_attr(not(test), no_std)]
 // W4-owned experiment modules use explicit index loops; leave their code untouched.
 #![allow(clippy::needless_range_loop)]
 // W4-owned experiment test helpers contain redundant usize casts.
 #![allow(clippy::unnecessary_cast)]
-
-extern crate std;
 
 pub mod class;
 pub mod classical;
@@ -88,10 +85,7 @@ fn route(size: usize, align: usize) -> Route {
     if size == 0 {
         Route::Classical
     } else if size > BIG_MAX || align > 16 {
-        if class::class_for_layout(size, align, BIG_MAX).is_some() && align <= 16 {
-            // Unreachable since size <= BIG_MAX && align <= 16 handled below.
-            Route::Classical
-        } else if class::class_for_layout(size, align, BIG_MAX).is_some() {
+        if class::class_for_layout(size, align, BIG_MAX).is_some() {
             Route::Classical
         } else {
             Route::Big
@@ -184,6 +178,29 @@ unsafe fn big_alloc(layout: Layout) -> *mut u8 {
 
 #[cold]
 #[inline(never)]
+unsafe fn big_alloc_zeroed(layout: Layout) -> *mut u8 {
+    let sys_layout = match big_sys_layout(layout) {
+        Some(l) => l,
+        None => return core::ptr::null_mut(),
+    };
+    if let Some(p) = classical::large_cache_pop(sys_layout.size(), sys_layout.align()) {
+        // Cached blocks may contain stale data; zero only the requested bytes.
+        // SAFETY: `p` has at least `sys_layout.size() >= layout.size()` bytes.
+        unsafe { core::ptr::write_bytes(p, 0, layout.size()) };
+        stats::note_alloc(layout.size());
+        return p;
+    }
+    // SAFETY: non-empty size, power-of-two align; System.alloc_zeroed preserves
+    // OS copy-on-write zero pages without faulting every page upfront.
+    let p = unsafe { System.alloc_zeroed(sys_layout) };
+    if !p.is_null() {
+        stats::note_alloc(layout.size());
+    }
+    p
+}
+
+#[cold]
+#[inline(never)]
 unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
     let sys_layout = match big_sys_layout(layout) {
         Some(l) => l,
@@ -199,7 +216,12 @@ unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
 
 /// Grow/shrink a big block in place with `System.realloc`.
 unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    let old_sys = match big_sys_layout(layout) {
+    let old_norm = layout.size().max(1);
+    let old_layout = match Layout::from_size_align(old_norm, layout.align()) {
+        Ok(l) => l,
+        Err(_) => return core::ptr::null_mut(),
+    };
+    let old_sys = match big_sys_layout(old_layout) {
         Some(l) => l,
         None => return core::ptr::null_mut(),
     };
@@ -211,12 +233,16 @@ unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *
         Some(l) => l,
         None => return core::ptr::null_mut(),
     };
+    if old_sys == new_sys {
+        stats::note_realloc(old_norm, new_size);
+        return ptr;
+    }
     // `System.realloc` only preserves alignment <= 16 reliably on glibc.
     if old_sys.align() <= 16 && new_sys.align() <= 16 {
         // SAFETY: `ptr` came from `System.alloc(old_sys)` and new_size > 0.
         let p = unsafe { System.realloc(ptr, old_sys, new_sys.size()) };
         if !p.is_null() {
-            stats::note_realloc(layout.size(), new_size);
+            stats::note_realloc(old_norm, new_size);
         }
         return p;
     }
@@ -228,8 +254,8 @@ unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *
     let copy = layout.size().min(new_size);
     // SAFETY: both blocks have >= `copy` bytes and do not overlap.
     unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy) };
-    // SAFETY: `ptr` was allocated with `layout`.
-    unsafe { big_dealloc(ptr, layout) };
+    // SAFETY: `ptr` was allocated with `old_layout`.
+    unsafe { big_dealloc(ptr, old_layout) };
     new_ptr
 }
 
@@ -453,8 +479,20 @@ unsafe impl GlobalAlloc for Yimalloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let norm_layout = if layout.size() == 0 {
+            match Layout::from_size_align(1, layout.align()) {
+                Ok(l) => l,
+                Err(_) => return core::ptr::null_mut(),
+            }
+        } else {
+            layout
+        };
+        if class::class_for_layout(norm_layout.size(), norm_layout.align(), BIG_MAX).is_none() {
+            // SAFETY: non-empty big layout routed directly to big zeroed path.
+            return unsafe { big_alloc_zeroed(norm_layout) };
+        }
         // SAFETY: delegate to our alloc with the same preconditions.
-        let p = unsafe { self.alloc(layout) };
+        let p = unsafe { raw_alloc(norm_layout) };
         if p.is_null() {
             return p;
         }
@@ -483,7 +521,7 @@ unsafe impl GlobalAlloc for Yimalloc {
 
         // Fast path: both requests resolve to the exact same size class.
         if old_class.is_some() && old_class == new_class {
-            stats::note_realloc(layout.size(), new_size);
+            stats::note_realloc(old_norm, new_size);
             return ptr;
         }
 
@@ -528,9 +566,12 @@ pub fn benchmark_alloc(size: usize, align: usize) -> *mut u8 {
 }
 
 /// Free a pointer returned by `benchmark_alloc`.
+///
+/// # Safety
+/// `p` must be null or a live pointer returned by `benchmark_alloc(size, align)`
+/// (or `benchmark_realloc`) that has not yet been freed.
 #[inline(always)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn benchmark_dealloc(p: *mut u8, size: usize, align: usize) {
+pub unsafe fn benchmark_dealloc(p: *mut u8, size: usize, align: usize) {
     if p.is_null() {
         return;
     }
@@ -543,9 +584,17 @@ pub fn benchmark_dealloc(p: *mut u8, size: usize, align: usize) {
 }
 
 /// Reallocate a pointer returned by `benchmark_alloc` (mirrors `GlobalAlloc::realloc`).
+///
+/// # Safety
+/// `p` must be null or a live pointer returned by `benchmark_alloc(old_size, align)`
+/// (or `benchmark_realloc`) that has not yet been freed.
 #[inline(always)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn benchmark_realloc(p: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
+pub unsafe fn benchmark_realloc(
+    p: *mut u8,
+    old_size: usize,
+    align: usize,
+    new_size: usize,
+) -> *mut u8 {
     let layout = match Layout::from_size_align(old_size.max(1), align.max(1)) {
         Ok(l) => l,
         Err(_) => return core::ptr::null_mut(),
@@ -567,12 +616,14 @@ mod tests {
                 assert_eq!((p as usize) % align, 0, "bad alignment size={size}");
                 // SAFETY: block has >= size writable bytes.
                 unsafe { core::ptr::write_bytes(p, 0xa5, size.min(64)) };
-                benchmark_dealloc(p, size, align);
+                // SAFETY: `p` came from `benchmark_alloc(size, align)`.
+                unsafe { benchmark_dealloc(p, size, align) };
             }
         }
         let p = benchmark_alloc(0, 8);
         assert!(!p.is_null());
-        benchmark_dealloc(p, 0, 8);
+        // SAFETY: `p` came from `benchmark_alloc(0, 8)`.
+        unsafe { benchmark_dealloc(p, 0, 8) };
     }
 
     #[test]
@@ -582,7 +633,8 @@ mod tests {
         assert_eq!((p as usize) % 65536, 0);
         // SAFETY: block has >= 4096 writable bytes.
         unsafe { core::ptr::write_bytes(p, 0x33, 4096) };
-        benchmark_dealloc(p, 4096, 65536);
+        // SAFETY: `p` came from `benchmark_alloc(4096, 65536)`.
+        unsafe { benchmark_dealloc(p, 4096, 65536) };
     }
 
     #[test]

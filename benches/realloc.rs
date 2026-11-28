@@ -4,9 +4,10 @@
 
 mod common;
 
-use common::{alloc_name, bench_line, fmt3, scaled_ops, sys_alloc, sys_dealloc, table};
+use common::{alloc_name, bench_line, fmt3, median, scaled_ops, sys_alloc, sys_dealloc, table};
 
 const DEFAULT_OPS: usize = 50_000;
+const ROUNDS: usize = 3;
 const ALIGN: usize = 16;
 const LADDER: [usize; 11] = [
     64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
@@ -15,30 +16,65 @@ const LADDER: [usize; 11] = [
 fn main() {
     let ops = scaled_ops(DEFAULT_OPS);
     let route = alloc_name();
-    println!("# suite=realloc alloc={route} ops={ops} ladder=64..65536");
+    println!("# suite=realloc alloc={route} ops={ops} rounds={ROUNDS} ladder=64..65536");
     println!(
-        "# method: full grow+shrink ladder per op; System uses std::alloc::realloc;"
+        "# method: interleaved A/B rounds (median of {ROUNDS}); full grow+shrink ladder per op;"
     );
-    println!("#         yimalloc uses benchmark_realloc (delegates to GlobalAlloc::realloc)");
+    println!("#         System uses std::alloc::realloc; yimalloc uses benchmark_realloc");
 
-    let mut rows = Vec::new();
-    for (label, alloc_impl) in [("yimalloc", "yimalloc"), ("system", "system")] {
-        let ns = ladder_ops(ops, alloc_impl == "system");
+    let mut yi_rounds = Vec::with_capacity(ROUNDS);
+    let mut sys_rounds = Vec::with_capacity(ROUNDS);
+    for round in 0..ROUNDS {
+        let (yi, sys) = if round % 2 == 0 {
+            let yi = ladder_ops(ops, false);
+            let sys = ladder_ops(ops, true);
+            (yi, sys)
+        } else {
+            let sys = ladder_ops(ops, true);
+            let yi = ladder_ops(ops, false);
+            (yi, sys)
+        };
+        yi_rounds.push(yi);
+        sys_rounds.push(sys);
         bench_line(
             "realloc",
-            if alloc_impl == "system" {
-                "system"
-            } else {
-                route
-            },
+            route,
+            &[
+                ("pattern", "grow_shrink".into()),
+                ("round", (round + 1).to_string()),
+                ("metric", "ns_per_op".into()),
+                ("value", fmt3(yi)),
+            ],
+        );
+        bench_line(
+            "realloc",
+            "system",
+            &[
+                ("pattern", "grow_shrink".into()),
+                ("round", (round + 1).to_string()),
+                ("metric", "ns_per_op".into()),
+                ("value", fmt3(sys)),
+            ],
+        );
+    }
+    let yi_med = median(yi_rounds);
+    let sys_med = median(sys_rounds);
+    for (alloc, ns) in [(route, yi_med), ("system", sys_med)] {
+        bench_line(
+            "realloc",
+            alloc,
             &[
                 ("pattern", "grow_shrink".into()),
                 ("metric", "ns_per_op".into()),
                 ("value", fmt3(ns)),
+                ("stat", "median".into()),
             ],
         );
-        rows.push(vec![label.into(), fmt3(ns)]);
     }
+    let rows = vec![
+        vec!["yimalloc".into(), fmt3(yi_med)],
+        vec!["system".into(), fmt3(sys_med)],
+    ];
     println!();
     println!("# ns/op for one complete grow+shrink ladder (lower is better)");
     table(&["alloc", "ns/op"], &rows);
@@ -87,7 +123,7 @@ fn ladder_ops(ops: usize, system: bool) -> f64 {
                 }
             } else {
                 // SAFETY: p came from benchmark_alloc(size,16), next > 0.
-                let q = yimalloc::benchmark_realloc(p, size, ALIGN, next);
+                let q = unsafe { yimalloc::benchmark_realloc(p, size, ALIGN, next) };
                 if q.is_null() {
                     std::process::abort();
                 }
@@ -111,7 +147,7 @@ fn ladder_ops(ops: usize, system: bool) -> f64 {
                 }
             } else {
                 // SAFETY: p came from benchmark_alloc/realloc(size,16), prev > 0.
-                let q = yimalloc::benchmark_realloc(p, size, ALIGN, prev);
+                let q = unsafe { yimalloc::benchmark_realloc(p, size, ALIGN, prev) };
                 if q.is_null() {
                     std::process::abort();
                 }
@@ -126,7 +162,7 @@ fn ladder_ops(ops: usize, system: bool) -> f64 {
             unsafe { sys_dealloc(p, size, ALIGN) };
         } else {
             // SAFETY: p from benchmark_alloc(size,16).
-            yimalloc::benchmark_dealloc(p, size, ALIGN);
+            unsafe { yimalloc::benchmark_dealloc(p, size, ALIGN) };
         }
     })
 }
@@ -136,11 +172,15 @@ fn sys_realloc_step(old: usize, new: usize, ops: usize) -> f64 {
     common::time_ops("sys_realloc_step", ops as u64, || {
         let layout = std::alloc::Layout::from_size_align(old, ALIGN).unwrap();
         // SAFETY: layout valid and non-zero; pointer freed immediately.
-        let p = unsafe { sys_alloc(old, ALIGN) };
+        let p = std::hint::black_box(unsafe { sys_alloc(old, ALIGN) });
         assert!(!p.is_null(), "allocation failed");
+        // SAFETY: p has at least `old` writable bytes.
+        unsafe { std::ptr::write_volatile(p, 0x11) };
         // SAFETY: p allocated with `layout`; new size non-zero.
-        let q = unsafe { std::alloc::realloc(p, layout, new) };
+        let q = std::hint::black_box(unsafe { std::alloc::realloc(p, layout, new) });
         assert!(!q.is_null(), "realloc failed");
+        // SAFETY: q has at least `new` writable bytes.
+        unsafe { std::ptr::write_volatile(q, 0x22) };
         // SAFETY: q allocated with layout (new,16).
         unsafe { sys_dealloc(q, new, ALIGN) };
     })

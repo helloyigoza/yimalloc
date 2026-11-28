@@ -637,7 +637,7 @@ Birim: ns/op (düşük iyi); tek thread `alloc_churn`, `YIMALLOC_BENCH_OPS=20000
 
 **Gecikme (latency, tek thread).** Aşağıdaki değerler gerçek `BENCH|` latency satırlarından birebirdir; bu raporun önceki taslağındaki hatalı gecikme değerleri (klasik için 30/40 ns) kaldırılmış ve yerine ölçülen değerler konmuştur. Örneklem sayısı 20.000'dir.
 
-| Varyant / boyut | p50 | p99 | Ek p99 kesitleri | max |
+| Varyant / boyut | p50 | p99 | p99.9 / p99.99 *(önceki `p as usize` kesmesi nedeniyle p99 olarak etiketlenmişti)* | max |
 |---|---|---|---|---|
 | Klasik 64 B | 50 ns | 70 ns | 140 ns, 15.520 ns | 62.271 ns |
 | `System` 64 B | 20 ns | 30 ns | 120 ns, 220 ns | 220 ns |
@@ -827,7 +827,7 @@ Bu alt bölümdeki tüm sayılar, `stats` feature'ı **kapalı** (varsayılan) v
 - Tek thread'de `System`'e olan fark 16 B'de ≈1,9× (7,055 vs 3,655), 1024 B'de ≈2,8×'tir; remediasyon öncesi bu fark ≈9,1× idi.
 - 4–8 thread'de classical `System`'i geçer (yukarıdaki tablo).
 - Öncelikli takip işleri: (i) sınıf başına merkezî liste çekişmesi (kalan MT sınırı: 8 thread'de ideal 8×'e karşı 4,30×); (ii) tek thread'de `System`'e olan ≈2× farkı kapatmak (tcache hit-path talimat sayısı); (iii) `x-freelist`/`x-arena`/`x-bitmap` abort onarımını tamamlamak.
-- Açık kalan sınırlar: sayfa belleği OS'a iade edilmiyor (`collect()` yok — sağlam bir quiescence kanıtı olmadan yayınlanmadı), thread çıkışında tcache blokları sızıyor (sınırlı), MSRV 1.75 yerelde doğrulanmadı, `x-transfer` uygulanmadı.
+- **Tarihsel (§11.7) not:** Bu alt bölümdeki sayılar, 4-shard `TRANSFER` önbelleği, sayfa geri kazanımı (`return_blocks_to_pages`), `exit_guard` TLS çıkışı ve denetim sonrası harness/güvenlik düzeltmeleri (ör. `alloc_churn` gerçek 256 slot halkası + `black_box`, `rss` `drop(kept)`, `latency` indeks eşlemesi, `multithread` sabit toplam iş/barrier zamanlaması, `procon` `UnsafeCell`) öncesine aittir; güncel durum için `BENCHMARKS.md` ve `TEST_RESULTS.md` dosyalarına bakınız.
 - Miri: `MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo +nightly miri test --lib` → **exit 0, 16 test geçti** (136 s); izolasyon açıkken yalnızca `/proc/self/status` erişimi desteklenmediği için durur, UB yoktur.
 
 #### 11.7.1 Deneysel abort onarımı ve düzeltilmiş sonuçlar

@@ -11,9 +11,6 @@
 //! Usage: `cargo bench --bench micro`
 //!        `YIMALLOC_MICRO_ITERS=5000000 cargo bench --bench micro`
 
-// W2 is adding the `stats` feature; this bench must compile before that lands.
-#![allow(unexpected_cfgs)]
-
 mod common;
 
 use common::{bench_line, fmt3, median};
@@ -96,7 +93,8 @@ fn main() {
                     let p = black_box(yimalloc::benchmark_alloc(size, align));
                     assert!(!p.is_null(), "yimalloc micro allocation failed");
                     black_box(p);
-                    yimalloc::benchmark_dealloc(p, size, align);
+                    // SAFETY: `p` came from `benchmark_alloc(size, align)`.
+                    unsafe { yimalloc::benchmark_dealloc(p, size, align) };
                 })
             };
             let run_sys = || {

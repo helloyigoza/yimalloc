@@ -127,25 +127,87 @@ fn main() {
     );
 }
 
-/// One allocation/deallocation round; returns ns/op. `system` selects the
-/// std::alloc::System baseline instead of yimalloc's internal instance.
+#[inline(never)]
+fn yi_alloc(size: usize, align: usize) -> *mut u8 {
+    yimalloc::benchmark_alloc(std::hint::black_box(size), std::hint::black_box(align))
+}
+
+#[inline(never)]
+unsafe fn yi_dealloc(p: *mut u8, size: usize, align: usize) {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        yimalloc::benchmark_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+#[inline(never)]
+unsafe fn sys_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    // SAFETY: forwarded caller contract.
+    unsafe { sys_alloc(std::hint::black_box(size), std::hint::black_box(align)) }
+}
+
+#[inline(never)]
+unsafe fn sys_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        sys_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+/// One allocation/deallocation round cycling `LIVE` (256) live slots; returns ns/op.
+/// `system` selects the std::alloc::System baseline instead of yimalloc's internal instance.
 fn bench_round(size: usize, align: usize, ops: usize, system: bool) -> f64 {
-    if system {
+    let mut slots: Vec<*mut u8> = Vec::with_capacity(LIVE);
+    for _ in 0..LIVE {
+        let p = if system {
+            // SAFETY: non-zero size, power-of-two align, freed after timed loop.
+            unsafe { sys_alloc_ni(size, align) }
+        } else {
+            yi_alloc(size, align)
+        };
+        assert!(!p.is_null(), "pre-fill allocation failed");
+        // SAFETY: block has at least `size` writable bytes.
+        unsafe { std::ptr::write_volatile(p, size as u8) };
+        slots.push(p);
+    }
+    let mut idx = 0usize;
+    let ns = if system {
         common::time_ops("system", ops as u64, || unsafe {
-            // SAFETY: non-zero size, power-of-two align, ptr deallocated immediately.
-            let p = sys_alloc(size, align);
+            let p = std::hint::black_box(sys_alloc_ni(size, align));
             assert!(!p.is_null(), "System allocation failed");
             std::ptr::write_volatile(p, size as u8);
-            sys_dealloc(p, size, align);
+            let old = slots[idx];
+            slots[idx] = p;
+            idx = (idx + 1) & (LIVE - 1);
+            sys_dealloc_ni(old, size, align);
         })
     } else {
         common::time_ops("yimalloc", ops as u64, || unsafe {
-            // SAFETY: `benchmark_alloc` returns a block of at least `size` bytes
-            // aligned to `align`; it is freed exactly once with matching layout.
-            let p = yimalloc::benchmark_alloc(size, align);
+            let p = std::hint::black_box(yi_alloc(size, align));
             assert!(!p.is_null(), "yimalloc allocation failed");
             std::ptr::write_volatile(p, size as u8);
-            yimalloc::benchmark_dealloc(p, size, align);
+            let old = slots[idx];
+            slots[idx] = p;
+            idx = (idx + 1) & (LIVE - 1);
+            yi_dealloc(old, size, align);
         })
+    };
+    for p in slots {
+        if system {
+            // SAFETY: pointer allocated above with (size, align).
+            unsafe { sys_dealloc_ni(p, size, align) };
+        } else {
+            // SAFETY: pointer allocated above with (size, align).
+            unsafe { yi_dealloc(p, size, align) };
+        }
     }
+    ns
 }

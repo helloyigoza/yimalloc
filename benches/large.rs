@@ -75,6 +75,68 @@ fn main() {
         );
         rows.push(vec![size.to_string(), fmt3(yi), fmt3(yi / sys), fmt3(sys)]);
     }
+
+    // Rotating multi-live-block workload exceeding LargeCache's 16-slot / 16 MiB cap.
+    let mut mix_yi_r = Vec::new();
+    let mut mix_sys_r = Vec::new();
+    let mix_ops = ops.min(4_000);
+    for round_idx in 0..ROUNDS {
+        let yi = mixed_live_round(mix_ops, false);
+        let sys = mixed_live_round(mix_ops, true);
+        mix_yi_r.push(yi);
+        mix_sys_r.push(sys);
+        bench_line(
+            "large",
+            route,
+            &[
+                ("pattern", "mixed_live_32".into()),
+                ("round", (round_idx + 1).to_string()),
+                ("metric", "ns_per_op".into()),
+                ("value", fmt3(yi)),
+            ],
+        );
+        bench_line(
+            "large",
+            "system",
+            &[
+                ("pattern", "mixed_live_32".into()),
+                ("round", (round_idx + 1).to_string()),
+                ("metric", "ns_per_op".into()),
+                ("value", fmt3(sys)),
+            ],
+        );
+    }
+    let mix_yi = median(mix_yi_r);
+    let mix_sys = median(mix_sys_r);
+    bench_line(
+        "large",
+        route,
+        &[
+            ("pattern", "mixed_live_32".into()),
+            ("metric", "ns_per_op".into()),
+            ("value", fmt3(mix_yi)),
+            ("mops", fmt3(mops(mix_yi))),
+            ("stat", "median".into()),
+        ],
+    );
+    bench_line(
+        "large",
+        "system",
+        &[
+            ("pattern", "mixed_live_32".into()),
+            ("metric", "ns_per_op".into()),
+            ("value", fmt3(mix_sys)),
+            ("mops", fmt3(mops(mix_sys))),
+            ("stat", "median".into()),
+        ],
+    );
+    rows.push(vec![
+        "mixed_live_32".into(),
+        fmt3(mix_yi),
+        fmt3(mix_yi / mix_sys),
+        fmt3(mix_sys),
+    ]);
+
     println!();
     println!("# ns/op (lower is better); ratio = yimalloc/system");
     table(&["size_B", "yi_ns/op", "ratio", "sys_ns/op"], &rows);
@@ -97,7 +159,63 @@ fn one_round(size: usize, ops: usize, system: bool) -> f64 {
             unsafe { sys_dealloc(p, size, 16) };
         } else {
             // SAFETY: pointer from benchmark_alloc(size,16).
-            yimalloc::benchmark_dealloc(p, size, 16);
+            unsafe { yimalloc::benchmark_dealloc(p, size, 16) };
         }
     })
+}
+
+fn mixed_live_round(ops: usize, system: bool) -> f64 {
+    const MIX_SIZES: [usize; 8] = [
+        64 * 1024,
+        128 * 1024,
+        256 * 1024,
+        512 * 1024,
+        1024 * 1024,
+        2 * 1024 * 1024,
+        4 * 1024 * 1024,
+        8 * 1024 * 1024,
+    ];
+    const LIVE: usize = 32;
+    let mut slots: Vec<(*mut u8, usize)> = Vec::with_capacity(LIVE);
+    for i in 0..LIVE {
+        let size = MIX_SIZES[i % MIX_SIZES.len()];
+        let p = if system {
+            unsafe { sys_alloc(size, 16) }
+        } else {
+            yimalloc::benchmark_alloc(size, 16)
+        };
+        assert!(!p.is_null(), "large mixed pre-fill failed");
+        unsafe { std::ptr::write_volatile(p, 0x22) };
+        slots.push((p, size));
+    }
+    let mut idx = 0usize;
+    let mut size_step = 0usize;
+    let ns = common::time_ops("large_mixed_live", ops as u64, || {
+        let new_size = MIX_SIZES[size_step % MIX_SIZES.len()];
+        size_step += 1;
+        let p = if system {
+            unsafe { sys_alloc(new_size, 16) }
+        } else {
+            yimalloc::benchmark_alloc(new_size, 16)
+        };
+        assert!(!p.is_null(), "large mixed allocation failed");
+        unsafe { std::ptr::write_volatile(p, 0x22) };
+        let (old_p, old_size) = slots[idx];
+        slots[idx] = (p, new_size);
+        idx = (idx + 1) % LIVE;
+        if system {
+            unsafe { sys_dealloc(old_p, old_size, 16) };
+        } else {
+            // SAFETY: `old_p` came from `benchmark_alloc(old_size, 16)`.
+            unsafe { yimalloc::benchmark_dealloc(old_p, old_size, 16) };
+        }
+    });
+    for (p, size) in slots {
+        if system {
+            unsafe { sys_dealloc(p, size, 16) };
+        } else {
+            unsafe { yimalloc::benchmark_dealloc(p, size, 16) };
+        }
+    }
+    ns
 }

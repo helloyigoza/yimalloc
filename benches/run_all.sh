@@ -22,19 +22,21 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-BENCHES=(alloc_churn multithread mixed large realloc latency rss)
+BENCHES=(alloc_churn micro multithread procon mixed large realloc latency rss)
 TAG=$(printf '%s' "${*:-default}" | tr -c '[:alnum:]_=-' '_')
 OUT="target/bench-results/$(date -u +%Y%m%dT%H%M%SZ)_${TAG}"
 mkdir -p "$OUT"
 
 MODE=fast
 OPS=20000
+MICRO=20000
 FEATURE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --full)
       MODE=full
       OPS=""
+      MICRO=""
       shift
       ;;
     --features)
@@ -58,6 +60,8 @@ echo "# rustc=$(rustc --version) uname=$(uname -srm)" | tee -a "$OUT/all.log"
 
 export YIMALLOC_BENCH_OPS="${YIMALLOC_BENCH_OPS:-$OPS}"
 if [[ -z "$YIMALLOC_BENCH_OPS" ]]; then unset YIMALLOC_BENCH_OPS; fi
+export YIMALLOC_MICRO_ITERS="${YIMALLOC_MICRO_ITERS:-$MICRO}"
+if [[ -z "$YIMALLOC_MICRO_ITERS" ]]; then unset YIMALLOC_MICRO_ITERS; fi
 
 for bench in "${BENCHES[@]}"; do
   echo "=== running $bench ===" | tee -a "$OUT/all.log"
@@ -69,10 +73,12 @@ done
   echo "# consolidated $(date -u +%FT%TZ) mode=$MODE"
   echo "# Legend: BENCH|suite|alloc|... parse these lines for BENCHMARKS.md"
   grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=alloc_churn' | grep 'stat=median' || true
+  grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=micro' | grep 'stat=median' || true
   grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=large' | grep 'stat=median' || true
   grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=mixed' | grep 'ns_per_op' || true
   grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=multithread' || true
-  grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=latency' | grep -E 'metric=p(50|99|999)\|' || true
+  grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=procon' || true
+  grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=latency' | grep -E 'metric=p(50|99|999|9999)\|' || true
   grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=rss' || true
   grep -h '^BENCH|' $(find "$OUT" -maxdepth 1 -name '*.log' ! -name all.log) | grep 'suite=realloc' || true
 } > "$OUT/summary.txt"

@@ -10,22 +10,23 @@ Authoritative design documentation for the current implementation.
 
 ## Classical core (`src/classical.rs`)
 
-- **Pages:** 64 KiB, 64 KiB-aligned pages from `std::alloc::System`.
+- **Pages:** 64 KiB, 64 KiB-aligned pages from `std::alloc::System`, with `data_off = align_up(size_of::<PageFull>(), class_align(c))` verified at compile time for both 32-bit and 64-bit targets.
   - Bytes `0..16` (`PageHdr`): immutable header (`magic`, `class`, `data_off`, `stride`) written once before publication.
   - Bytes `16..` (`PageMeta`): strictly disjoint metadata (`in_use`, `capacity`, `in_avail`, `bump`, `end`, `free_list`, `prev_avail`, `next_avail`) accessed exclusively under `CENTRAL[c]`. Separating `PageHdr` and `PageMeta` prevents cross-thread aliasing UB when `debug_check` reads `PageHdr` concurrently with `refill`.
-- **Thread cache:** `const`-initialized `UnsafeCell<Tcache>` per thread. Each class `0..80` has an intrusive LIFO list capped at `(16384 / class_size).clamp(4, 128)` blocks; `batch(c) = cap / 2`.
-- **Sharded transfer cache & reclamation:** A 4-shard cache-line padded `TRANSFER[c]` array (`try_lock` across shards) handles O(1) cross-thread `batch(c)` chain handoff up to `~(64 KiB / (batch * class_size)).clamp(4, 64)` chains/class. Overflow flushes and glibc TLS thread-exit drains fall through to `CENTRAL[c]` and return blocks to their owning 64 KiB pages via `ptr & !0xFFFF`; when `in_use == 0`, excess empty pages are returned via `System.dealloc`.
-- **Large-object path (`src/lib.rs` + `LargeCache`):** Requests with rounded size > 16384 route to `big_alloc` / `big_dealloc` backed by `System` (with two sub-buckets per power of two in `(16 KiB ..= 1 MiB]` for `align <= 4096`) and a 16-slot thread-local `LargeCache` capped at 16 MiB, drained on thread exit.
+- **Thread cache:** `const`-initialized `UnsafeCell<Tcache>` per thread. Each class `0..80` uses a two-list split (`head` capped at `batch(c)` plus a `batch(c)`-block `spare` list, where `CAPS[c] = (16384 / class_size).clamp(4, 128)` and `batch(c) = CAPS[c] / 2`) so batch transfer and flushing are `O(1)`.
+- **Thread-exit guard:** `try_arm()` marks `state = DEAD` before calling `exit_guard::arm() -> bool` (avoiding re-entrancy/aliasing during TLS destructor registration on non-glibc targets). If `GUARD.try_with` fails during teardown, the thread stays `DEAD` (uncached) rather than leaking caches.
+- **Sharded transfer cache & reclamation:** A 4-shard cache-line padded `TRANSFER[c]` array (`try_lock` across shards) handles O(1) cross-thread `batch(c)` chain handoff up to `(MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS)` chains per shard. Overflow flushes and thread-exit drains fall through to `CENTRAL[c]` and return blocks to their owning 64 KiB pages via `ptr & !0xFFFF`; when `in_use == 0`, excess empty pages are linked via `PageMeta::next_avail` and unmapped via `System.dealloc` *after* dropping `CENTRAL[c]`.
+- **Large-object path (`src/lib.rs` + `LargeCache`):** Requests with rounded size > 16384 route to `big_alloc` / `big_alloc_zeroed` / `big_dealloc` backed by `System` (with two sub-buckets per power of two in `(16 KiB ..= 1 MiB]` for `align <= 4096`, `System.alloc_zeroed` on cache misses, and an in-place fast path when `old_sys == new_sys`) and a 16-slot thread-local `LargeCache` capped at 16 MiB, drained on thread exit.
 
 ## Feature precedence
 
 Default features are empty (`classical`). When experiment features are enabled for `size <= 16384 && align <= 16`, runtime precedence is:
 
-1. `x-freelist` (64 KiB pages, 64 shards/class, cap 4096 pages)
+1. `x-freelist` (64 KiB pages, 64 shards/class with O(1) `tail` tracking, cap 4096 pages)
 2. `x-transfer` (alias to `classical`)
 3. `x-slab` (64 KiB slabs, atomic bitmaps + remote queue, cap 4096 slabs)
-4. `x-arena` (176 KiB chunks, global arena + per-class free lists, cap 1024 chunks)
-5. `x-bitmap` (64 KiB pages, 4096-bit inline bitmap, cap 32 pages/class/thread, non-dereferencing `registry.rs`)
+4. `x-arena` (176 KiB chunks, global arena with atomic `[MIN_BASE, MAX_END)` prefilter and sorted `O(log n)` lookup + per-class free lists, cap 1024 chunks)
+5. `x-bitmap` (64 KiB pages, 4096-bit inline bitmap, `UnsafeCell` + re-entrancy guard, cap 32 pages/class/thread, non-dereferencing `registry.rs` capped at 50% load factor)
 6. `classical` (fallback on experiment null return, and sole route for `align > 16` up to `BIG_MAX`)
 
 ## Statistics (`src/stats.rs`)

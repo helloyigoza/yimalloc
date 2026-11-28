@@ -2,12 +2,12 @@
 name = "yimalloc"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.80"
 license = "MIT OR Apache-2.0"
 description = "A pure-Rust general-purpose memory allocator: classical size-class baseline plus feature-gated experimental designs, all benchmarked against std::alloc::System."
 repository = "https://github.com/helloyigoza/yimalloc"
 keywords = ["allocator", "memory", "malloc", "global-allocator"]
-categories = ["memory-management", "no-std"]
+categories = ["memory-management"]
 readme = "README.md"
 # Keep local build artifacts and repo-local test config out of published
 # packages. LICENSE-MIT / LICENSE-APACHE are intentionally NOT excluded.
@@ -27,7 +27,6 @@ path = "src/lib.rs"
 [dependencies]
 
 [dev-dependencies]
-criterion = "0.5"
 
 [features]
 default = []

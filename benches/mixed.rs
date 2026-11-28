@@ -117,6 +117,6 @@ fn free_one(p: *mut u8, size: usize, system: bool) {
         unsafe { sys_dealloc(p, size, ALIGN) };
     } else {
         // SAFETY: pointer came from benchmark_alloc with (size, ALIGN).
-        yimalloc::benchmark_dealloc(p, size, ALIGN);
+        unsafe { yimalloc::benchmark_dealloc(p, size, ALIGN) };
     }
 }

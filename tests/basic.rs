@@ -58,7 +58,7 @@ fn size_align_grid_writable_and_aligned() {
                     }
                 }
                 // SAFETY: pointer allocated above with these exact parameters.
-                yimalloc::benchmark_dealloc(p, size, align);
+                unsafe { yimalloc::benchmark_dealloc(p, size, align) };
             }
         }
     });
@@ -68,29 +68,48 @@ fn size_align_grid_writable_and_aligned() {
 fn zeroed_allocation_is_zero() {
     let _guard = locked();
     yimalloc::with_allocator(|| {
-        for &size in &[1usize, 16, 64, 4096, 65536] {
+        for &size in &[1usize, 16, 64, 4096, 65536, 128 * 1024] {
             for &align in &[1usize, 8, 64, 4096] {
                 let layout = Layout::from_size_align(size, align).unwrap();
                 // SAFETY: use the crate's public Yimalloc instance for alloc_zeroed.
                 let instance = yimalloc::Yimalloc::new();
-                let p = unsafe {
-                    <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::alloc_zeroed(&instance, layout)
-                };
-                assert!(
-                    !p.is_null(),
-                    "alloc_zeroed failed size={size} align={align}"
-                );
-                assert_eq!((p as usize) % align, 0);
-                // SAFETY: block has `size` bytes, all initialized to zero.
-                let bytes = unsafe { std::slice::from_raw_parts(p, size) };
-                assert!(
-                    bytes.iter().all(|&b| b == 0),
-                    "non-zero byte size={size} align={align}"
-                );
-                // SAFETY: pointer allocated above with matching layout.
-                unsafe {
-                    <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::dealloc(&instance, p, layout)
-                };
+                // Pre-dirty large cache on a second pass to verify cached zeroing too.
+                for dirty_pass in [false, true] {
+                    if dirty_pass {
+                        let dirty = unsafe {
+                            <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::alloc(&instance, layout)
+                        };
+                        assert!(!dirty.is_null());
+                        unsafe { std::ptr::write_bytes(dirty, 0xFE, size) };
+                        unsafe {
+                            <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::dealloc(
+                                &instance, dirty, layout,
+                            )
+                        };
+                    }
+                    let p = unsafe {
+                        <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::alloc_zeroed(
+                            &instance, layout,
+                        )
+                    };
+                    assert!(
+                        !p.is_null(),
+                        "alloc_zeroed failed size={size} align={align}"
+                    );
+                    assert_eq!((p as usize) % align, 0);
+                    // SAFETY: block has `size` bytes, all initialized to zero.
+                    let bytes = unsafe { std::slice::from_raw_parts(p, size) };
+                    assert!(
+                        bytes.iter().all(|&b| b == 0),
+                        "non-zero byte size={size} align={align}"
+                    );
+                    // SAFETY: pointer allocated above with matching layout.
+                    unsafe {
+                        <yimalloc::Yimalloc as std::alloc::GlobalAlloc>::dealloc(
+                            &instance, p, layout,
+                        )
+                    };
+                }
             }
         }
     });
@@ -114,7 +133,7 @@ fn pattern_preserved_across_grow_and_shrink() {
             let q = yimalloc::benchmark_alloc(next, align);
             assert!(!q.is_null());
             unsafe { std::ptr::copy_nonoverlapping(p, q, size.min(next)) };
-            yimalloc::benchmark_dealloc(p, size, align);
+            unsafe { yimalloc::benchmark_dealloc(p, size, align) };
             p = q;
             size = next;
             // Only the copied prefix was initialized; the tail is uninitialized.
@@ -133,7 +152,7 @@ fn pattern_preserved_across_grow_and_shrink() {
             assert!(!q.is_null());
             let copy = prev.min(checked);
             unsafe { std::ptr::copy_nonoverlapping(p, q, copy) };
-            yimalloc::benchmark_dealloc(p, size, align);
+            unsafe { yimalloc::benchmark_dealloc(p, size, align) };
             p = q;
             size = prev;
             unsafe {
@@ -145,7 +164,7 @@ fn pattern_preserved_across_grow_and_shrink() {
             }
         }
         // SAFETY: pointer allocated above.
-        yimalloc::benchmark_dealloc(p, size, align);
+        unsafe { yimalloc::benchmark_dealloc(p, size, align) };
     });
 }
 
@@ -181,7 +200,7 @@ fn stats_deltas_match_balanced_churn() {
         assert!(mid.live_allocations >= before.live_allocations + 1000);
         for p in ptrs {
             // SAFETY: pointers allocated above.
-            yimalloc::benchmark_dealloc(p, size, align);
+            unsafe { yimalloc::benchmark_dealloc(p, size, align) };
         }
         let after = yimalloc::heap_stats();
         assert!(
@@ -214,7 +233,7 @@ fn dealloc_from_another_thread_works() {
             // SAFETY: address came from an allocation in the parent thread with
             // (size, align); it is reconstructed and freed exactly once here.
             let p = addr as *mut u8;
-            yimalloc::benchmark_dealloc(p, size, align);
+            unsafe { yimalloc::benchmark_dealloc(p, size, align) };
         })
         .join()
         .expect("dealloc thread panicked");

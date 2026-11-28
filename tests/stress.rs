@@ -66,7 +66,7 @@ fn multithread_random_churn_stays_consistent() {
                             "thread {tid} contents corrupted size={size}"
                         );
                         // SAFETY: matching dealloc for that allocation.
-                        benchmark_dealloc(p, size, ALIGN);
+                        unsafe { benchmark_dealloc(p, size, ALIGN) };
                     } else {
                         // Realloc-style replacement: new size, preserve prefix.
                         let idx = rng.below(live.len());
@@ -79,7 +79,7 @@ fn multithread_random_churn_stays_consistent() {
                         // SAFETY: both blocks have at least `copy` valid bytes.
                         unsafe { std::ptr::copy_nonoverlapping(old, new, copy) };
                         // SAFETY: old pointer allocated in this thread.
-                        benchmark_dealloc(old, old_size, ALIGN);
+                        unsafe { benchmark_dealloc(old, old_size, ALIGN) };
                         // SAFETY: new block has >= new_size writable bytes.
                         unsafe { std::ptr::write_bytes(new, marker, new_size) };
                         live[idx] = (new, new_size, marker);
@@ -94,7 +94,7 @@ fn multithread_random_churn_stays_consistent() {
                         "thread {tid} final contents corrupted"
                     );
                     // SAFETY: matching dealloc.
-                    benchmark_dealloc(p, size, ALIGN);
+                    unsafe { benchmark_dealloc(p, size, ALIGN) };
                 }
             })
         })

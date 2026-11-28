@@ -35,11 +35,16 @@ struct PageHdr {
 #[derive(Clone, Copy)]
 struct Shard {
     head: usize,
+    tail: usize,
     len: usize,
 }
 
 impl Shard {
-    const EMPTY: Self = Self { head: 0, len: 0 };
+    const EMPTY: Self = Self {
+        head: 0,
+        tail: 0,
+        len: 0,
+    };
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -90,6 +95,9 @@ unsafe fn splice_onto(shard: &mut Shard, head: usize, tail: usize, len: usize) {
         return;
     }
     unsafe { *(tail as *mut usize) = shard.head };
+    if shard.head == 0 {
+        shard.tail = tail;
+    }
     shard.head = head;
     shard.len += len;
 }
@@ -113,24 +121,16 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
         return p;
     }
 
-    // Steal an entire chain from a neighbouring shard (up to 8 attempts).
+    // Steal an entire chain from a neighbouring shard in O(1) (up to 8 attempts).
     for step in 1..=8 {
         let victim = (my + step) & (SHARD_COUNT - 1);
-        if let Some((head, stolen_len)) = take_chain(c, victim) {
+        if let Some((head, tail, stolen_len)) = take_chain(c, victim) {
             // Return the first block directly to caller; splice any remainder
-            // onto `my` without clobbering concurrent frees.
+            // onto `my` without walking the list or clobbering concurrent frees.
             let rest = unsafe { *(head as *const usize) };
             let rest_len = stolen_len - 1;
             if rest_len > 0 && rest != 0 {
-                let mut tail = rest;
                 unsafe {
-                    loop {
-                        let nx = *(tail as *const usize);
-                        if nx == 0 {
-                            break;
-                        }
-                        tail = nx;
-                    }
                     let mut shard = lock(&shards()[c][my]);
                     splice_onto(&mut shard, rest, tail, rest_len);
                 }
@@ -187,6 +187,9 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     unsafe {
         let mut s = lock(&shards()[idx][shard]);
         *(ptr as *mut usize) = s.head;
+        if s.head == 0 {
+            s.tail = addr;
+        }
         s.head = addr;
         s.len += 1;
     }
@@ -201,20 +204,25 @@ fn pop(idx: usize, shard: usize) -> Option<*mut u8> {
     }
     let next = unsafe { *(head as *const usize) };
     s.head = next;
+    if next == 0 {
+        s.tail = 0;
+    }
     s.len -= 1;
     Some(head as *mut u8)
 }
 
-fn take_chain(idx: usize, shard: usize) -> Option<(usize, usize)> {
+fn take_chain(idx: usize, shard: usize) -> Option<(usize, usize, usize)> {
     let mut s = lock(&shards()[idx][shard]);
     if s.head == 0 || s.len == 0 {
         return None;
     }
     let head = s.head;
+    let tail = s.tail;
     let len = s.len;
     s.head = 0;
+    s.tail = 0;
     s.len = 0;
-    Some((head, len))
+    Some((head, tail, len))
 }
 
 fn reserve_page_slot() -> bool {
