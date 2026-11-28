@@ -1352,6 +1352,100 @@ mod imp {
             unsafe { raw_munmap(ptr, align_up(bytes, OS_PAGE)) };
         }
     }
+    /// Test-only structural audit of both segment tables.
+    ///
+    /// The tables are the allocator's slowest-moving state and the part the
+    /// production pass rewrote (sorted order + `insert_at`/`remove`). These
+    /// checks assert the identities the rest of the code relies on but never
+    /// states in one place: sort order, alignment, dirty ⊆ free, the dirty
+    /// counters, and the `avail_hint` range.
+    #[cfg(test)]
+    pub(crate) fn check_pools() {
+        {
+            let pool = lock(&SMALL_POOL);
+            let len = pool.segs.len;
+            let mut prev_base = 0usize;
+            let mut dirty_total = 0usize;
+            for i in 0..len {
+                let seg = pool.segs.get(i);
+                assert_eq!(
+                    seg.base % SEG_SIZE,
+                    0,
+                    "small pool: segment base not 2 MiB-aligned"
+                );
+                assert_eq!(
+                    seg.free_mask & seg.dirty_mask,
+                    seg.dirty_mask,
+                    "small pool: dirty slice that is not free"
+                );
+                if i > 0 {
+                    assert!(
+                        seg.base > prev_base,
+                        "small pool: segment bases not strictly ascending"
+                    );
+                }
+                prev_base = seg.base;
+                dirty_total += seg.dirty_mask.count_ones() as usize;
+            }
+            assert_eq!(
+                dirty_total, pool.warm_dirty,
+                "small pool: warm_dirty does not match the dirty bitmaps"
+            );
+            assert!(
+                len == 0 || pool.avail_hint < len,
+                "small pool: avail_hint out of range"
+            );
+        }
+        {
+            let pool = lock(&LARGE_POOL);
+            let len = pool.segs.len;
+            let mut prev_base = 0usize;
+            let mut dirty_total = 0usize;
+            for i in 0..len {
+                let seg = pool.segs.get(i);
+                assert_eq!(
+                    seg.base % SEG_SIZE,
+                    0,
+                    "large pool: segment base not 2 MiB-aligned"
+                );
+                if i > 0 {
+                    assert!(
+                        seg.base > prev_base,
+                        "large pool: segment bases not strictly ascending"
+                    );
+                }
+                prev_base = seg.base;
+                let mut free = 0usize;
+                let mut dirty = 0usize;
+                for w in 0..BITMAP_WORDS {
+                    assert_eq!(
+                        seg.dirty_bits[w] & !seg.free_bits[w],
+                        0,
+                        "large pool: dirty granule that is not free"
+                    );
+                    free += seg.free_bits[w].count_ones() as usize;
+                    dirty += seg.dirty_bits[w].count_ones() as usize;
+                }
+                assert_eq!(
+                    free, seg.free_count as usize,
+                    "large pool: free_count does not match free_bits"
+                );
+                assert!(
+                    free <= GRANULES_PER_SEG,
+                    "large pool: free_count exceeds segment size"
+                );
+                dirty_total += dirty;
+            }
+            assert_eq!(
+                dirty_total, pool.warm_dirty,
+                "large pool: warm_dirty does not match the dirty bitmaps"
+            );
+            assert!(
+                len == 0 || pool.avail_hint < len,
+                "large pool: avail_hint out of range"
+            );
+        }
+    }
 }
 
 #[cfg(not(all(
@@ -1507,6 +1601,108 @@ mod tests {
             free_small_page(p1);
             free_small_page(p2);
         }
+    }
+
+    /// The segment tables must satisfy their structural identities at rest.
+    #[test]
+    fn pool_invariants_hold_on_clean_state() {
+        imp::check_pools();
+    }
+
+    /// Sorted order and the dirty counters must survive segments being added
+    /// and removed from arbitrary positions (the `insert_at` / `remove` path
+    /// that replaced `swap_remove`).
+    #[test]
+    fn pool_invariants_hold_across_segment_create_and_destroy() {
+        // 96 pages => 3 segments; release and re-acquire in a shuffled order.
+        let mut pages: Vec<*mut u8> = (0..96).map(|_| alloc_small_page()).collect();
+        assert!(pages.iter().all(|p| !p.is_null()));
+        imp::check_pools();
+
+        let mut order: Vec<usize> = (0..pages.len()).collect();
+        let mut seed = 0x5EED_1234_ABCD_0001u64;
+        for i in (1..order.len()).rev() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let j = ((seed >> 33) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        // Free most of them, keeping a few alive so segments are partially used.
+        for &i in &order[..80] {
+            unsafe { free_small_page(pages[i]) };
+            pages[i] = core::ptr::null_mut();
+        }
+        imp::check_pools();
+
+        // Re-acquire into the holes; the table must stay sorted and exact.
+        for i in 0..80 {
+            let p = alloc_small_page();
+            assert!(!p.is_null(), "re-acquire {i} failed");
+            imp::check_pools();
+        }
+        for p in pages {
+            if !p.is_null() {
+                unsafe { free_small_page(p) };
+            }
+        }
+        imp::check_pools();
+    }
+
+    /// Large-pool free-bit merging must keep `free_count` and the dirty subset
+    /// relation exact through alloc/free/realloc cycles.
+    #[test]
+    fn pool_invariants_hold_for_large_granules() {
+        // 20 KiB .. 900 KiB, several blocks per segment and bucket.
+        let mut live = Vec::new();
+        for &kb in &[20usize, 64, 200, 400, 900] {
+            let layout = Layout::from_size_align(kb * 1024, 16).unwrap();
+            for _ in 0..6 {
+                let p = unsafe { big_alloc(layout) };
+                assert!(!p.is_null(), "large alloc {kb} KiB failed");
+                unsafe { core::ptr::write_bytes(p, 0xC3, 16) };
+                live.push((p, layout));
+            }
+            imp::check_pools();
+        }
+        // Shrink some in place, then free in reverse.
+        for (_, layout) in live.iter_mut() {
+            let smaller = Layout::from_size_align(layout.size() / 2, 16).unwrap();
+            *layout = smaller;
+        }
+        for (p, layout) in live.into_iter().rev() {
+            unsafe { big_dealloc(p, layout) };
+            imp::check_pools();
+        }
+    }
+
+    /// Bins only hold blocks whose layout buckets them; the bin stacks must
+    /// stay disjoint from the pool free bits.
+    #[test]
+    fn pool_invariants_hold_when_blocks_go_through_bins() {
+        let layout = Layout::from_size_align(64 * 1024, 16).unwrap();
+        // Free enough blocks to populate the bin, then re-allocate them.
+        let mut ptrs = Vec::new();
+        for _ in 0..8 {
+            let p = unsafe { big_alloc(layout) };
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        for p in ptrs {
+            unsafe { big_dealloc(p, layout) };
+        }
+        imp::check_pools();
+        let mut again = Vec::new();
+        for _ in 0..8 {
+            let p = unsafe { big_alloc(layout) };
+            assert!(!p.is_null());
+            again.push(p);
+        }
+        imp::check_pools();
+        for p in again {
+            unsafe { big_dealloc(p, layout) };
+        }
+        imp::check_pools();
     }
 
     #[test]

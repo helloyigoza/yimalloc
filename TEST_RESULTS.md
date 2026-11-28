@@ -22,17 +22,45 @@ Integration suites cover 12 binaries: `alignment` (3), `alloc_failure` (3, Linux
 - **`deep_stress`** (5): 8192 live 16 KiB blocks (= 64 segments) freed in Fisher-Yates order with per-block tags (directly exercises the new sorted segment table, `insert_at`/`remove` and binary-search lookup); cross-thread `realloc` + free of blocks spanning small/pooled/standalone routes; full-content canaries for all 80 routed classes with 8 live neighbours each; a 4-thread mixed-churn soak asserting RSS growth < 64 MiB over >100k ops; and `alloc_zeroed` reuse checks from the TLS large cache and global bins.
 - **`alloc_failure`** (3): forks a child, lowers `RLIMIT_AS` to current usage + 32 MiB, then asserts that 1 TiB `alloc`/`alloc_zeroed` return null, that a failing `realloc` leaves the original block byte-for-byte intact (ISO C), that the allocator still serves normal requests afterwards, and (under `--features c-abi`) the same for `yi_c_malloc`/`yi_c_realloc`. The child exiting by signal is reported as a hard failure, so an abort-on-OOM regression cannot be mistaken for a skip.
 
+### Architectural invariant tests (`src/classical.rs`, `src/os.rs`)
+
+Black-box tests can only observe that a program does not crash. These tests walk
+the allocator's *own metadata* and assert the accounting identities the design
+depends on, so corruption that stays inside mapped memory still fails:
+
+- **`classical::invariants`** (4 tests): every chain on `CENTRAL[c].chains` must
+  hold exactly `batch(c)` blocks and `num_chains` must match the walked count;
+  the `avail_head` doubly-linked list must have consistent back-links; each page
+  must satisfy `in_use + bump_blocks + free_blocks == capacity`; `bump` must be
+  stride-aligned and within `end`; the retained `empty_page` must be empty and
+  off the avail list. Checked on a clean allocator, across full alloc/free cycles
+  for all 80 classes, through cache-overflow/reclaim, and after cross-thread
+  transfer.
+- **`os::check_pools`** (4 tests): both segment tables must stay strictly sorted
+  by base (the invariant the new binary search relies on), 2 MiB-aligned,
+  `dirty ⊆ free`, `free_count` must equal the popcount of `free_bits`,
+  `warm_dirty` must equal the sum over dirty bitmaps, and `avail_hint` must be in
+  range. Exercised on a clean pool, across 96 pages acquired/released in shuffled
+  order (forcing mid-table `insert_at`/`remove`), through large-granule
+  alloc/free, and when blocks round-trip through `LargeBins`.
+
+These auditors caught two real mistakes while being written: mixing up word 0
+(`next_of`, intra-chain) with word 1 (`chain_link`, chain-stack) links, and an
+off-by-one that rejected the first block of a page at exactly `base + data_off`.
+Both were bugs in the checker, not in the allocator, and are recorded here
+because they show the checks are tight enough to catch link-accounting errors.
+
 | Command / Feature Set | Suites | Total Passed | Result |
 |---|---:|---:|---|
-| `cargo test` (default) | 14 | **64** | pass |
-| `cargo test --features stats` | 14 | **64** | pass |
-| `cargo test --features hardening` | 14 | **71** | pass |
-| `cargo test --features c-abi` | 14 | **71** | pass |
-| `cargo test --features system-backing` | 14 | **62** | pass |
-| `cargo test --features x-freelist` / `x-slab` / `x-arena` | 14 | **64** each | pass |
-| `cargo test --features x-bitmap` | 14 | **74** | pass |
-| `cargo test --release --features "c-abi hardening stats"` | 14 | **79** | pass |
-| `cargo test --all-features` | 14 | **98** | pass |
+| `cargo test` (default) | 14 | **72** | pass |
+| `cargo test --features stats` | 14 | **72** | pass |
+| `cargo test --features hardening` | 14 | **79** | pass |
+| `cargo test --features c-abi` | 14 | **79** | pass |
+| `cargo test --features system-backing` | 14 | **66** | pass |
+| `cargo test --features x-freelist` / `x-slab` / `x-arena` | 14 | **72** each | pass |
+| `cargo test --features x-bitmap` | 14 | **82** | pass |
+| `cargo test --release --features "c-abi hardening stats"` | 14 | **87** | pass |
+| `cargo test --all-features` | 14 | **102** | pass |
 | `cargo test --doc` | 1 | **0** | pass |
 | `cargo run --release --example global_smoke` | — | 1 example | pass (RSS 28.1 MB, peak 47.5 MB) |
 

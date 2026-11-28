@@ -1376,6 +1376,178 @@ pub(crate) fn test_page_count() -> usize {
     PAGES_CARVED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Test-only structural auditor for the classical allocator's internal state.
+///
+/// Black-box tests can only observe that a program does not crash. These checks
+/// walk the allocator's own metadata and assert the accounting identities that
+/// the design depends on, so a corruption that happens to stay inside mapped
+/// memory (e.g. a leaked block, a broken chain length, a page counted twice)
+/// still fails the test.
+#[cfg(test)]
+mod invariants {
+    use super::*;
+
+    /// Number of blocks on a page's own free list.
+    ///
+    /// # Safety
+    /// `base` must be a live page of class `c` and the caller must hold
+    /// `CENTRAL[c]`.
+    unsafe fn page_free_blocks(base: usize, stride: usize, capacity: usize) -> usize {
+        let p = unsafe { &*meta_ptr(base) };
+        let data_off = unsafe { core::ptr::read(base as *const PageHdr) }.data_off as usize;
+        let mut n = 0usize;
+        let mut cur = p.free_list;
+        while cur != 0 {
+            assert!(
+                // The first block of a page sits exactly at `base + data_off`.
+                cur >= base + data_off && cur < base + PAGE_SIZE,
+                "classical invariant: free-list block {cur:#x} outside page {base:#x}"
+            );
+            assert_eq!(
+                (cur - base - data_off) % stride,
+                0,
+                "classical invariant: free-list block misaligned to stride"
+            );
+            n += 1;
+            assert!(
+                n <= capacity,
+                "classical invariant: free list longer than capacity (cycle)"
+            );
+            // SAFETY: blocks on the free list are free blocks of this class.
+            cur = unsafe { next_of(cur) };
+        }
+        n
+    }
+
+    /// Audit one class: chain stack, chain lengths, doubly-linked avail list,
+    /// per-page accounting, and the retained empty page.
+    pub(super) fn check_class(c: usize) {
+        let central = lock(&CENTRAL[c].0);
+        let stride = class_size(c);
+        let data_off = page_data_off(c);
+        let capacity = (PAGE_SIZE - data_off) / stride;
+        assert!((1..=4096).contains(&capacity));
+
+        // --- chain stack: every chain must hold exactly batch(c) blocks.
+        //
+        // Two distinct link fields are involved and mixing them up silently
+        // breaks the audit: word 0 (`next_of`) links blocks *within* one chain,
+        // while word 1 (`chain_link`) links the chain *stack* together.
+        let mut chains_walked = 0usize;
+        let mut chain_head = central.chains;
+        while chain_head != 0 {
+            let mut n = 0usize;
+            let mut cur = chain_head;
+            while cur != 0 {
+                n += 1;
+                assert!(
+                    n <= batch(c),
+                    "classical invariant: chain longer than batch(c) (cycle?)"
+                );
+                // SAFETY: within a chain, blocks are linked through word 0.
+                cur = unsafe { next_of(cur) };
+            }
+            assert_eq!(
+                n,
+                batch(c),
+                "classical invariant: class {c} chain holds {n} blocks, expected {}",
+                batch(c)
+            );
+            chains_walked += 1;
+            assert!(
+                chains_walked <= MAX_CHAINS[c],
+                "classical invariant: chain stack longer than MAX_CHAINS (cycle)"
+            );
+            // SAFETY: `central.chains` is a stack of chains linked through word 1.
+            chain_head = unsafe { chain_link(chain_head) };
+        }
+        assert_eq!(
+            chains_walked, central.num_chains,
+            "classical invariant: class {c} num_chains={} but walked {chains_walked}",
+            central.num_chains
+        );
+
+        // --- avail list: doubly linked, every page fully accounted for.
+        let mut prev = 0usize;
+        let mut cur = central.avail_head;
+        let mut seen = 0usize;
+        while cur != 0 {
+            let hdr = unsafe { core::ptr::read(cur as *const PageHdr) };
+            assert_eq!(hdr.magic, MAGIC, "classical invariant: avail page magic");
+            assert_eq!(
+                usize::from(hdr.class),
+                c,
+                "classical invariant: avail page class mismatch"
+            );
+            assert_eq!(
+                hdr.stride as usize, stride,
+                "classical invariant: page stride != class size"
+            );
+            assert_eq!(
+                hdr.data_off as usize, data_off,
+                "classical invariant: page data_off != page_data_off(c)"
+            );
+            let p = unsafe { &*meta_ptr(cur) };
+            assert_eq!(p.in_avail, 1, "classical invariant: avail page not flagged");
+            assert_eq!(
+                p.prev_avail, prev,
+                "classical invariant: avail back-link mismatch"
+            );
+            assert_eq!(
+                p.capacity as usize, capacity,
+                "classical invariant: page capacity mismatch"
+            );
+            assert!(
+                p.in_use as usize <= capacity,
+                "classical invariant: in_use exceeds capacity"
+            );
+            assert!(p.bump <= p.end, "classical invariant: bump past end");
+            assert_eq!(
+                (p.end - p.bump) % stride,
+                0,
+                "classical invariant: bump region not stride-aligned"
+            );
+            let bump_blocks = (p.end - p.bump) / stride;
+            // SAFETY: `cur` is a live page whose metadata we hold the lock for.
+            let free_blocks = unsafe { page_free_blocks(cur, stride, capacity) };
+            assert_eq!(
+                p.in_use as usize + bump_blocks + free_blocks,
+                capacity,
+                "classical invariant: class {c} page {cur:#x} \
+                 in_use={} + bump={bump_blocks} + free={free_blocks} != capacity={capacity}",
+                p.in_use
+            );
+            prev = cur;
+            cur = p.next_avail;
+            seen += 1;
+            assert!(
+                seen < 1_000_000,
+                "classical invariant: avail list cycle at class {c}"
+            );
+        }
+
+        // --- retained empty page: must be empty and off the avail list.
+        if central.empty_page != 0 {
+            let p = unsafe { &*meta_ptr(central.empty_page) };
+            assert_eq!(
+                p.in_use, 0,
+                "classical invariant: empty_page still has live blocks"
+            );
+            assert_eq!(
+                p.in_avail, 0,
+                "classical invariant: empty_page is also on the avail list"
+            );
+        }
+    }
+
+    /// Audit every small class.
+    pub(super) fn check_all() {
+        for c in 0..SMALL_CLASSES {
+            check_class(c);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,6 +1579,98 @@ mod tests {
             assert!(CAPS[c] >= 4 && CAPS[c] <= 128);
             assert!(batch(c) >= 2 && batch(c) < CAPS[c] as usize);
         }
+    }
+
+    /// The auditor must pass on a freshly initialised allocator.
+    #[test]
+    fn invariants_hold_on_clean_state() {
+        let _g = locked();
+        crate::classical::invariants::check_all();
+    }
+
+    /// Every per-page accounting identity must survive a full alloc/free cycle
+    /// across every class, including the transitions through CENTRAL, the
+    /// retained empty page and the unmap path.
+    #[test]
+    fn invariants_hold_through_alloc_free_cycles() {
+        let _g = locked();
+        for idx in 0..SMALL_CLASSES {
+            let size = class_size(idx);
+            let layout = Layout::from_size_align(size, 16).unwrap();
+            let mut live = Vec::new();
+            // More than one page per class so `avail_head` has several entries.
+            let capacity = (PAGE_SIZE - page_data_off(idx)) / size;
+            for _ in 0..(capacity * 2 + 3) {
+                // SAFETY: `idx` serves this layout.
+                let p = unsafe { super::alloc(layout, idx as u8) };
+                assert!(!p.is_null(), "alloc failed class {idx}");
+                live.push(p);
+            }
+            // Live blocks must be reflected as in_use, not free.
+            crate::classical::invariants::check_class(idx);
+            for p in live {
+                // SAFETY: allocated above with this layout.
+                unsafe { super::dealloc(p, layout) };
+            }
+            // Everything returned: accounting must still be exact.
+            crate::classical::invariants::check_class(idx);
+        }
+        crate::classical::invariants::check_all();
+    }
+
+    /// Returns that overflow the thread cache (forcing `flush_slow`, chain
+    /// pushes into CENTRAL, and page reclamation) must keep every invariant.
+    #[test]
+    fn invariants_hold_through_overflow_and_reclaim() {
+        let _g = locked();
+        let idx = 3usize; // 64 B
+        let size = class_size(idx);
+        let layout = Layout::from_size_align(size, 16).unwrap();
+        // Far more than `CAPS[c]` so the bin overflows repeatedly.
+        let cap = CAPS[idx] as usize;
+        for _ in 0..8 {
+            let mut live = Vec::new();
+            for _ in 0..(cap * 3) {
+                // SAFETY: matching dealloc below.
+                let p = unsafe { super::alloc(layout, idx as u8) };
+                assert!(!p.is_null());
+                live.push(p);
+            }
+            for p in live.drain(..) {
+                // SAFETY: allocated above.
+                unsafe { super::dealloc(p, layout) };
+            }
+        }
+        crate::classical::invariants::check_class(idx);
+        crate::classical::invariants::check_all();
+    }
+
+    /// Transfer-ring handoff between threads must leave pages fully accounted.
+    #[test]
+    fn invariants_hold_after_cross_thread_transfer() {
+        let _g = locked();
+        let idx = 5usize; // 96 B
+        let size = class_size(idx);
+        let layout = Layout::from_size_align(size, 16).unwrap();
+        let mut addrs = Vec::new();
+        for _ in 0..400 {
+            // SAFETY: matching dealloc on the other thread.
+            let p = unsafe { super::alloc(layout, idx as u8) };
+            assert!(!p.is_null());
+            addrs.push(p as usize);
+        }
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for a in addrs {
+                    // SAFETY: allocated above with this layout.
+                    unsafe { super::dealloc(a as *mut u8, layout) };
+                }
+            });
+        });
+        // The freeing thread's cache is drained on exit; whatever is left must
+        // still satisfy the identities.
+        crate::classical::invariants::check_class(idx);
+        crate::classical::invariants::check_all();
     }
 
     #[test]
