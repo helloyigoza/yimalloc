@@ -25,9 +25,10 @@
 //!   registration, the thread falls back to uncached mode (`DEAD`).
 
 use crate::class::{class_align, class_size};
+use crate::os;
 use crate::stats;
 use core::cell::UnsafeCell;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::Layout;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread_local;
 
@@ -155,16 +156,86 @@ const _: () = {
 
 // ---------------------------------------------------------------- raw links
 
+#[cfg(feature = "hardening")]
+static HARDENING_COOKIE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "hardening")]
+#[cold]
+fn init_hardening_cookie() -> usize {
+    let stack_probe = 0usize;
+    let s = (&stack_probe as *const usize as usize)
+        ^ (&CENTRAL as *const _ as usize)
+        ^ 0x9E37_79B9_7F4A_7C15usize;
+    let mut z = s.wrapping_mul(0xBF58_476D_1CE4_E5B9usize);
+    z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EBusize);
+    let cookie = (z ^ (z >> 31)) | 0xA5A5_0001_0001_0001usize;
+    match HARDENING_COOKIE.compare_exchange(
+        0,
+        cookie,
+        core::sync::atomic::Ordering::Release,
+        core::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => cookie,
+        Err(existing) => existing,
+    }
+}
+
+#[cfg(feature = "hardening")]
+#[inline(always)]
+fn hardening_cookie() -> usize {
+    let c = HARDENING_COOKIE.load(core::sync::atomic::Ordering::Acquire);
+    if c != 0 {
+        c
+    } else {
+        init_hardening_cookie()
+    }
+}
+
+#[cfg(feature = "hardening")]
+#[inline(always)]
+fn freelist_mask(block: usize) -> usize {
+    // Blocks are always >= 16-byte aligned ((next & 0xF) == 0). Forcing low
+    // bit 1 in the mask guarantees (next ^ mask) != 0 for every valid non-null
+    // pointer, keeping `0` unambiguously reserved for list termination.
+    (((block >> 4) ^ hardening_cookie()) & !0xF) | 1
+}
+
 #[inline(always)]
 unsafe fn next_of(block: usize) -> usize {
     // SAFETY: caller guarantees `block` is a free block (>= 16 bytes, 16-aligned).
-    unsafe { *(block as *const usize) }
+    let raw = unsafe { *(block as *const usize) };
+    #[cfg(feature = "hardening")]
+    {
+        if raw == 0 {
+            return 0;
+        }
+        let decoded = raw ^ freelist_mask(block);
+        assert_eq!(
+            decoded & 0xF,
+            0,
+            "yimalloc hardening: corrupted or tampered freelist link"
+        );
+        decoded
+    }
+    #[cfg(not(feature = "hardening"))]
+    {
+        raw
+    }
 }
 
 #[inline(always)]
 unsafe fn set_next(block: usize, next: usize) {
+    #[cfg(feature = "hardening")]
+    let stored = if next == 0 {
+        0
+    } else {
+        debug_assert_eq!(next & 0xF, 0);
+        next ^ freelist_mask(block)
+    };
+    #[cfg(not(feature = "hardening"))]
+    let stored = next;
     // SAFETY: as for `next_of`; the block is owned by the caller.
-    unsafe { *(block as *mut usize) = next }
+    unsafe { *(block as *mut usize) = stored }
 }
 
 #[inline(always)]
@@ -257,9 +328,8 @@ unsafe fn avail_remove(central: &mut Central, base: usize) {
 
 /// Allocate and initialize a fresh 64 KiB page for class `c` (caller holds `CENTRAL[c]`).
 fn new_page(c: usize) -> Option<usize> {
-    let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).ok()?;
-    // SAFETY: non-empty power-of-two layout; System is explicit.
-    let base_ptr = unsafe { System.alloc(layout) };
+    // SAFETY: returns a 64 KiB-aligned page base from `os::alloc_small_page`.
+    let base_ptr = os::alloc_small_page();
     if base_ptr.is_null() {
         return None;
     }
@@ -323,11 +393,11 @@ unsafe fn return_blocks_to_pages(
         let block = head;
         head = unsafe { next_of(block) };
         let base = block & !(PAGE_SIZE - 1);
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "hardening"))]
         {
             let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
-            debug_assert_eq!(hdr.magic, MAGIC);
-            debug_assert_eq!(usize::from(hdr.class), c);
+            assert_eq!(hdr.magic, MAGIC, "classical return_blocks_to_pages: bad page magic");
+            assert_eq!(usize::from(hdr.class), c, "classical return_blocks_to_pages: class mismatch");
         }
         let (in_use, in_avail) = {
             let p = unsafe { &mut *meta_ptr(base) };
@@ -356,34 +426,62 @@ unsafe fn return_blocks_to_pages(
 #[cold]
 #[inline(never)]
 unsafe fn unmap_pages(mut head: usize) {
-    if head == 0 {
-        return;
-    }
-    if let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
-        while head != 0 {
-            // SAFETY: `head` is an empty page (`in_use == 0`) exclusively queued here.
-            let next = unsafe { (*meta_ptr(head)).next_avail };
-            // SAFETY: `in_use == 0`, unlinked from `avail_head` and `empty_page`.
-            unsafe { System.dealloc(head as *mut u8, layout) };
-            head = next;
+    while head != 0 {
+        // SAFETY: `head` is an empty page (`in_use == 0`) exclusively queued here.
+        let next = unsafe { (*meta_ptr(head)).next_avail };
+        // SAFETY: `in_use == 0`, unlinked from `avail_head` and `empty_page`.
+        unsafe {
+            core::ptr::addr_of_mut!((*(head as *mut PageHdr)).magic).write(0);
+            os::free_small_page(head as *mut u8);
         }
+        head = next;
     }
 }
 
 const TRANSFER_SHARDS: usize = 4;
 const MAX_SHARD_CHAINS: usize = 8;
+const TRANSFER_RING_CAP: usize = 16;
 
 #[repr(C)]
-struct TransferBag {
-    head: usize,
-    count: usize,
+struct TransferRingSlot {
+    seq: core::sync::atomic::AtomicUsize,
+    val: core::sync::atomic::AtomicUsize,
 }
 
 #[repr(align(64))]
-struct TransferShard(Mutex<TransferBag>);
+struct PaddedPos(core::sync::atomic::AtomicUsize);
+
+#[repr(align(64))]
+struct TransferShard {
+    head: PaddedPos,
+    tail: PaddedPos,
+    slots: [TransferRingSlot; TRANSFER_RING_CAP],
+}
+
+const fn make_transfer_shard() -> TransferShard {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO_SLOT: TransferRingSlot = TransferRingSlot {
+        seq: core::sync::atomic::AtomicUsize::new(0),
+        val: core::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut slots = [ZERO_SLOT; TRANSFER_RING_CAP];
+    let mut i = 0;
+    while i < TRANSFER_RING_CAP {
+        slots[i] = TransferRingSlot {
+            seq: core::sync::atomic::AtomicUsize::new(i),
+            val: core::sync::atomic::AtomicUsize::new(0),
+        };
+        i += 1;
+    }
+    TransferShard {
+        head: PaddedPos(core::sync::atomic::AtomicUsize::new(0)),
+        tail: PaddedPos(core::sync::atomic::AtomicUsize::new(0)),
+        slots,
+    }
+}
 
 #[allow(clippy::declare_interior_mutable_const)]
-const TRANSFER_INIT: TransferShard = TransferShard(Mutex::new(TransferBag { head: 0, count: 0 }));
+const TRANSFER_INIT: TransferShard = make_transfer_shard();
 #[allow(clippy::declare_interior_mutable_const)]
 const TRANSFER_CLASS_INIT: [TransferShard; TRANSFER_SHARDS] = [TRANSFER_INIT; TRANSFER_SHARDS];
 
@@ -405,38 +503,83 @@ fn shard_hint(tc: &mut Tcache) -> usize {
     }
 }
 
-/// Try popping one full `batch(c)` chain from the sharded transfer cache.
+/// Lock-free pop of one full `batch(c)` chain from a Vyukov MPMC transfer shard.
 #[inline]
 fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let shards = &TRANSFER[c];
     for step in 0..TRANSFER_SHARDS {
-        let idx = (hint + step) & (TRANSFER_SHARDS - 1);
-        if let Ok(mut bag) = shards[idx].0.try_lock() {
-            if bag.head != 0 {
-                let h = bag.head;
-                bag.head = unsafe { chain_link(h) };
-                bag.count -= 1;
-                return Some(h);
+        let shard = &shards[(hint + step) & (TRANSFER_SHARDS - 1)];
+        let mut spins = 0u32;
+        loop {
+            let pos = shard.head.0.load(Relaxed);
+            // SAFETY: `pos & (TRANSFER_RING_CAP - 1) < TRANSFER_RING_CAP`.
+            let slot = unsafe { shard.slots.get_unchecked(pos & (TRANSFER_RING_CAP - 1)) };
+            let seq = slot.seq.load(Acquire);
+            let dif = (seq as isize).wrapping_sub((pos.wrapping_add(1)) as isize);
+            if dif == 0 {
+                if shard
+                    .head
+                    .0
+                    .compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                    .is_ok()
+                {
+                    let h = slot.val.load(Relaxed);
+                    slot.seq
+                        .store(pos.wrapping_add(TRANSFER_RING_CAP), Release);
+                    return Some(h);
+                }
+            } else if dif < 0 {
+                break; // shard empty
             }
+            spins += 1;
+            if spins >= 4 {
+                break;
+            }
+            core::hint::spin_loop();
         }
     }
     None
 }
 
-/// Try pushing one full `batch(c)` chain into a non-full transfer shard.
+/// Lock-free push of one full `batch(c)` chain into a non-full transfer shard.
 #[inline]
 fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let shards = &TRANSFER[c];
     let limit = (MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS);
     for step in 0..TRANSFER_SHARDS {
-        let idx = (hint + step) & (TRANSFER_SHARDS - 1);
-        if let Ok(mut bag) = shards[idx].0.try_lock() {
-            if bag.count < limit {
-                unsafe { set_chain_link(chain, bag.head) };
-                bag.head = chain;
-                bag.count += 1;
-                return true;
+        let shard = &shards[(hint + step) & (TRANSFER_SHARDS - 1)];
+        let mut spins = 0u32;
+        loop {
+            let pos = shard.tail.0.load(Relaxed);
+            let head = shard.head.0.load(Relaxed);
+            if pos.wrapping_sub(head) >= limit {
+                break;
             }
+            // SAFETY: `pos & (TRANSFER_RING_CAP - 1) < TRANSFER_RING_CAP`.
+            let slot = unsafe { shard.slots.get_unchecked(pos & (TRANSFER_RING_CAP - 1)) };
+            let seq = slot.seq.load(Acquire);
+            let dif = (seq as isize).wrapping_sub(pos as isize);
+            if dif == 0 {
+                if shard
+                    .tail
+                    .0
+                    .compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                    .is_ok()
+                {
+                    slot.val.store(chain, Relaxed);
+                    slot.seq.store(pos.wrapping_add(1), Release);
+                    return true;
+                }
+            } else if dif < 0 {
+                break; // shard physically full
+            }
+            spins += 1;
+            if spins >= 4 {
+                break;
+            }
+            core::hint::spin_loop();
         }
     }
     false
@@ -679,8 +822,8 @@ fn large_cache_evict_and_push(t: *mut Tcache, ptr: *mut u8, size: usize, align: 
     };
     for slot in &evicted[..n_evicted] {
         if let Ok(l) = Layout::from_size_align(slot.size, slot.align) {
-            // SAFETY: slot holds a live System allocation with this layout.
-            unsafe { System.dealloc(slot.ptr as *mut u8, l) };
+            // SAFETY: slot holds a live `os::big_alloc` allocation with this layout.
+            unsafe { os::big_dealloc(slot.ptr as *mut u8, l) };
         }
     }
     stored
@@ -745,9 +888,20 @@ pub(crate) unsafe fn alloc_small(size: usize, c: usize) -> *mut u8 {
 #[inline(always)]
 pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
     debug_assert!(c < SMALL_CLASSES);
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "hardening"))]
     debug_check(ptr, c);
     let t = tcache();
+    #[cfg(feature = "hardening")]
+    unsafe {
+        let tc = &*t;
+        let addr = ptr as usize;
+        assert_ne!(addr, tc.bins.get_unchecked(c).head, "yimalloc hardening: double-free on bin head");
+        assert_ne!(addr, *tc.spares.get_unchecked(c), "yimalloc hardening: double-free on spare head");
+        let bsize = class_size(c);
+        if bsize > 16 {
+            core::ptr::write_bytes(ptr.add(16), 0xDF, bsize - 16);
+        }
+    }
     // SAFETY: see `alloc_small`.
     let bin = unsafe { (*t).bins.get_unchecked_mut(c) };
     // SAFETY: the block is being freed; word 0 becomes our intrusive link.
@@ -846,7 +1000,10 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
     let mut unmap = 0usize;
     {
         let mut central = lock(&CENTRAL[c].0);
-        if central.num_chains < MAX_CHAINS[c] {
+        // Keep central chain cache compact (<= 2 chains) so excess blocks return
+        // directly to owning 64 KiB pages for prompt OS reclamation (`MADV_DONTNEED`),
+        // while `TRANSFER` shards buffer multi-thread bursts.
+        if central.num_chains < MAX_CHAINS[c].min(2) {
             // SAFETY: `to_flush` is a free block we own.
             unsafe { set_chain_link(to_flush, central.chains) };
             central.chains = to_flush;
@@ -917,7 +1074,7 @@ fn thread_exit() {
     for slot in large {
         if slot.ptr != 0 {
             if let Ok(l) = Layout::from_size_align(slot.size, slot.align) {
-                unsafe { System.dealloc(slot.ptr as *mut u8, l) };
+                unsafe { os::big_dealloc(slot.ptr as *mut u8, l) };
             }
         }
     }
@@ -938,7 +1095,7 @@ mod exit_guard {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "hardening"))]
 fn debug_check(ptr: *mut u8, c: usize) {
     let addr = ptr as usize;
     let base = addr & !(PAGE_SIZE - 1);
@@ -952,6 +1109,25 @@ fn debug_check(ptr: *mut u8, c: usize) {
         addr >= base + off && (addr - base - off) % stride == 0,
         "classical dealloc of a misaligned pointer"
     );
+}
+
+/// Fast immutable header lookup for `c-abi` `free` / `realloc` / `malloc_usable_size`.
+///
+/// # Safety
+/// Caller must have confirmed via `os::seg_bitmap_contains_small_page(ptr as usize)`
+/// that `ptr` falls inside an active small-page 2 MiB segment.
+#[cfg(feature = "c-abi")]
+#[inline(always)]
+pub(crate) unsafe fn cabi_small_info(ptr: *mut u8) -> Option<(usize, usize, usize)> {
+    let base = (ptr as usize) & !(PAGE_SIZE - 1);
+    // SAFETY: `PageHdr` (bytes 0..16) is immutable for the page lifetime.
+    let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+    if hdr.magic == MAGIC && usize::from(hdr.class) < SMALL_CLASSES {
+        let c = usize::from(hdr.class);
+        Some((hdr.stride as usize, class_align(c), c))
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------- layout-based entry points
@@ -1221,10 +1397,10 @@ mod tests {
                 unsafe { super::dealloc(p, layout) };
                 // Also exercise large cache push during TLS teardown.
                 let big_layout = Layout::from_size_align(64 * 1024, 16).unwrap();
-                let big = unsafe { System.alloc(big_layout) };
+                let big = unsafe { os::big_alloc(big_layout) };
                 assert!(!big.is_null());
                 if !large_cache_push(big, big_layout.size(), big_layout.align()) {
-                    unsafe { System.dealloc(big, big_layout) };
+                    unsafe { os::big_dealloc(big, big_layout) };
                 }
             }
         }

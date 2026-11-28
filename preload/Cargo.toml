@@ -1,0 +1,18 @@
+[package]
+name = "yimalloc-preload"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "yimalloc_preload"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+yimalloc = { path = "..", features = ["c-abi"] }
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 1

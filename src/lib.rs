@@ -19,9 +19,12 @@
 // W4-owned experiment test helpers contain redundant usize casts.
 #![allow(clippy::unnecessary_cast)]
 
+#[cfg(feature = "c-abi")]
+pub mod cabi;
 pub mod class;
 pub mod classical;
 pub mod experimental;
+pub(crate) mod os;
 pub mod stats;
 
 pub use stats::{
@@ -29,7 +32,6 @@ pub use stats::{
 };
 
 use core::alloc::{GlobalAlloc, Layout};
-use std::alloc::System;
 
 /// The allocator type. Downstream binaries declare their own
 /// `#[global_allocator] static A: yimalloc::Yimalloc = yimalloc::Yimalloc;`;
@@ -50,7 +52,7 @@ impl Default for Yimalloc {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // unused variants are documentation of the precedence order
-enum Route {
+pub(crate) enum Route {
     Classical,
     Big,
     #[cfg(feature = "x-freelist")]
@@ -68,7 +70,7 @@ enum Route {
 /// Requests above this size (or with rounded size > `BIG_MAX`) bypass size classes.
 pub(crate) const BIG_MAX: usize = 16384;
 
-const fn has_experiment() -> bool {
+pub(crate) const fn has_experiment() -> bool {
     cfg!(any(
         feature = "x-freelist",
         feature = "x-transfer",
@@ -81,7 +83,7 @@ const fn has_experiment() -> bool {
 /// Feature-precedence route selection.
 #[inline]
 #[allow(dead_code)]
-fn route(size: usize, align: usize) -> Route {
+pub(crate) fn route(size: usize, align: usize) -> Route {
     if size == 0 {
         Route::Classical
     } else if size > BIG_MAX || align > 16 {
@@ -155,8 +157,8 @@ fn big_sys_layout(layout: Layout) -> Option<Layout> {
     Layout::from_size_align(bucket_size, align).ok()
 }
 
-/// Big-object path: backed directly by `System` (with a small thread-local
-/// reuse cache in `classical`), zero header overhead.
+/// Big-object path: backed by `os` (`LargeSegmentPool` / `mmap` / `mremap`, or
+/// `System` fallback) with a small thread-local reuse cache in `classical`.
 #[inline(never)]
 unsafe fn big_alloc(layout: Layout) -> *mut u8 {
     let sys_layout = match big_sys_layout(layout) {
@@ -167,8 +169,8 @@ unsafe fn big_alloc(layout: Layout) -> *mut u8 {
         stats::note_alloc(layout.size());
         return p;
     }
-    // SAFETY: non-empty size, power-of-two align; System is explicit.
-    let p = unsafe { System.alloc(sys_layout) };
+    // SAFETY: non-empty size, power-of-two align; os backend handles alignment.
+    let p = unsafe { os::big_alloc(sys_layout) };
     if !p.is_null() {
         stats::note_alloc(layout.size());
     }
@@ -189,9 +191,9 @@ unsafe fn big_alloc_zeroed(layout: Layout) -> *mut u8 {
         stats::note_alloc(layout.size());
         return p;
     }
-    // SAFETY: non-empty size, power-of-two align; System.alloc_zeroed preserves
-    // OS copy-on-write zero pages without faulting every page upfront.
-    let p = unsafe { System.alloc_zeroed(sys_layout) };
+    // SAFETY: non-empty size, power-of-two align; os::big_alloc_zeroed preserves
+    // OS clean zero pages when un-dirtied.
+    let p = unsafe { os::big_alloc_zeroed(sys_layout) };
     if !p.is_null() {
         stats::note_alloc(layout.size());
     }
@@ -208,11 +210,11 @@ unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
     if classical::large_cache_push(ptr, sys_layout.size(), sys_layout.align()) {
         return;
     }
-    // SAFETY: `ptr` came from `System.alloc(sys_layout)`.
-    unsafe { System.dealloc(ptr, sys_layout) };
+    // SAFETY: `ptr` came from `os::big_alloc(sys_layout)`.
+    unsafe { os::big_dealloc(ptr, sys_layout) };
 }
 
-/// Grow/shrink a big block in place with `System.realloc`.
+/// Grow/shrink a big block in place via `os::big_realloc` (`LargeSegmentPool` or `mremap`).
 unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
     let old_norm = layout.size().max(1);
     let old_layout = match Layout::from_size_align(old_norm, layout.align()) {
@@ -235,26 +237,13 @@ unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *
         stats::note_realloc(old_norm, new_size);
         return ptr;
     }
-    // `System.realloc` only preserves alignment <= 16 reliably on glibc.
-    if old_sys.align() <= 16 && new_sys.align() <= 16 {
-        // SAFETY: `ptr` came from `System.alloc(old_sys)` and new_size > 0.
-        let p = unsafe { System.realloc(ptr, old_sys, new_sys.size()) };
-        if !p.is_null() {
-            stats::note_realloc(old_norm, new_size);
-        }
-        return p;
-    }
-    // SAFETY: fallback alloc + copy + dealloc for over-aligned big blocks.
-    let new_ptr = unsafe { big_alloc(new_layout) };
-    if new_ptr.is_null() {
-        return core::ptr::null_mut();
-    }
     let copy = layout.size().min(new_size);
-    // SAFETY: both blocks have >= `copy` bytes and do not overlap.
-    unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy) };
-    // SAFETY: `ptr` was allocated with `old_layout`.
-    unsafe { big_dealloc(ptr, old_layout) };
-    new_ptr
+    // SAFETY: `ptr` came from `os::big_alloc(old_sys)` and `new_sys` is valid.
+    let p = unsafe { os::big_realloc(ptr, old_sys, new_sys, copy) };
+    if !p.is_null() {
+        stats::note_realloc(old_norm, new_size);
+    }
+    p
 }
 
 #[cfg(any(

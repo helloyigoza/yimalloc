@@ -1,4 +1,6 @@
 /target
+/preload/target
+/preload/Cargo.lock
 /target-w2
 /target-w3
 /target-w4
