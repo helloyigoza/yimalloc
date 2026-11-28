@@ -142,79 +142,108 @@ fn main() {
     table(&["size_B", "yi_ns/op", "ratio", "sys_ns/op"], &rows);
 }
 
+#[inline(never)]
+fn yi_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    yimalloc::benchmark_alloc(std::hint::black_box(size), std::hint::black_box(align))
+}
+
+#[inline(never)]
+unsafe fn yi_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        yimalloc::benchmark_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+#[inline(never)]
+unsafe fn sys_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    unsafe { sys_alloc(std::hint::black_box(size), std::hint::black_box(align)) }
+}
+
+#[inline(never)]
+unsafe fn sys_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        sys_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
 fn one_round(size: usize, ops: usize, system: bool) -> f64 {
     common::time_ops("large", ops as u64, || {
         let p = if system {
             // SAFETY: valid layout, deallocated immediately below.
-            unsafe { sys_alloc(size, 16) }
+            unsafe { sys_alloc_ni(size, 16) }
         } else {
-            // SAFETY: matching dealloc below; 8 MiB uses the crate's big path.
-            yimalloc::benchmark_alloc(size, 16)
+            // SAFETY: matching dealloc below; > 4 MiB bypasses Tcache.large directly to OS VM.
+            yi_alloc_ni(size, 16)
         };
         assert!(!p.is_null(), "large allocation failed");
         // SAFETY: allocation has at least `size` writable bytes; first byte touched.
         unsafe { std::ptr::write_volatile(p, 0x11) };
         if system {
             // SAFETY: pointer from sys_alloc(size,16).
-            unsafe { sys_dealloc(p, size, 16) };
+            unsafe { sys_dealloc_ni(p, size, 16) };
         } else {
             // SAFETY: pointer from benchmark_alloc(size,16).
-            unsafe { yimalloc::benchmark_dealloc(p, size, 16) };
+            unsafe { yi_dealloc_ni(p, size, 16) };
         }
     })
 }
 
 fn mixed_live_round(ops: usize, system: bool) -> f64 {
-    const MIX_SIZES: [usize; 8] = [
-        64 * 1024,
-        128 * 1024,
-        256 * 1024,
-        512 * 1024,
-        1024 * 1024,
-        2 * 1024 * 1024,
-        4 * 1024 * 1024,
-        8 * 1024 * 1024,
-    ];
+    // 24 distinct sizes spanning 128 KiB..1600 KiB (~20.25 MiB across distinct sizes)
+    // with decoupled slot-eviction vs size selection so requests exceed both Tcache.large
+    // (8 slots / 4 MiB) and lockstep FIFO hits, forcing real LargeBins/LargePool/mmap churn.
+    const DISTINCT: usize = 24;
     const LIVE: usize = 32;
+    let size_of_k = |k: usize| -> usize { (128 + (k % DISTINCT) * 64) * 1024 };
+
     let mut slots: Vec<(*mut u8, usize)> = Vec::with_capacity(LIVE);
     for i in 0..LIVE {
-        let size = MIX_SIZES[i % MIX_SIZES.len()];
+        let size = size_of_k((i * 5) % DISTINCT);
         let p = if system {
-            unsafe { sys_alloc(size, 16) }
+            unsafe { sys_alloc_ni(size, 16) }
         } else {
-            yimalloc::benchmark_alloc(size, 16)
+            yi_alloc_ni(size, 16)
         };
         assert!(!p.is_null(), "large mixed pre-fill failed");
         unsafe { std::ptr::write_volatile(p, 0x22) };
         slots.push((p, size));
     }
-    let mut idx = 0usize;
-    let mut size_step = 0usize;
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
     let ns = common::time_ops("large_mixed_live", ops as u64, || {
-        let new_size = MIX_SIZES[size_step % MIX_SIZES.len()];
-        size_step += 1;
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let new_size = size_of_k((rng >> 32) as usize % DISTINCT);
+        let slot_idx = (rng >> 16) as usize % LIVE;
         let p = if system {
-            unsafe { sys_alloc(new_size, 16) }
+            unsafe { sys_alloc_ni(new_size, 16) }
         } else {
-            yimalloc::benchmark_alloc(new_size, 16)
+            yi_alloc_ni(new_size, 16)
         };
         assert!(!p.is_null(), "large mixed allocation failed");
         unsafe { std::ptr::write_volatile(p, 0x22) };
-        let (old_p, old_size) = slots[idx];
-        slots[idx] = (p, new_size);
-        idx = (idx + 1) % LIVE;
+        let (old_p, old_size) = slots[slot_idx];
+        slots[slot_idx] = (p, new_size);
         if system {
-            unsafe { sys_dealloc(old_p, old_size, 16) };
+            unsafe { sys_dealloc_ni(old_p, old_size, 16) };
         } else {
             // SAFETY: `old_p` came from `benchmark_alloc(old_size, 16)`.
-            unsafe { yimalloc::benchmark_dealloc(old_p, old_size, 16) };
+            unsafe { yi_dealloc_ni(old_p, old_size, 16) };
         }
     });
     for (p, size) in slots {
         if system {
-            unsafe { sys_dealloc(p, size, 16) };
+            unsafe { sys_dealloc_ni(p, size, 16) };
         } else {
-            unsafe { yimalloc::benchmark_dealloc(p, size, 16) };
+            unsafe { yi_dealloc_ni(p, size, 16) };
         }
     }
     ns

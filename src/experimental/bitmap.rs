@@ -21,6 +21,7 @@ use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::{GlobalAlloc, Layout as StdLayout, System};
+use std::sync::Mutex;
 use std::thread_local;
 
 // 64 KiB pages match classical pages and fit every routed class (<= 16384 B).
@@ -38,7 +39,63 @@ struct PageHdr {
     stride: u32,
     data_off: u32,
     nblocks: u32,
+    next_abandoned: usize,
     words: [AtomicU64; MAX_WORDS],
+}
+
+static ABANDONED_LOCK: Mutex<[usize; 88]> = Mutex::new([0; 88]);
+
+struct ThreadExitGuard;
+impl Drop for ThreadExitGuard {
+    fn drop(&mut self) {
+        drain_thread_shards();
+    }
+}
+
+fn drain_thread_shards() {
+    let mut drained = [0usize; 88 * MAX_PAGES_PER_CLASS];
+    let mut has_any = false;
+    let _ = SHARDS.try_with(|cell| {
+        let shards = unsafe { &mut *cell.get() };
+        for i in 0..shards.pages.len() {
+            let p = shards.pages[i];
+            if p != 0 {
+                drained[i] = p;
+                shards.pages[i] = 0;
+                has_any = true;
+            }
+        }
+        shards.count = [0; 88];
+        shards.next = [0; 88];
+    });
+    if !has_any {
+        return;
+    }
+    let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for idx in 0..88 {
+        let base = idx * MAX_PAGES_PER_CLASS;
+        for slot in 0..MAX_PAGES_PER_CLASS {
+            let page = drained[base + slot];
+            if page != 0 {
+                // SAFETY: `page` was owned by this exiting thread's `SHARDS`.
+                unsafe { (*(page as *mut PageHdr)).next_abandoned = heads[idx] };
+                heads[idx] = page;
+            }
+        }
+    }
+}
+
+fn pop_abandoned(idx: usize) -> *mut u8 {
+    let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let page = heads[idx];
+    if page != 0 {
+        // SAFETY: page came from `drain_thread_shards` with valid `PageHdr`.
+        heads[idx] = unsafe { (*(page as *const PageHdr)).next_abandoned };
+        unsafe { (*(page as *mut PageHdr)).next_abandoned = 0 };
+        page as *mut u8
+    } else {
+        core::ptr::null_mut()
+    }
 }
 
 const fn align_up_const(value: usize, align: usize) -> usize {
@@ -67,6 +124,7 @@ impl ShardSet {
 thread_local! {
     static SHARDS: UnsafeCell<ShardSet> = const { UnsafeCell::new(ShardSet::new()) };
     static IN_ALLOC: Cell<bool> = const { Cell::new(false) };
+    static EXIT_GUARD: ThreadExitGuard = const { ThreadExitGuard };
 }
 
 struct ReentrancyGuard;
@@ -241,6 +299,7 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
 
     SHARDS
         .with(|cell| {
+            let _ = EXIT_GUARD.try_with(|_| {});
             // SAFETY: `IN_ALLOC` guarantees single non-re-entrant mutable access
             // to this thread's `ShardSet` on this thread.
             let shards = unsafe { &mut *cell.get() };
@@ -262,9 +321,14 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
             if shards.count[idx as usize] as usize >= MAX_PAGES_PER_CLASS {
                 return core::ptr::null_mut(); // cap reached; dispatcher falls back
             }
-            // SAFETY: stride is a class size (multiple of 16), so every block in
-            // the new page satisfies the requested align <= 16.
-            let page = new_page(idx, stride);
+            let reused = pop_abandoned(idx as usize);
+            let page = if !reused.is_null() {
+                reused
+            } else {
+                // SAFETY: stride is a class size (multiple of 16), so every block in
+                // the new page satisfies the requested align <= 16.
+                new_page(idx, stride)
+            };
             if page.is_null() {
                 return core::ptr::null_mut();
             }

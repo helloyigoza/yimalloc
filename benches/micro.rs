@@ -48,6 +48,109 @@ fn measure<F: FnMut()>(iters: usize, mut f: F) -> f64 {
     }
 }
 
+#[inline(never)]
+fn yi_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    yimalloc::benchmark_alloc(black_box(size), black_box(align))
+}
+
+#[inline(never)]
+unsafe fn yi_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe { yimalloc::benchmark_dealloc(black_box(p), black_box(size), black_box(align)) };
+}
+
+#[inline(never)]
+unsafe fn sys_alloc_ni(layout: Layout) -> *mut u8 {
+    unsafe { System.alloc(black_box(layout)) }
+}
+
+#[inline(never)]
+unsafe fn sys_dealloc_ni(p: *mut u8, layout: Layout) {
+    unsafe { System.dealloc(black_box(p), black_box(layout)) };
+}
+
+fn run_pair(suite: &str, route: &str, stats_on: bool, iters: usize, size: usize, align: usize) -> Vec<String> {
+    let layout = Layout::from_size_align(size, align).expect("valid layout");
+    let mut yi_raw = Vec::with_capacity(ROUNDS);
+    let mut sys_raw = Vec::with_capacity(ROUNDS);
+
+    for round in 0..ROUNDS {
+        let yi_first = round % 2 == 0;
+        let run_yi = || {
+            measure(iters, || {
+                let p = black_box(yi_alloc_ni(size, align));
+                assert!(!p.is_null(), "yimalloc micro allocation failed");
+                black_box(p);
+                unsafe { yi_dealloc_ni(p, size, align) };
+            })
+        };
+        let run_sys = || {
+            measure(iters, || {
+                let p = black_box(unsafe { sys_alloc_ni(layout) });
+                assert!(!p.is_null(), "System micro allocation failed");
+                black_box(p);
+                unsafe { sys_dealloc_ni(p, layout) };
+            })
+        };
+
+        let (yi, sys) = if yi_first {
+            let yi = run_yi();
+            let sys = run_sys();
+            (yi, sys)
+        } else {
+            let sys = run_sys();
+            let yi = run_yi();
+            (yi, sys)
+        };
+        yi_raw.push(yi);
+        sys_raw.push(sys);
+
+        for (alloc, impl_name, value) in [(route, "yimalloc", yi), ("system", "system", sys)] {
+            bench_line(
+                suite,
+                alloc,
+                &[
+                    ("size", size.to_string()),
+                    ("align", align.to_string()),
+                    ("metric", "ns_per_op".into()),
+                    ("value", fmt3(value)),
+                    ("round", (round + 1).to_string()),
+                    ("impl", impl_name.into()),
+                    ("stats_enabled", stats_on.to_string()),
+                ],
+            );
+        }
+    }
+
+    let yi_med = median(yi_raw.clone());
+    let sys_med = median(sys_raw.clone());
+    for (alloc, impl_name, value) in [(route, "yimalloc", yi_med), ("system", "system", sys_med)] {
+        bench_line(
+            suite,
+            alloc,
+            &[
+                ("size", size.to_string()),
+                ("align", align.to_string()),
+                ("metric", "ns_per_op".into()),
+                ("value", fmt3(value)),
+                ("stat", "median".into()),
+                ("impl", impl_name.into()),
+                ("stats_enabled", stats_on.to_string()),
+            ],
+        );
+    }
+    vec![
+        format!("{size}/{align}"),
+        fmt3(yi_raw[0]),
+        fmt3(yi_raw[1]),
+        fmt3(yi_raw[2]),
+        fmt3(yi_med),
+        fmt3(sys_raw[0]),
+        fmt3(sys_raw[1]),
+        fmt3(sys_raw[2]),
+        fmt3(sys_med),
+    ]
+}
+
 fn main() {
     let iters = iterations();
     let route = if cfg!(feature = "x-freelist") {
@@ -63,118 +166,35 @@ fn main() {
     } else {
         "classical"
     };
-    // The stats counters are compile-time gated, so cfg!(feature = "stats")
-    // reports the configuration that produced these numbers. This also keeps
-    // this binary compilable while W2 is still landing `stats_enabled()`.
     let stats_on = cfg!(feature = "stats");
     println!("# suite=micro alloc={route} stats_enabled={stats_on} iters={iters} rounds={ROUNDS}");
     println!(
-        "# method: black-boxed alloc+dealloc pair; zero live slots; A/B rounds alternating order"
+        "# method: non-inlined black-boxed alloc+dealloc pair (align=16 standard); A/B alternating"
     );
 
     let mut rows = Vec::new();
     for &size in &SIZES {
-        let align = size;
-        let layout = match Layout::from_size_align(size, align) {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let mut yi_raw = Vec::with_capacity(ROUNDS);
-        let mut sys_raw = Vec::with_capacity(ROUNDS);
-
-        for round in 0..ROUNDS {
-            // Alternate order so drift does not systematically favour one side.
-            let yi_first = round % 2 == 0;
-            let run_yi = || {
-                measure(iters, || {
-                    // SAFETY: `benchmark_alloc` is a safe API; the pointer is
-                    // black-boxed so the pair cannot be optimised away, and is
-                    // freed exactly once with the matching size/align.
-                    let p = black_box(yimalloc::benchmark_alloc(size, align));
-                    assert!(!p.is_null(), "yimalloc micro allocation failed");
-                    black_box(p);
-                    // SAFETY: `p` came from `benchmark_alloc(size, align)`.
-                    unsafe { yimalloc::benchmark_dealloc(p, size, align) };
-                })
-            };
-            let run_sys = || {
-                measure(iters, || {
-                    // SAFETY: layout is non-empty with power-of-two align;
-                    // System.alloc is explicit (no global-allocator recursion),
-                    // and the pointer is freed once with the same layout.
-                    let p = black_box(unsafe { System.alloc(layout) });
-                    assert!(!p.is_null(), "System micro allocation failed");
-                    black_box(p);
-                    unsafe { System.dealloc(p, layout) };
-                })
-            };
-
-            let (yi, sys) = if yi_first {
-                let yi = run_yi();
-                let sys = run_sys();
-                (yi, sys)
-            } else {
-                let sys = run_sys();
-                let yi = run_yi();
-                (yi, sys)
-            };
-            yi_raw.push(yi);
-            sys_raw.push(sys);
-
-            for (alloc, impl_name, value) in [(route, "yimalloc", yi), ("system", "system", sys)] {
-                bench_line(
-                    "micro",
-                    alloc,
-                    &[
-                        ("size", size.to_string()),
-                        ("align", align.to_string()),
-                        ("metric", "ns_per_op".into()),
-                        ("value", fmt3(value)),
-                        ("round", (round + 1).to_string()),
-                        ("impl", impl_name.into()),
-                        ("stats_enabled", stats_on.to_string()),
-                    ],
-                );
-            }
-        }
-
-        let yi_med = median(yi_raw.clone());
-        let sys_med = median(sys_raw.clone());
-        for (alloc, impl_name, value) in
-            [(route, "yimalloc", yi_med), ("system", "system", sys_med)]
-        {
-            bench_line(
-                "micro",
-                alloc,
-                &[
-                    ("size", size.to_string()),
-                    ("metric", "ns_per_op".into()),
-                    ("value", fmt3(value)),
-                    ("stat", "median".into()),
-                    ("impl", impl_name.into()),
-                    ("stats_enabled", stats_on.to_string()),
-                ],
-            );
-        }
-        rows.push(vec![
-            size.to_string(),
-            fmt3(yi_raw[0]),
-            fmt3(yi_raw[1]),
-            fmt3(yi_raw[2]),
-            fmt3(yi_med),
-            fmt3(sys_raw[0]),
-            fmt3(sys_raw[1]),
-            fmt3(sys_raw[2]),
-            fmt3(sys_med),
-        ]);
+        rows.push(run_pair("micro", route, stats_on, iters, size, 16));
+    }
+    let mut oa_rows = Vec::new();
+    for &(size, align) in &[(64usize, 64usize), (1024, 1024)] {
+        oa_rows.push(run_pair("micro_aligned", route, stats_on, iters, size, align));
     }
 
     println!();
-    println!("# ns/op per alloc+free pair (lower is better); raw rounds expose variance");
+    println!("# standard align=16 ns/op per alloc+free pair (lower is better)");
     common::table(
         &[
-            "size", "yi_r1", "yi_r2", "yi_r3", "yi_med", "sys_r1", "sys_r2", "sys_r3", "sys_med",
+            "size/align", "yi_r1", "yi_r2", "yi_r3", "yi_med", "sys_r1", "sys_r2", "sys_r3", "sys_med",
         ],
         &rows,
+    );
+    println!();
+    println!("# over-aligned ns/op per alloc+free pair (System routes via posix_memalign)");
+    common::table(
+        &[
+            "size/align", "yi_r1", "yi_r2", "yi_r3", "yi_med", "sys_r1", "sys_r2", "sys_r3", "sys_med",
+        ],
+        &oa_rows,
     );
 }

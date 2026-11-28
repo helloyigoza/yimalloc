@@ -69,7 +69,50 @@ mod cabi_tests {
             assert!(core::slice::from_raw_parts(p4.add(24), 40).iter().all(|&b| b == 0x22));
 
             assert!(yi_c_realloc(p4, 0).is_null());
+
+            // Power-of-two malloc must shrink cleanly and not pin over-alignment.
+            let p5 = yi_c_malloc(16384);
+            assert!(!p5.is_null());
+            core::ptr::write_bytes(p5, 0x33, 16384);
+            let p6 = yi_c_realloc(p5, 16);
+            assert!(!p6.is_null());
+            assert!(yi_c_malloc_usable_size(p6) <= 64);
+            assert!(core::slice::from_raw_parts(p6, 16).iter().all(|&b| b == 0x33));
+            // Overflow / usize::MAX realloc must fail gracefully without panicking.
+            assert!(yi_c_realloc(p6, usize::MAX).is_null());
+            assert!(core::slice::from_raw_parts(p6, 16).iter().all(|&b| b == 0x33));
+            yi_c_free(p6);
         }
+    }
+
+    #[cfg(feature = "stats")]
+    #[test]
+    fn c_abi_stats_never_underflow() {
+        use core::sync::atomic::Ordering;
+        static STATS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = STATS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = yimalloc::heap_stats().live_bytes;
+        unsafe {
+            let p1 = yi_c_malloc(10);
+            let p2 = yi_c_calloc(1, 33);
+            let p3 = yi_c_malloc(20_000);
+            let mut p4 = null_mut();
+            assert_eq!(yi_c_posix_memalign(&mut p4, 64, 17), 0);
+            assert!(!p1.is_null() && !p2.is_null() && !p3.is_null() && !p4.is_null());
+            let p1 = yi_c_realloc(p1, 40);
+            assert!(!p1.is_null());
+            let p3 = yi_c_realloc(p3, 12);
+            assert!(!p3.is_null());
+            let p4 = yi_c_realloc(p4, 300);
+            assert!(!p4.is_null());
+            core::sync::atomic::fence(Ordering::SeqCst);
+            yi_c_free(p1);
+            yi_c_free(p2);
+            yi_c_free(p3);
+            yi_c_free(p4);
+        }
+        let after = yimalloc::heap_stats().live_bytes;
+        assert_eq!(after, before, "C-ABI stats must remain balanced (no underflow)");
     }
 
     #[test]
@@ -170,6 +213,38 @@ mod hardening_tests {
     }
 
     #[test]
+    #[should_panic(expected = "double-free")]
+    fn non_consecutive_double_free_is_caught_by_hardening() {
+        let a = benchmark_alloc(64, 64);
+        let b = benchmark_alloc(64, 64);
+        assert!(!a.is_null() && !b.is_null());
+        unsafe {
+            benchmark_dealloc(a, 64, 64);
+            benchmark_dealloc(b, 64, 64);
+            benchmark_dealloc(a, 64, 64);
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "x-freelist",
+        feature = "x-slab",
+        feature = "x-arena",
+        feature = "x-bitmap"
+    )))]
+    #[test]
+    #[should_panic(expected = "double-free")]
+    fn small_16b_double_free_is_caught_by_hardening() {
+        let a = benchmark_alloc(16, 16);
+        let b = benchmark_alloc(16, 16);
+        assert!(!a.is_null() && !b.is_null());
+        unsafe {
+            benchmark_dealloc(a, 16, 16);
+            benchmark_dealloc(b, 16, 16);
+            benchmark_dealloc(a, 16, 16);
+        }
+    }
+
+    #[test]
     fn guarded_large_alloc_and_realloc_work() {
         let p = benchmark_alloc(32 * 1024, 16);
         assert!(!p.is_null());
@@ -181,6 +256,24 @@ mod hardening_tests {
                 .iter()
                 .all(|&b| b == 0x3C));
             benchmark_dealloc(q, 128 * 1024, 16);
+            // Tcache.large must be disabled under hardening, so a fresh large alloc
+            // does not reuse `q` directly out of an unpoisoned TLS slot.
+            let fresh = benchmark_alloc(128 * 1024, 16);
+            assert!(!fresh.is_null());
+            core::ptr::write_bytes(fresh, 0x71, 128 * 1024);
+            benchmark_dealloc(fresh, 128 * 1024, 16);
+        }
+    }
+
+    #[test]
+    fn realloc_usize_max_returns_null_without_panicking() {
+        use core::alloc::{GlobalAlloc, Layout};
+        let layout = Layout::from_size_align(64, 64).unwrap();
+        unsafe {
+            let p = yimalloc::Yimalloc.alloc(layout);
+            assert!(!p.is_null());
+            assert!(yimalloc::Yimalloc.realloc(p, layout, usize::MAX).is_null());
+            yimalloc::Yimalloc.dealloc(p, layout);
         }
     }
 }

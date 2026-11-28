@@ -16,7 +16,10 @@ exclude = [
     "/target-w2",
     "/target-w3",
     "/target-w4",
+    "/preload/target",
+    "/preload/Cargo.lock",
     "/.cargo/config.toml",
+    "/research.md",
     "**/*.rs.bk",
 ]
 

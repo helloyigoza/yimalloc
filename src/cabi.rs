@@ -8,10 +8,9 @@
 //! experimental routes) track `(ptr, size, align)` in a 64-shard `AllocMap`
 //! backed by `os::vm_alloc_raw` to avoid `libc` recursion under `LD_PRELOAD`.
 
-use crate::{class, classical, os, route, Route, BIG_MAX};
+use crate::{class, classical, os, route, sync::{ForkMutex, ForkMutexGuard}, Route, BIG_MAX};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const MAP_SHARDS: usize = 64;
 
@@ -40,10 +39,10 @@ struct MapShard {
 unsafe impl Send for MapShard {}
 
 #[repr(align(64))]
-struct PaddedShard(Mutex<MapShard>);
+struct PaddedShard(ForkMutex<MapShard>);
 
 #[allow(clippy::declare_interior_mutable_const)]
-const SHARD_INIT: PaddedShard = PaddedShard(Mutex::new(MapShard {
+const SHARD_INIT: PaddedShard = PaddedShard(ForkMutex::new(MapShard {
     entries: null_mut(),
     cap: 0,
     len: 0,
@@ -54,9 +53,18 @@ static LARGE_MAP: [PaddedShard; MAP_SHARDS] = [SHARD_INIT; MAP_SHARDS];
 
 #[inline]
 fn hash_ptr(ptr: usize) -> usize {
-    let mut x = ptr ^ (ptr >> 12);
-    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    x ^ (x >> 32)
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut x = ptr ^ (ptr >> 12);
+        x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^ (x >> 32)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let mut x = ptr ^ (ptr >> 12);
+        x = x.wrapping_mul(0x9E37_79B9);
+        x ^ (x >> 16)
+    }
 }
 
 #[inline]
@@ -64,8 +72,47 @@ fn shard_of(ptr: usize) -> usize {
     (hash_ptr(ptr) >> 8) & (MAP_SHARDS - 1)
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(m: &ForkMutex<T>) -> ForkMutexGuard<'_, T> {
+    m.lock()
+}
+
+/// Lock all internal allocator locks in strict global order before `fork()`.
+///
+/// # Safety
+/// Called exclusively from the process `pthread_atfork` prepare handler.
+#[doc(hidden)]
+pub unsafe fn atfork_prepare() {
+    for shard in &LARGE_MAP {
+        unsafe { shard.0.lock_raw() };
+    }
+    unsafe { classical::atfork_prepare() };
+    unsafe { os::atfork_prepare() };
+}
+
+/// Release all internal allocator locks in the parent process after `fork()`.
+///
+/// # Safety
+/// Paired with [`atfork_prepare`].
+#[doc(hidden)]
+pub unsafe fn atfork_parent() {
+    unsafe { os::atfork_parent() };
+    unsafe { classical::atfork_parent() };
+    for shard in LARGE_MAP.iter().rev() {
+        unsafe { shard.0.unlock_raw() };
+    }
+}
+
+/// Reset all internal allocator locks in the child process after `fork()`.
+///
+/// # Safety
+/// Called exclusively from the single-threaded child after `fork()`.
+#[doc(hidden)]
+pub unsafe fn atfork_child() {
+    unsafe { os::atfork_child() };
+    unsafe { classical::atfork_child() };
+    for shard in LARGE_MAP.iter().rev() {
+        unsafe { shard.0.unlock_fork_child() };
+    }
 }
 
 unsafe fn alloc_entries(cap: usize) -> *mut MapEntry {
@@ -201,6 +248,27 @@ fn map_get(ptr: usize) -> Option<(usize, usize)> {
     }
 }
 
+fn map_update(ptr: usize, size: usize, align: usize) -> bool {
+    let shard = lock(&LARGE_MAP[shard_of(ptr)].0);
+    if shard.cap == 0 || shard.len == 0 {
+        return false;
+    }
+    let mask = shard.cap - 1;
+    let mut idx = hash_ptr(ptr) & mask;
+    loop {
+        let slot = unsafe { &mut *shard.entries.add(idx) };
+        if slot.key == 0 {
+            return false;
+        }
+        if slot.key == ptr {
+            slot.size = size;
+            slot.align = align;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
 #[inline(always)]
 fn fast_small_tracked() -> bool {
     os::uses_direct_vm() && !crate::has_experiment()
@@ -218,6 +286,12 @@ pub unsafe fn yi_c_malloc_aligned(size: usize, align: usize) -> *mut u8 {
     let Ok(layout) = Layout::from_size_align(norm, align) else {
         return null_mut();
     };
+    if fast_small_tracked() {
+        if let Some(c) = class::class_for_layout(norm, align, BIG_MAX) {
+            let stride = class::class_size(c);
+            return unsafe { classical::alloc_small(stride, c) };
+        }
+    }
     let p = unsafe { crate::raw_alloc(layout) };
     if p.is_null() {
         return null_mut();
@@ -254,6 +328,17 @@ pub unsafe fn yi_c_calloc(nmemb: usize, size: usize) -> *mut u8 {
     let Ok(layout) = Layout::from_size_align(norm, 16) else {
         return null_mut();
     };
+    if fast_small_tracked() {
+        if let Some(c) = class::class_for_layout(norm, 16, BIG_MAX) {
+            let stride = class::class_size(c);
+            let p = unsafe { classical::alloc_small(stride, c) };
+            if !p.is_null() {
+                // SAFETY: caller owns `stride >= norm` bytes from `alloc_small`.
+                unsafe { core::ptr::write_bytes(p, 0, norm) };
+            }
+            return p;
+        }
+    }
     let p = unsafe { crate::Yimalloc.alloc_zeroed(layout) };
     if p.is_null() {
         return null_mut();
@@ -278,8 +363,8 @@ pub unsafe fn yi_c_free(ptr: *mut u8) {
     }
     let addr = ptr as usize;
     if fast_small_tracked() && os::seg_bitmap_contains_small_page(addr) {
-        if let Some((size, _align, c)) = unsafe { classical::cabi_small_info(ptr) } {
-            unsafe { classical::dealloc_small(ptr, size, c) };
+        if let Some((stride, _align, c)) = unsafe { classical::cabi_small_info(ptr) } {
+            unsafe { classical::dealloc_small(ptr, stride, c) };
             return;
         }
     }
@@ -320,6 +405,7 @@ pub unsafe fn yi_c_malloc_usable_size(ptr: *mut u8) -> usize {
 /// `ptr` must be null or a live pointer previously returned by this C ABI.
 #[inline]
 pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
+    const C_REALLOC_ALIGN: usize = 16;
     if ptr.is_null() {
         return unsafe { yi_c_malloc(new_size) };
     }
@@ -329,14 +415,13 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
     }
     let addr = ptr as usize;
     if fast_small_tracked() && os::seg_bitmap_contains_small_page(addr) {
-        if let Some((old_stride, old_align, c)) = unsafe { classical::cabi_small_info(ptr) } {
-            if let Some(nc) = class::class_for_layout(new_size, old_align, BIG_MAX) {
+        if let Some((old_stride, _old_class_align, c)) = unsafe { classical::cabi_small_info(ptr) } {
+            if let Some(nc) = class::class_for_layout(new_size, C_REALLOC_ALIGN, BIG_MAX) {
                 if nc == c {
-                    crate::stats::note_realloc(old_stride, new_size);
                     return ptr;
                 }
             }
-            let new_ptr = unsafe { yi_c_malloc_aligned(new_size, old_align) };
+            let new_ptr = unsafe { yi_c_malloc_aligned(new_size, C_REALLOC_ALIGN) };
             if new_ptr.is_null() {
                 return null_mut();
             }
@@ -348,24 +433,47 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
             return new_ptr;
         }
     }
-    let Some((old_size, old_align)) = map_remove(addr) else {
+    let Some((old_size, old_align)) = map_get(addr) else {
         return null_mut();
     };
     let Ok(old_layout) = Layout::from_size_align(old_size, old_align) else {
         return null_mut();
     };
-    let new_ptr = unsafe { crate::Yimalloc.realloc(ptr, old_layout, new_size) };
-    if new_ptr.is_null() {
-        let _ = map_insert(addr, old_size, old_align);
+    let Ok(new_layout) = Layout::from_size_align(new_size, old_align) else {
         return null_mut();
-    }
+    };
     let needs_map = !fast_small_tracked()
         || !matches!(route(new_size, old_align), Route::Classical);
-    if needs_map && !map_insert(new_ptr as usize, new_size, old_align) {
-        if let Ok(nl) = Layout::from_size_align(new_size, old_align) {
-            unsafe { crate::raw_dealloc(new_ptr, nl) };
-        }
+
+    // 1) In-place resize at the exact same address: never fails metadata update.
+    if needs_map
+        && unsafe { crate::try_realloc_in_place(ptr, old_layout, new_size) }.is_some()
+    {
+        let _ = map_update(addr, new_size, old_align);
+        return ptr;
+    }
+
+    // 2) Relocating path: insert new mapping BEFORE freeing `ptr` so any OOM
+    // preserves `ptr` intact as required by ISO C / POSIX `realloc`.
+    let new_ptr = if !needs_map {
+        // Transitioning back into fast `SEG_BITMAP`-tracked small class: route
+        // through `yi_c_malloc_aligned` so `stats` uses matching `stride` units.
+        unsafe { yi_c_malloc_aligned(new_size, old_align) }
+    } else {
+        unsafe { crate::raw_alloc(new_layout) }
+    };
+    if new_ptr.is_null() {
         return null_mut();
+    }
+    if needs_map && !map_insert(new_ptr as usize, new_size, old_align) {
+        unsafe { crate::raw_dealloc(new_ptr, new_layout) };
+        return null_mut();
+    }
+    let copy = old_size.min(new_size);
+    unsafe {
+        core::ptr::copy_nonoverlapping(ptr, new_ptr, copy);
+        let _ = map_remove(addr);
+        crate::raw_dealloc(ptr, old_layout);
     }
     new_ptr
 }

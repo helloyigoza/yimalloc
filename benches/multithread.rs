@@ -166,6 +166,38 @@ fn finish(achieved_ops: u64, start: Instant, truncated: bool) -> ScenarioResult 
     }
 }
 
+#[inline(never)]
+fn yi_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    yimalloc::benchmark_alloc(std::hint::black_box(size), std::hint::black_box(align))
+}
+
+#[inline(never)]
+unsafe fn yi_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        yimalloc::benchmark_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+#[inline(never)]
+unsafe fn sys_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    unsafe { sys_alloc(std::hint::black_box(size), std::hint::black_box(align)) }
+}
+
+#[inline(never)]
+unsafe fn sys_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        sys_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
 /// Private working-set alloc-all/free-all cycles. Each pair counts as one op.
 fn run_scratch(
     threads: usize,
@@ -192,10 +224,10 @@ fn run_scratch(
                     for _ in 0..SET_SIZE {
                         let p = if system {
                             // SAFETY: valid non-empty layout; freed below with the same layout.
-                            unsafe { sys_alloc(BLOCK_SIZE, 16) }
+                            unsafe { sys_alloc_ni(BLOCK_SIZE, 16) }
                         } else {
                             // SAFETY: internal instance, size <= 65536, matching dealloc below.
-                            yimalloc::benchmark_alloc(BLOCK_SIZE, 16)
+                            yi_alloc_ni(BLOCK_SIZE, 16)
                         };
                         assert!(!p.is_null(), "allocation failed");
                         // SAFETY: block has >= BLOCK_SIZE writable bytes.
@@ -205,10 +237,10 @@ fn run_scratch(
                     for &p in &slots {
                         if system {
                             // SAFETY: pointer came from sys_alloc with this layout.
-                            unsafe { sys_dealloc(p, BLOCK_SIZE, 16) };
+                            unsafe { sys_dealloc_ni(p, BLOCK_SIZE, 16) };
                         } else {
                             // SAFETY: pointer came from benchmark_alloc with this layout.
-                            unsafe { yimalloc::benchmark_dealloc(p, BLOCK_SIZE, 16) };
+                            unsafe { yi_dealloc_ni(p, BLOCK_SIZE, 16) };
                         }
                     }
                     cycles_done += 1;
@@ -270,7 +302,7 @@ fn run_cross_free(threads: usize, total_blocks: usize, wall_budget: Duration) ->
                 let mut truncated = false;
                 for i in 0..per_thread {
                     // SAFETY: matching dealloc in the drain phase below; size <= 65536.
-                    let p = yimalloc::benchmark_alloc(BLOCK_SIZE, 16);
+                    let p = yi_alloc_ni(BLOCK_SIZE, 16);
                     assert!(!p.is_null(), "allocation failed");
                     // SAFETY: block has >= BLOCK_SIZE writable bytes.
                     unsafe { std::ptr::write_bytes(p, 0xa5, BLOCK_SIZE) };
@@ -298,7 +330,7 @@ fn run_cross_free(threads: usize, total_blocks: usize, wall_budget: Duration) ->
                     let freed_batch = batch.len();
                     for p in batch {
                         // SAFETY: pointer allocated in the publish phase with matching layout.
-                        unsafe { yimalloc::benchmark_dealloc(p.0, BLOCK_SIZE, 16) };
+                        unsafe { yi_dealloc_ni(p.0, BLOCK_SIZE, 16) };
                     }
                     freed += freed_batch;
                     if (freed & 1023) == 0 && worker_start.elapsed() >= wall_budget {

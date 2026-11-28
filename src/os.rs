@@ -8,12 +8,12 @@
 //!
 //! * **Small pages (`64 KiB`):** Sub-allocated from 2 MiB-aligned segments
 //!   (`SmallSegmentPool`) with O(1) dirty/free cursors and immediate
-//!   `MADV_DONTNEED` decommit above a small warm cache (`512 KiB`), avoiding
+//!   `MADV_DONTNEED` decommit above a warm cache (`64 * 64 KiB = 4 MiB`), avoiding
 //!   glibc `posix_memalign` metadata overhead (~8 KiB/page).
 //! * **Large objects (`16 KiB ..= 1 MiB`, `align <= 4096`):** Backed by a
 //!   global O(1) bucket cache (`LargeBins`, capped at 8 MiB warm) over
-//!   4 KiB-granular `LargeSegmentPool` segments (`2 MiB`), eliminating `mmap`/
-//!   `munmap` churn during live workloads and supporting in-place `realloc`.
+//!   4 KiB-granular `LargeSegmentPool` segments (`2 MiB`, warm dirty cap 16 MiB),
+//!   eliminating `mmap`/`munmap` churn during live workloads and supporting in-place `realloc`.
 //! * **Huge / over-aligned objects:** Direct `mmap` / `munmap` / `mremap` (with
 //!   optional `PROT_NONE` guard pages under `--features hardening`).
 //!
@@ -27,12 +27,12 @@
     not(feature = "system-backing")
 ))]
 mod imp {
+    use crate::sync::{ForkMutex, ForkMutexGuard};
     use core::alloc::Layout;
     use core::arch::asm;
     use core::ptr::null_mut;
     #[cfg(feature = "c-abi")]
     use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     pub(crate) const PAGE_SIZE: usize = 64 * 1024;
     const OS_PAGE: usize = 4096;
@@ -44,7 +44,7 @@ mod imp {
 
     /// Global O(1) large-bucket cache parameters (`(16 KiB ..= 1 MiB]`).
     const LARGE_BINS: usize = 12;
-    const LARGE_BIN_MAX_BYTES: usize = 32 * 1024 * 1024;
+    const LARGE_BIN_MAX_BYTES: usize = 8 * 1024 * 1024;
     const LARGE_POOL_MAX: usize = 1024 * 1024;
 
     /// Small-page slice dirty retention cap (`64 * 64 KiB = 4 MiB`).
@@ -52,9 +52,11 @@ mod imp {
     /// Large-pool segment dirty retention cap (`4096 * 4 KiB = 16 MiB`).
     const MAX_WARM_LARGE_GRANULES: usize = 4096;
 
-    /// 47-bit Linux user-space VA ceiling (`128 TiB`) -> `2^26` 2 MiB segments -> 8 MiB virtual bitmap.
+    /// 48-bit Linux user-space VA ceiling (`256 TiB`, required on `aarch64`
+    /// where `TTBR0` uses bit 47 for top-down `mmap`) -> `2^27` 2 MiB segments
+    /// -> 16 MiB virtual bitmap (lazy-faulted, zero RSS until touched).
     #[cfg(feature = "c-abi")]
-    const SEG_BITMAP_BITS: usize = 1usize << (47 - SEG_SHIFT);
+    const SEG_BITMAP_BITS: usize = 1usize << (48 - SEG_SHIFT);
     #[cfg(feature = "c-abi")]
     const SEG_BITMAP_WORDS: usize = SEG_BITMAP_BITS / 64;
     #[cfg(feature = "c-abi")]
@@ -257,14 +259,15 @@ mod imp {
     }
 
     #[inline]
-    unsafe fn raw_mremap(ptr: *mut u8, old_len: usize, new_len: usize) -> *mut u8 {
+    unsafe fn raw_mremap(ptr: *mut u8, old_len: usize, new_len: usize, may_move: bool) -> *mut u8 {
+        let flags = if may_move { MREMAP_MAYMOVE } else { 0 };
         let ret = unsafe {
             syscall5(
                 sys::SYS_MREMAP,
                 ptr as usize,
                 old_len,
                 new_len,
-                MREMAP_MAYMOVE,
+                flags,
                 0,
             )
         };
@@ -310,8 +313,8 @@ mod imp {
         aligned as *mut u8
     }
 
-    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock<T>(m: &ForkMutex<T>) -> ForkMutexGuard<'_, T> {
+        m.lock()
     }
 
     // --------------------------------------------------- lock-free 2 MiB small-segment bitmap (`c-abi`)
@@ -319,7 +322,7 @@ mod imp {
     #[cfg(feature = "c-abi")]
     static SEG_BITMAP_PTR: AtomicPtr<AtomicU64> = AtomicPtr::new(null_mut());
     #[cfg(feature = "c-abi")]
-    static SEG_BITMAP_INIT_LOCK: Mutex<()> = Mutex::new(());
+    static SEG_BITMAP_INIT_LOCK: ForkMutex<()> = ForkMutex::new(());
 
     #[cfg(feature = "c-abi")]
     fn ensure_seg_bitmap() -> *const AtomicU64 {
@@ -341,16 +344,16 @@ mod imp {
     }
 
     #[inline]
-    fn set_seg_bitmap(seg_base: usize, active: bool) {
+    fn set_seg_bitmap(seg_base: usize, active: bool) -> bool {
         #[cfg(feature = "c-abi")]
         {
             let idx = seg_base >> SEG_SHIFT;
             if idx >= SEG_BITMAP_BITS {
-                return;
+                return false;
             }
             let bmp = ensure_seg_bitmap();
             if bmp.is_null() {
-                return;
+                return false;
             }
             let word_idx = idx >> 6;
             let bit = 1u64 << (idx & 63);
@@ -361,10 +364,12 @@ mod imp {
             } else {
                 word.fetch_and(!bit, Ordering::Release);
             }
+            true
         }
         #[cfg(not(feature = "c-abi"))]
         {
             let _ = (seg_base, active);
+            true
         }
     }
 
@@ -453,7 +458,7 @@ mod imp {
                 let new_mem = if self.extra.is_null() {
                     unsafe { raw_mmap(new_bytes) }
                 } else {
-                    unsafe { raw_mremap(self.extra as *mut u8, old_bytes, new_bytes) }
+                    unsafe { raw_mremap(self.extra as *mut u8, old_bytes, new_bytes, true) }
                 } as *mut T;
                 if new_mem.is_null() {
                     return None;
@@ -504,7 +509,7 @@ mod imp {
 
     unsafe impl Send for SmallPool {}
 
-    static SMALL_POOL: Mutex<SmallPool> = Mutex::new(SmallPool {
+    static SMALL_POOL: ForkMutex<SmallPool> = ForkMutex::new(SmallPool {
         segs: MetaVec::new(SmallSeg::EMPTY),
         warm_dirty: 0,
         avail_hint: 0,
@@ -517,6 +522,10 @@ mod imp {
     }
 
     pub(crate) fn alloc_small_page() -> *mut u8 {
+        #[cfg(feature = "c-abi")]
+        if ensure_seg_bitmap().is_null() {
+            return null_mut();
+        }
         let mut pool = lock(&SMALL_POOL);
         let len = pool.segs.len;
         // 1) Prefer already-faulted dirty free slice (0 page faults, 0 syscalls).
@@ -557,6 +566,10 @@ mod imp {
             return null_mut();
         }
         let seg_base = mem as usize;
+        if !set_seg_bitmap(seg_base, true) {
+            unsafe { raw_munmap(mem, SEG_SIZE) };
+            return null_mut();
+        }
         if let Some(idx) = pool.segs.push(SmallSeg {
             base: seg_base,
             free_mask: !1u32, // slice 0 taken
@@ -564,10 +577,10 @@ mod imp {
         }) {
             pool.avail_hint = idx;
         } else {
+            let _ = set_seg_bitmap(seg_base, false);
             unsafe { raw_munmap(mem, SEG_SIZE) };
             return null_mut();
         }
-        set_seg_bitmap(seg_base, true);
         mem
     }
 
@@ -673,7 +686,7 @@ mod imp {
         total_bytes: usize,
     }
 
-    static LARGE_BINS_GLOBAL: Mutex<LargeCacheGlobal> = Mutex::new(LargeCacheGlobal {
+    static LARGE_BINS_GLOBAL: ForkMutex<LargeCacheGlobal> = ForkMutex::new(LargeCacheGlobal {
         bins: [LargeBin { head: 0, count: 0 }; LARGE_BINS],
         total_bytes: 0,
     });
@@ -703,7 +716,7 @@ mod imp {
 
     unsafe impl Send for LargePool {}
 
-    static LARGE_POOL: Mutex<LargePool> = Mutex::new(LargePool {
+    static LARGE_POOL: ForkMutex<LargePool> = ForkMutex::new(LargePool {
         segs: MetaVec::new(LargeSeg::EMPTY),
         warm_dirty: 0,
         avail_hint: 0,
@@ -947,11 +960,26 @@ mod imp {
             let tail_start = start + new_g;
             let tail_len = old_g - new_g;
             if tail_len != 0 {
-                let seg = pool.segs.get_mut(i);
-                set_bits(&mut seg.free_bits, tail_start, tail_len);
-                set_bits(&mut seg.dirty_bits, tail_start, tail_len);
-                seg.free_count += tail_len as u16;
-                pool.warm_dirty += tail_len;
+                if pool.warm_dirty + tail_len <= MAX_WARM_LARGE_GRANULES {
+                    let seg = pool.segs.get_mut(i);
+                    set_bits(&mut seg.free_bits, tail_start, tail_len);
+                    set_bits(&mut seg.dirty_bits, tail_start, tail_len);
+                    seg.free_count += tail_len as u16;
+                    pool.warm_dirty += tail_len;
+                    return true;
+                }
+                // Release tail above `MAX_WARM_LARGE_GRANULES`: keep tail bits
+                // allocated across lock drop until `MADV_DONTNEED` completes.
+                drop(pool);
+                let tail_ptr = (seg_base + tail_start * OS_PAGE) as *mut u8;
+                unsafe { raw_madvise_dontneed(tail_ptr, tail_len * OS_PAGE) };
+                let mut pool = lock(&LARGE_POOL);
+                if let Some(j) = find_large_seg(&pool, seg_base) {
+                    let seg = pool.segs.get_mut(j);
+                    set_bits(&mut seg.free_bits, tail_start, tail_len);
+                    clear_bits(&mut seg.dirty_bits, tail_start, tail_len);
+                    seg.free_count += tail_len as u16;
+                }
             }
             return true;
         }
@@ -1122,7 +1150,7 @@ mod imp {
             if old_mapped == new_mapped {
                 return ptr;
             }
-            let p = unsafe { raw_mremap(ptr, old_mapped, new_mapped) };
+            let p = unsafe { raw_mremap(ptr, old_mapped, new_mapped, true) };
             if !p.is_null() {
                 return p;
             }
@@ -1134,6 +1162,70 @@ mod imp {
         unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len) };
         unsafe { big_dealloc(ptr, old_layout) };
         new_ptr
+    }
+
+    /// Resize `ptr` strictly at the same address (never moving `ptr`).
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn try_big_realloc_in_place(
+        ptr: *mut u8,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> bool {
+        let old_pool = uses_large_pool(old_layout);
+        let new_pool = uses_large_pool(new_layout);
+        if old_pool && new_pool {
+            let old_g = align_up(old_layout.size(), OS_PAGE) / OS_PAGE;
+            let new_g = align_up(new_layout.size(), OS_PAGE) / OS_PAGE;
+            return large_pool_try_realloc_in_place(ptr, old_g, new_g);
+        }
+        if !old_pool
+            && !new_pool
+            && !cfg!(feature = "hardening")
+            && old_layout.align() <= OS_PAGE
+            && new_layout.align() <= OS_PAGE
+        {
+            let old_mapped = align_up(old_layout.size().max(1), OS_PAGE);
+            let new_mapped = align_up(new_layout.size().max(1), OS_PAGE);
+            if old_mapped == new_mapped {
+                return true;
+            }
+            let p = unsafe { raw_mremap(ptr, old_mapped, new_mapped, false) };
+            return p == ptr;
+        }
+        false
+    }
+
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn atfork_prepare() {
+        unsafe {
+            SMALL_POOL.lock_raw();
+            #[cfg(feature = "c-abi")]
+            SEG_BITMAP_INIT_LOCK.lock_raw();
+            LARGE_BINS_GLOBAL.lock_raw();
+            LARGE_POOL.lock_raw();
+        }
+    }
+
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn atfork_parent() {
+        unsafe {
+            LARGE_POOL.unlock_raw();
+            LARGE_BINS_GLOBAL.unlock_raw();
+            #[cfg(feature = "c-abi")]
+            SEG_BITMAP_INIT_LOCK.unlock_raw();
+            SMALL_POOL.unlock_raw();
+        }
+    }
+
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn atfork_child() {
+        unsafe {
+            LARGE_POOL.unlock_fork_child();
+            LARGE_BINS_GLOBAL.unlock_fork_child();
+            #[cfg(feature = "c-abi")]
+            SEG_BITMAP_INIT_LOCK.unlock_fork_child();
+            SMALL_POOL.unlock_fork_child();
+        }
     }
 
     #[allow(dead_code)]
@@ -1221,6 +1313,22 @@ mod imp {
         new_ptr
     }
 
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn try_big_realloc_in_place(
+        _ptr: *mut u8,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> bool {
+        old_layout == new_layout
+    }
+
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn atfork_prepare() {}
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn atfork_parent() {}
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) unsafe fn atfork_child() {}
+
     #[allow(dead_code)]
     pub(crate) const fn uses_direct_vm() -> bool {
         false
@@ -1246,8 +1354,9 @@ mod imp {
 
 #[cfg_attr(not(feature = "c-abi"), allow(unused_imports))]
 pub(crate) use imp::{
-    alloc_small_page, big_alloc, big_alloc_zeroed, big_dealloc, big_realloc, free_small_page,
-    seg_bitmap_contains_small_page, uses_direct_vm, vm_alloc_raw, vm_free_raw,
+    alloc_small_page, atfork_child, atfork_parent, atfork_prepare, big_alloc, big_alloc_zeroed,
+    big_dealloc, big_realloc, free_small_page, seg_bitmap_contains_small_page,
+    try_big_realloc_in_place, uses_direct_vm, vm_alloc_raw, vm_free_raw,
 };
 
 #[cfg(all(

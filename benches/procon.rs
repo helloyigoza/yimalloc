@@ -104,6 +104,61 @@ fn main() {
     );
 }
 
+#[inline(never)]
+fn yi_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    yimalloc::benchmark_alloc(std::hint::black_box(size), std::hint::black_box(align))
+}
+
+#[inline(never)]
+unsafe fn yi_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        yimalloc::benchmark_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+#[inline(never)]
+unsafe fn yi_realloc_ni(p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
+    unsafe {
+        yimalloc::benchmark_realloc(
+            std::hint::black_box(p),
+            std::hint::black_box(old),
+            std::hint::black_box(align),
+            std::hint::black_box(new),
+        )
+    }
+}
+
+#[inline(never)]
+unsafe fn sys_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    unsafe { sys_alloc(std::hint::black_box(size), std::hint::black_box(align)) }
+}
+
+#[inline(never)]
+unsafe fn sys_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        sys_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+#[inline(never)]
+unsafe fn sys_realloc_ni(p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
+    unsafe {
+        std::alloc::realloc(
+            std::hint::black_box(p),
+            Layout::from_size_align(std::hint::black_box(old), std::hint::black_box(align)).unwrap(),
+            std::hint::black_box(new),
+        )
+    }
+}
+
 fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, u128, f64) {
     let batches_per_pair = (total_ops / pairs / BATCH).max(64);
     let rings: Vec<LockFreeRing> = (0..pairs).map(|_| LockFreeRing::new(RING_CAP)).collect();
@@ -128,9 +183,9 @@ fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, u128, f64
                     let ptrs = unsafe { &mut *ring.slots[slot_idx].ptrs.get() };
                     for item in ptrs.iter_mut() {
                         let p = if system {
-                            unsafe { sys_alloc(PROCON_SIZE, 16) }
+                            unsafe { sys_alloc_ni(PROCON_SIZE, 16) }
                         } else {
-                            yimalloc::benchmark_alloc(PROCON_SIZE, 16)
+                            yi_alloc_ni(PROCON_SIZE, 16)
                         };
                         assert!(!p.is_null());
                         unsafe { std::ptr::write_volatile(p, 0x3A) };
@@ -152,10 +207,10 @@ fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, u128, f64
                     for &addr in ptrs.iter() {
                         let p = addr as *mut u8;
                         if system {
-                            unsafe { sys_dealloc(p, PROCON_SIZE, 16) };
+                            unsafe { sys_dealloc_ni(p, PROCON_SIZE, 16) };
                         } else {
                             // SAFETY: `p` came from `benchmark_alloc(PROCON_SIZE, 16)`.
-                            unsafe { yimalloc::benchmark_dealloc(p, PROCON_SIZE, 16) };
+                            unsafe { yi_dealloc_ni(p, PROCON_SIZE, 16) };
                         }
                     }
                     ring.slots[slot_idx].ready.0.store(0, Ordering::Release);
@@ -213,9 +268,9 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
                     let idx = rng.below(TABLE_LEN);
                     let new_size = 16 + rng.below(64) * 16;
                     let new_p = if system {
-                        unsafe { sys_alloc(new_size, 16) }
+                        unsafe { sys_alloc_ni(new_size, 16) }
                     } else {
-                        yimalloc::benchmark_alloc(new_size, 16)
+                        yi_alloc_ni(new_size, 16)
                     };
                     assert!(!new_p.is_null());
                     unsafe { std::ptr::write_volatile(new_p, 0x7C) };
@@ -227,18 +282,18 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
                         slots_ref[idx].size.store(new_size, Ordering::Release);
                         slots_ref[idx].ptr.store(new_p as usize, Ordering::Release);
                         if system {
-                            unsafe { sys_dealloc(old_p as *mut u8, old_size, 16) };
+                            unsafe { sys_dealloc_ni(old_p as *mut u8, old_size, 16) };
                         } else {
                             // SAFETY: `old_p` came from `benchmark_alloc(old_size, 16)`.
-                            unsafe { yimalloc::benchmark_dealloc(old_p as *mut u8, old_size, 16) };
+                            unsafe { yi_dealloc_ni(old_p as *mut u8, old_size, 16) };
                         }
                     } else {
                         // Slot temporarily claimed by another thread: drop new_p directly.
                         if system {
-                            unsafe { sys_dealloc(new_p, new_size, 16) };
+                            unsafe { sys_dealloc_ni(new_p, new_size, 16) };
                         } else {
                             // SAFETY: `new_p` came from `benchmark_alloc(new_size, 16)`.
-                            unsafe { yimalloc::benchmark_dealloc(new_p, new_size, 16) };
+                            unsafe { yi_dealloc_ni(new_p, new_size, 16) };
                         }
                     }
                 }
@@ -284,33 +339,27 @@ fn bench_vec_grow(workers: usize, ops: usize, system: bool) -> (u64, u128, f64) 
                 for _ in 0..ops_per_worker {
                     let mut sz = STEPS[0];
                     let mut p = if system {
-                        unsafe { sys_alloc(sz, 16) }
+                        unsafe { sys_alloc_ni(sz, 16) }
                     } else {
-                        yimalloc::benchmark_alloc(sz, 16)
+                        yi_alloc_ni(sz, 16)
                     };
                     assert!(!p.is_null());
                     for &next in &STEPS[1..] {
                         p = if system {
-                            unsafe {
-                                std::alloc::realloc(
-                                    p,
-                                    Layout::from_size_align(sz, 16).unwrap(),
-                                    next,
-                                )
-                            }
+                            unsafe { sys_realloc_ni(p, sz, 16, next) }
                         } else {
                             // SAFETY: `p` came from `benchmark_alloc`/`benchmark_realloc`.
-                            unsafe { yimalloc::benchmark_realloc(p, sz, 16, next) }
+                            unsafe { yi_realloc_ni(p, sz, 16, next) }
                         };
                         assert!(!p.is_null());
                         unsafe { std::ptr::write_volatile(p, 0x42) };
                         sz = next;
                     }
                     if system {
-                        unsafe { sys_dealloc(p, sz, 16) };
+                        unsafe { sys_dealloc_ni(p, sz, 16) };
                     } else {
                         // SAFETY: `p` came from `benchmark_alloc`/`benchmark_realloc`.
-                        unsafe { yimalloc::benchmark_dealloc(p, sz, 16) };
+                        unsafe { yi_dealloc_ni(p, sz, 16) };
                     }
                 }
             });

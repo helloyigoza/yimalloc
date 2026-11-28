@@ -30,7 +30,7 @@ fn main() {
     let mut rows: Vec<Vec<String>> = Vec::new();
 
     for &size in &SIZES {
-        let align = size.min(4096);
+        let align = 16usize;
         let mut yi_rounds = Vec::new();
         let mut sys_rounds = Vec::new();
 
@@ -74,6 +74,7 @@ fn main() {
             route,
             &[
                 ("size", size.to_string()),
+                ("align", align.to_string()),
                 ("metric", "ns_per_op".into()),
                 ("value", fmt3(yi_med)),
                 ("mops", fmt3(mops(yi_med))),
@@ -85,6 +86,7 @@ fn main() {
             "system",
             &[
                 ("size", size.to_string()),
+                ("align", align.to_string()),
                 ("metric", "ns_per_op".into()),
                 ("value", fmt3(sys_med)),
                 ("mops", fmt3(mops(sys_med))),
@@ -104,26 +106,59 @@ fn main() {
     }
 
     println!();
-    println!("# ns/op (lower is better); ratio = yimalloc/system");
+    println!("# standard alignment (align = 16 B) ns/op (lower is better); ratio = yimalloc/system");
     table(&headers, &rows);
     println!();
-    let mut summary = Vec::new();
-    for &size in &SIZES {
-        let align = size.min(4096);
-        let yi = bench_round(size, align, ops / 4, false);
-        let sys = bench_round(size, align, ops / 4, true);
-        summary.push(vec![
+
+    // Dedicated over-aligned section (align > 16 hits classical natural alignment vs System posix_memalign).
+    const OVER_ALIGNED: [(usize, usize); 3] = [(64, 64), (256, 256), (1024, 1024)];
+    let mut oa_rows: Vec<Vec<String>> = Vec::new();
+    for &(size, align) in &OVER_ALIGNED {
+        let mut yi_rounds = Vec::new();
+        let mut sys_rounds = Vec::new();
+        for _ in 0..ROUNDS {
+            yi_rounds.push(bench_round(size, align, ops, false));
+            sys_rounds.push(bench_round(size, align, ops, true));
+        }
+        let yi_med = median(yi_rounds);
+        let sys_med = median(sys_rounds);
+        bench_line(
+            "alloc_churn_aligned",
+            route,
+            &[
+                ("size", size.to_string()),
+                ("align", align.to_string()),
+                ("metric", "ns_per_op".into()),
+                ("value", fmt3(yi_med)),
+                ("mops", fmt3(mops(yi_med))),
+                ("stat", "median".into()),
+            ],
+        );
+        bench_line(
+            "alloc_churn_aligned",
+            "system",
+            &[
+                ("size", size.to_string()),
+                ("align", align.to_string()),
+                ("metric", "ns_per_op".into()),
+                ("value", fmt3(sys_med)),
+                ("mops", fmt3(mops(sys_med))),
+                ("stat", "median".into()),
+            ],
+        );
+        oa_rows.push(vec![
             size.to_string(),
-            fmt3(yi),
-            fmt3(mops(yi)),
-            fmt3(sys),
-            fmt3(mops(sys)),
+            align.to_string(),
+            fmt3(yi_med),
+            fmt3(mops(yi_med)),
+            fmt3(sys_med),
+            fmt3(mops(sys_med)),
         ]);
     }
-    println!("# spot-check Mops/s (single round, quarter budget)");
+    println!("# over-aligned churn (align = size, System routes via posix_memalign)");
     table(
-        &["size", "yi_ns/op", "yi_Mops/s", "sys_ns/op", "sys_Mops/s"],
-        &summary,
+        &["size", "align", "yi_ns/op", "yi_Mops/s", "sys_ns/op", "sys_Mops/s"],
+        &oa_rows,
     );
 }
 

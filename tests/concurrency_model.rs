@@ -79,7 +79,7 @@ fn explore_vyukov(
                 if next_token <= max_tokens {
                     let pos = ring.tail;
                     let head = ring.head;
-                    if pos.wrapping_sub(head) < ring.limit {
+                    if (pos.wrapping_sub(head) as isize) < (ring.limit as isize) {
                         let slot = &ring.slots[pos & (ring.cap - 1)];
                         let dif = (slot.seq as isize).wrapping_sub(pos as isize);
                         if dif == 0 {
@@ -381,5 +381,37 @@ fn real_multi_thread_transfer_and_reclaim_never_aliases() {
                 unsafe { benchmark_dealloc(p, sz, 16) };
             }
         }
+    }
+}
+
+#[test]
+fn fresh_thread_first_op_dealloc_32_does_not_overflow() {
+    use core::alloc::{GlobalAlloc, Layout};
+    #[derive(Clone, Copy)]
+    struct SendPtr(*mut u8);
+    unsafe impl Send for SendPtr {}
+
+    let layout = Layout::from_size_align(32, 16).unwrap();
+    let rounds = if cfg!(miri) { 4 } else { 32 };
+    for _ in 0..rounds {
+        let p = unsafe { yimalloc::Yimalloc.alloc(layout) };
+        let q = unsafe { yimalloc::Yimalloc.alloc(layout) };
+        assert!(!p.is_null() && !q.is_null());
+        let sp = SendPtr(p);
+        let sq = SendPtr(q);
+        // Brand-new thread whose very first allocator call is `dealloc(32)`
+        // (matching glibc TLS destructor node size during `flush_slow -> try_arm`).
+        std::thread::spawn(move || unsafe {
+            let sp = sp;
+            let sq = sq;
+            yimalloc::Yimalloc.dealloc(sp.0, layout);
+            yimalloc::Yimalloc.dealloc(sq.0, layout);
+            let r = yimalloc::Yimalloc.alloc(layout);
+            assert!(!r.is_null());
+            core::ptr::write_bytes(r, 0xAB, 32);
+            yimalloc::Yimalloc.dealloc(r, layout);
+        })
+        .join()
+        .unwrap();
     }
 }

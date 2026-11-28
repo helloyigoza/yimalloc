@@ -1,25 +1,26 @@
 //! Classical allocator: size-classed thread caches over 64 KiB pages.
 //!
-//! All backing memory comes from `std::alloc::System` explicitly (never the
-//! free `alloc`/`dealloc` functions, which would recurse when this crate is
-//! installed as the global allocator).
+//! Small 64 KiB pages and large-object backing come from [`crate::os`] (direct
+//! Linux `mmap` / `madvise` / `mremap` segment pools on `x86_64` and `aarch64`,
+//! falling back to `std::alloc::System` elsewhere or under `system-backing`).
 //!
-//! * **Pages.** 64 KiB, 64 KiB-aligned, obtained from `System`. Bytes `0..16`
-//!   at the page base hold an immutable header written before publication;
-//!   bytes `16..` hold central-only mutable metadata protected by `CENTRAL[c]`
-//!   (no `&mut` to the immutable header ever exists). Blocks start at
+//! * **Pages.** 64 KiB, 64 KiB-aligned. Bytes `0..16` at the page base hold an
+//!   immutable header (`PageHdr`) written before publication; bytes `16..` hold
+//!   central-only mutable metadata (`PageMeta`) protected by `CENTRAL[c]` (no
+//!   `&mut` to the immutable header ever exists). Blocks start at
 //!   `data_off = align_up(size_of::<PageFull>(), class_align(c))` and are
 //!   `class_size(c)` apart, so every block is aligned to the class's natural
 //!   alignment on both 32-bit and 64-bit targets.
 //! * **Thread cache.** Two-list per-class LIFO cache (`head` up to `batch(c)`,
 //!   plus a `batch(c)`-sized `spare` list for O(1) batch transfer/flush), plus
-//!   a 16-slot large-block reuse cache (`<= 16 MiB`). The alloc/free hit paths
-//!   touch only thread-local memory: no atomics, no locks, no page-header load,
-//!   no division.
-//! * **Reclamation.** Excess flushed chains and thread-exit drains return
-//!   blocks to their owning 64 KiB pages under `CENTRAL[c]`. Empty pages
-//!   (`in_use == 0`, beyond one hysteresis page per class) are collected under
-//!   the lock and unmapped via `System.dealloc` *after* releasing `CENTRAL[c]`.
+//!   an 8-slot large-block reuse cache (`<= 4 MiB`, disabled under `hardening`).
+//!   The alloc/free hit paths touch only thread-local memory: no atomics, no
+//!   locks, no page-header load, no division.
+//! * **Transfer & reclamation.** A 4-shard lock-free Vyukov bounded MPMC ring
+//!   handles cross-thread batch handoff before falling back to `CENTRAL[c]`.
+//!   Excess blocks return to their owning 64 KiB pages under `CENTRAL[c]`, and
+//!   empty pages (`in_use == 0`, beyond one hysteresis page per class) are
+//!   returned to `os::free_small_page` *after* releasing `CENTRAL[c]`.
 //! * **Thread exit.** A TLS exit guard drains the thread cache and large-block
 //!   cache when the thread exits; if TLS teardown is already past guard
 //!   registration, the thread falls back to uncached mode (`DEAD`).
@@ -27,9 +28,9 @@
 use crate::class::{class_align, class_size};
 use crate::os;
 use crate::stats;
+use crate::sync::{ForkMutex, ForkMutexGuard};
 use core::cell::UnsafeCell;
 use std::alloc::Layout;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread_local;
 
 pub(crate) const PAGE_SIZE: usize = 64 * 1024;
@@ -68,8 +69,8 @@ const fn build_max_chains() -> [usize; SMALL_CLASSES] {
 static MAX_CHAINS: [usize; SMALL_CLASSES] = build_max_chains();
 
 /// Per-thread large-block cache parameters.
-const LARGE_SLOTS: usize = 16;
-const MAX_LARGE_BYTES: usize = 16 * 1024 * 1024;
+const LARGE_SLOTS: usize = 8;
+const MAX_LARGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Per-class thread-cache cap: ~16 KiB of blocks, clamped to 4..=128 blocks.
 const fn cap_of(c: usize) -> u32 {
@@ -130,6 +131,8 @@ struct PageMeta {
 struct PageFull {
     hdr: PageHdr,
     meta: PageMeta,
+    #[cfg(feature = "hardening")]
+    alloc_bits: [core::sync::atomic::AtomicU64; 64],
 }
 
 const _: () = assert!(core::mem::size_of::<PageHdr>() == 16);
@@ -149,7 +152,8 @@ const _: () = {
         let off = page_data_off(c);
         assert!(off >= core::mem::size_of::<PageFull>());
         assert!(off % class_align(c) == 0);
-        assert!((PAGE_SIZE - off) / class_size(c) >= 1);
+        let cap = (PAGE_SIZE - off) / class_size(c);
+        assert!(cap >= 1 && cap <= 4096);
         c += 1;
     }
 };
@@ -163,12 +167,24 @@ static HARDENING_COOKIE: core::sync::atomic::AtomicUsize = core::sync::atomic::A
 #[cold]
 fn init_hardening_cookie() -> usize {
     let stack_probe = 0usize;
-    let s = (&stack_probe as *const usize as usize)
-        ^ (&CENTRAL as *const _ as usize)
-        ^ 0x9E37_79B9_7F4A_7C15usize;
-    let mut z = s.wrapping_mul(0xBF58_476D_1CE4_E5B9usize);
-    z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EBusize);
-    let cookie = (z ^ (z >> 31)) | 0xA5A5_0001_0001_0001usize;
+    #[cfg(target_pointer_width = "64")]
+    let cookie = {
+        let s = (&stack_probe as *const usize as usize)
+            ^ (&CENTRAL as *const _ as usize)
+            ^ 0x9E37_79B9_7F4A_7C15usize;
+        let mut z = s.wrapping_mul(0xBF58_476D_1CE4_E5B9usize);
+        z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EBusize);
+        (z ^ (z >> 31)) | 0xA5A5_0001_0001_0001usize
+    };
+    #[cfg(not(target_pointer_width = "64"))]
+    let cookie = {
+        let s = (&stack_probe as *const usize as usize)
+            ^ (&CENTRAL as *const _ as usize)
+            ^ 0x9E37_79B9usize;
+        let mut z = s.wrapping_mul(0x85EB_CA6Busize);
+        z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35usize);
+        (z ^ (z >> 16)) | 0xA5A5_0001usize
+    };
     match HARDENING_COOKIE.compare_exchange(
         0,
         cookie,
@@ -241,17 +257,43 @@ unsafe fn set_next(block: usize, next: usize) {
 #[inline(always)]
 unsafe fn chain_link(block: usize) -> usize {
     // SAFETY: every class is >= 16 bytes, so word 1 is inside the block.
-    unsafe { *((block + 8) as *const usize) }
+    let raw = unsafe { *((block + core::mem::size_of::<usize>()) as *const usize) };
+    #[cfg(feature = "hardening")]
+    {
+        if raw == 0 {
+            return 0;
+        }
+        let decoded = raw ^ freelist_mask(block ^ 0x10);
+        assert_eq!(
+            decoded & 0xF,
+            0,
+            "yimalloc hardening: corrupted or tampered chain link"
+        );
+        decoded
+    }
+    #[cfg(not(feature = "hardening"))]
+    {
+        raw
+    }
 }
 
 #[inline(always)]
 unsafe fn set_chain_link(block: usize, next: usize) {
+    #[cfg(feature = "hardening")]
+    let stored = if next == 0 {
+        0
+    } else {
+        debug_assert_eq!(next & 0xF, 0);
+        next ^ freelist_mask(block ^ 0x10)
+    };
+    #[cfg(not(feature = "hardening"))]
+    let stored = next;
     // SAFETY: as for `chain_link`.
-    unsafe { *((block + 8) as *mut usize) = next }
+    unsafe { *((block + core::mem::size_of::<usize>()) as *mut usize) = stored }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(m: &ForkMutex<T>) -> ForkMutexGuard<'_, T> {
+    m.lock()
 }
 
 #[cfg(test)]
@@ -272,10 +314,10 @@ struct Central {
 }
 
 #[repr(align(64))]
-struct Slot(Mutex<Central>);
+struct Slot(ForkMutex<Central>);
 
 #[allow(clippy::declare_interior_mutable_const)]
-const SLOT_INIT: Slot = Slot(Mutex::new(Central {
+const SLOT_INIT: Slot = Slot(ForkMutex::new(Central {
     chains: 0,
     num_chains: 0,
     loose: 0,
@@ -284,6 +326,30 @@ const SLOT_INIT: Slot = Slot(Mutex::new(Central {
 }));
 
 static CENTRAL: [Slot; SMALL_CLASSES] = [SLOT_INIT; SMALL_CLASSES];
+
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+pub(crate) unsafe fn atfork_prepare() {
+    for slot in &CENTRAL {
+        // SAFETY: fixed ascending class order for fork serialization.
+        unsafe { slot.0.lock_raw() };
+    }
+}
+
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+pub(crate) unsafe fn atfork_parent() {
+    for slot in CENTRAL.iter().rev() {
+        // SAFETY: balanced reverse unlock after `atfork_prepare`.
+        unsafe { slot.0.unlock_raw() };
+    }
+}
+
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+pub(crate) unsafe fn atfork_child() {
+    for slot in CENTRAL.iter().rev() {
+        // SAFETY: resets lock word in single-threaded fork child.
+        unsafe { slot.0.unlock_fork_child() };
+    }
+}
 
 /// Pointer to the mutable metadata at offset 16 (disjoint from `PageHdr` 0..16).
 #[inline]
@@ -361,6 +427,8 @@ fn new_page(c: usize) -> Option<usize> {
                     prev_avail: 0,
                     next_avail: 0,
                 },
+                #[cfg(feature = "hardening")]
+                alloc_bits: [const { core::sync::atomic::AtomicU64::new(0) }; 64],
             },
         );
     }
@@ -458,6 +526,13 @@ struct TransferShard {
     slots: [TransferRingSlot; TRANSFER_RING_CAP],
 }
 
+#[inline(always)]
+const fn ring_slot_idx(pos: usize) -> usize {
+    // Swap low/high 2-bit nibbles within `0..16` (involution bijection) so
+    // consecutive sequence indices land on distinct 64-byte cache lines.
+    ((pos & 3) << 2) | ((pos & 12) >> 2)
+}
+
 const fn make_transfer_shard() -> TransferShard {
     #[allow(clippy::declare_interior_mutable_const)]
     const ZERO_SLOT: TransferRingSlot = TransferRingSlot {
@@ -465,13 +540,13 @@ const fn make_transfer_shard() -> TransferShard {
         val: core::sync::atomic::AtomicUsize::new(0),
     };
     let mut slots = [ZERO_SLOT; TRANSFER_RING_CAP];
-    let mut i = 0;
-    while i < TRANSFER_RING_CAP {
-        slots[i] = TransferRingSlot {
-            seq: core::sync::atomic::AtomicUsize::new(i),
+    let mut j = 0;
+    while j < TRANSFER_RING_CAP {
+        slots[j] = TransferRingSlot {
+            seq: core::sync::atomic::AtomicUsize::new(ring_slot_idx(j)),
             val: core::sync::atomic::AtomicUsize::new(0),
         };
-        i += 1;
+        j += 1;
     }
     TransferShard {
         head: PaddedPos(core::sync::atomic::AtomicUsize::new(0)),
@@ -513,8 +588,8 @@ fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
         let mut spins = 0u32;
         loop {
             let pos = shard.head.0.load(Relaxed);
-            // SAFETY: `pos & (TRANSFER_RING_CAP - 1) < TRANSFER_RING_CAP`.
-            let slot = unsafe { shard.slots.get_unchecked(pos & (TRANSFER_RING_CAP - 1)) };
+            // SAFETY: `ring_slot_idx(pos) < TRANSFER_RING_CAP`.
+            let slot = unsafe { shard.slots.get_unchecked(ring_slot_idx(pos)) };
             let seq = slot.seq.load(Acquire);
             let dif = (seq as isize).wrapping_sub((pos.wrapping_add(1)) as isize);
             if dif == 0 {
@@ -547,18 +622,18 @@ fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
 fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
     use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let shards = &TRANSFER[c];
-    let limit = (MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS);
+    let limit = (MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS) as isize;
     for step in 0..TRANSFER_SHARDS {
         let shard = &shards[(hint + step) & (TRANSFER_SHARDS - 1)];
         let mut spins = 0u32;
         loop {
             let pos = shard.tail.0.load(Relaxed);
             let head = shard.head.0.load(Relaxed);
-            if pos.wrapping_sub(head) >= limit {
+            if (pos.wrapping_sub(head) as isize) >= limit {
                 break;
             }
-            // SAFETY: `pos & (TRANSFER_RING_CAP - 1) < TRANSFER_RING_CAP`.
-            let slot = unsafe { shard.slots.get_unchecked(pos & (TRANSFER_RING_CAP - 1)) };
+            // SAFETY: `ring_slot_idx(pos) < TRANSFER_RING_CAP`.
+            let slot = unsafe { shard.slots.get_unchecked(ring_slot_idx(pos)) };
             let seq = slot.seq.load(Acquire);
             let dif = (seq as isize).wrapping_sub(pos as isize);
             if dif == 0 {
@@ -759,6 +834,9 @@ fn tcache() -> *mut Tcache {
 /// Try popping an exact-layout large block from this thread's large cache.
 #[inline(always)]
 pub(crate) fn large_cache_pop(size: usize, align: usize) -> Option<*mut u8> {
+    if cfg!(feature = "hardening") {
+        return None;
+    }
     let tc = unsafe { &mut *tcache() };
     for slot in &mut tc.large {
         if slot.ptr != 0 && slot.size == size && slot.align == align {
@@ -832,7 +910,7 @@ fn large_cache_evict_and_push(t: *mut Tcache, ptr: *mut u8, size: usize, align: 
 /// Try caching a freed large block; returns `true` if retained, `false` if caller must free.
 #[inline(always)]
 pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool {
-    if size > MAX_LARGE_BYTES {
+    if cfg!(feature = "hardening") || size > MAX_LARGE_BYTES {
         return false;
     }
     let t = tcache();
@@ -859,6 +937,38 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
     large_cache_evict_and_push(t, ptr, size, align)
 }
 
+#[cfg(feature = "hardening")]
+#[inline(always)]
+unsafe fn hardening_alloc_bit(addr: usize, c: usize) -> (&'static core::sync::atomic::AtomicU64, u64) {
+    let base = addr & !(PAGE_SIZE - 1);
+    let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+    debug_assert_eq!(usize::from(hdr.class), c);
+    let idx = (addr - base - hdr.data_off as usize) / hdr.stride as usize;
+    let word_ptr = (base
+        + core::mem::offset_of!(PageFull, alloc_bits)
+        + (idx >> 6) * core::mem::size_of::<core::sync::atomic::AtomicU64>())
+        as *const core::sync::atomic::AtomicU64;
+    (unsafe { &*word_ptr }, 1u64 << (idx & 63))
+}
+
+#[inline(always)]
+unsafe fn hardening_mark_alloc(addr: usize, c: usize) {
+    #[cfg(feature = "hardening")]
+    {
+        let (word, bit) = unsafe { hardening_alloc_bit(addr, c) };
+        let old = word.fetch_or(bit, core::sync::atomic::Ordering::Acquire);
+        assert_eq!(
+            old & bit,
+            0,
+            "yimalloc hardening: corrupted or aliased block allocation"
+        );
+    }
+    #[cfg(not(feature = "hardening"))]
+    {
+        let _ = (addr, c);
+    }
+}
+
 /// Allocate one block of class `c` (`size` is only used for statistics).
 ///
 /// # Safety
@@ -874,6 +984,7 @@ pub(crate) unsafe fn alloc_small(size: usize, c: usize) -> *mut u8 {
         // SAFETY: cached blocks are free and store their successor in word 0.
         bin.head = unsafe { next_of(head) };
         bin.space += 1;
+        unsafe { hardening_mark_alloc(head, c) };
         stats::note_alloc(size);
         return head as *mut u8;
     }
@@ -890,18 +1001,17 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
     debug_assert!(c < SMALL_CLASSES);
     #[cfg(any(debug_assertions, feature = "hardening"))]
     debug_check(ptr, c);
-    let t = tcache();
     #[cfg(feature = "hardening")]
     unsafe {
-        let tc = &*t;
-        let addr = ptr as usize;
-        assert_ne!(addr, tc.bins.get_unchecked(c).head, "yimalloc hardening: double-free on bin head");
-        assert_ne!(addr, *tc.spares.get_unchecked(c), "yimalloc hardening: double-free on spare head");
+        let (word, bit) = hardening_alloc_bit(ptr as usize, c);
+        let old = word.fetch_and(!bit, core::sync::atomic::Ordering::Release);
+        assert_ne!(old & bit, 0, "yimalloc hardening: double-free");
         let bsize = class_size(c);
         if bsize > 16 {
             core::ptr::write_bytes(ptr.add(16), 0xDF, bsize - 16);
         }
     }
+    let t = tcache();
     // SAFETY: see `alloc_small`.
     let bin = unsafe { (*t).bins.get_unchecked_mut(c) };
     // SAFETY: the block is being freed; word 0 becomes our intrusive link.
@@ -931,6 +1041,7 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
         // SAFETY: `spare` is a non-empty `batch(c)` list of free blocks.
         bin.head = unsafe { next_of(spare) };
         bin.space = 1;
+        unsafe { hardening_mark_alloc(spare, c) };
         stats::note_alloc(size);
         return spare as *mut u8;
     }
@@ -942,6 +1053,7 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
             debug_assert!(bin.head == 0);
             bin.head = unsafe { next_of(h) };
             bin.space = 1;
+            unsafe { hardening_mark_alloc(h, c) };
             stats::note_alloc(size);
             return h as *mut u8;
         }
@@ -958,6 +1070,7 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
     } else {
         (batch(c) - (n - 1)) as u32
     };
+    unsafe { hardening_mark_alloc(head, c) };
     stats::note_alloc(size);
     head as *mut u8
 }
@@ -966,7 +1079,40 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
 #[inline(never)]
 unsafe fn flush_slow(t: *mut Tcache, c: usize) {
     if unsafe { (*t).state } == FRESH {
+        // Detach the pending freed block before `try_arm`: `exit_guard::arm()`
+        // may trigger re-entrant allocations/frees (e.g. glibc pthread_key /
+        // `__cxa_thread_atexit_impl` calling `calloc(1, 32)` on the same class).
+        let bin = unsafe { (*t).bins.get_unchecked_mut(c) };
+        let pending = bin.head;
+        bin.head = 0;
+        bin.space = 0;
         unsafe { try_arm(t) };
+        let tc = unsafe { &mut *t };
+        if tc.state == ARMED {
+            if pending != 0 {
+                let bin = &mut tc.bins[c];
+                unsafe { set_next(pending, bin.head) };
+                bin.head = pending;
+                bin.space = bin.space.wrapping_sub(1);
+                if bin.space != u32::MAX {
+                    return;
+                }
+            } else {
+                return;
+            }
+        } else {
+            if pending != 0 {
+                unsafe { set_next(pending, 0) };
+                let mut unmap = 0usize;
+                {
+                    let mut central = lock(&CENTRAL[c].0);
+                    unsafe { return_blocks_to_pages(&mut central, pending, c, &mut unmap) };
+                }
+                unsafe { unmap_pages(unmap) };
+            }
+            drain_bin_to_pages(tc, c);
+            return;
+        }
     }
     let tc = unsafe { &mut *t };
     if tc.state == DEAD {
@@ -1165,7 +1311,7 @@ pub(crate) fn test_page_count() -> usize {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::{Mutex as TestMutex, MutexGuard};
+    use std::sync::{Mutex as TestMutex, MutexGuard, PoisonError};
 
     pub(crate) static TEST_LOCK: TestMutex<()> = TestMutex::new(());
     fn locked() -> MutexGuard<'static, ()> {

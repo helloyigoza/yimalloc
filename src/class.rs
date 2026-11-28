@@ -30,7 +30,7 @@ const SENTINEL: u8 = u8::MAX;
 
 /// Build the O(1) size -> class table at compile time. `while` loops, mutable
 /// locals and array indexing in `const fn` are stable since long before the
-/// crate's 1.75 MSRV.
+/// crate's 1.80 MSRV.
 const fn build_size_to_class() -> [u8; 4097] {
     let mut table = [SENTINEL; 4097];
     let mut i = 0usize;
@@ -115,8 +115,7 @@ pub(crate) fn class_for_layout(size: usize, align: usize, max: usize) -> Option<
     let rounded = if align <= 16 {
         size
     } else {
-        // Layout guarantees round_up(size, align) <= isize::MAX: no overflow.
-        (size.max(1) + align - 1) & !(align - 1)
+        size.max(1).checked_add(align - 1)? & !(align - 1)
     };
     if rounded <= max {
         Some(class_index(rounded))

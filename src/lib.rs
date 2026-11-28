@@ -8,11 +8,10 @@
 //! - Requests with `align > 16` whose rounded size `<= 16384` route directly
 //!   to `classical` via `class::class_for_layout` (classical pages align every
 //!   block of class `c` to `class_align(c)`).
-//! - Everything larger routes to the big-object path backed by
-//!   `std::alloc::System` (with a small thread-local reuse cache).
-//!
-//! All backing memory comes from `std::alloc::System` explicitly, so installing
-//! this crate as `#[global_allocator]` never recurses.
+//! - Everything larger routes to the big-object path backed by `src/os.rs`
+//!   (direct Linux `mmap` / `madvise` / `mremap` segment pools on `x86_64` and
+//!   `aarch64`, or `std::alloc::System` elsewhere / under `--features system-backing`),
+//!   avoiding recursion even when installed as `#[global_allocator]` or `LD_PRELOAD`.
 
 // W4-owned experiment modules use explicit index loops; leave their code untouched.
 #![allow(clippy::needless_range_loop)]
@@ -26,6 +25,7 @@ pub mod classical;
 pub mod experimental;
 pub(crate) mod os;
 pub mod stats;
+pub(crate) mod sync;
 
 pub use stats::{
     current_rss_bytes, heap_stats, peak_rss_bytes, reset_stats, stats_enabled, HeapStats,
@@ -212,6 +212,39 @@ unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
     }
     // SAFETY: `ptr` came from `os::big_alloc(sys_layout)`.
     unsafe { os::big_dealloc(ptr, sys_layout) };
+}
+
+/// Grow/shrink an allocation strictly in place (without moving `ptr`) when possible.
+#[cfg(feature = "c-abi")]
+pub(crate) unsafe fn try_realloc_in_place(
+    ptr: *mut u8,
+    old_layout: Layout,
+    new_size: usize,
+) -> Option<*mut u8> {
+    let old_norm = old_layout.size().max(1);
+    let new_norm = new_size.max(1);
+    let old_class = class::class_for_layout(old_norm, old_layout.align(), BIG_MAX);
+    let new_class = class::class_for_layout(new_norm, old_layout.align(), BIG_MAX);
+    if old_class.is_some() && old_class == new_class {
+        stats::note_realloc(old_norm, new_norm);
+        return Some(ptr);
+    }
+    if old_class.is_some() || new_class.is_some() {
+        return None;
+    }
+    let old_valid = Layout::from_size_align(old_norm, old_layout.align()).ok()?;
+    let old_sys = big_sys_layout(old_valid)?;
+    let new_layout = Layout::from_size_align(new_norm, old_layout.align()).ok()?;
+    let new_sys = big_sys_layout(new_layout)?;
+    if old_sys == new_sys {
+        stats::note_realloc(old_norm, new_norm);
+        return Some(ptr);
+    }
+    if unsafe { os::try_big_realloc_in_place(ptr, old_sys, new_sys) } {
+        stats::note_realloc(old_norm, new_norm);
+        return Some(ptr);
+    }
+    None
 }
 
 /// Grow/shrink a big block in place via `os::big_realloc` (`LargeSegmentPool` or `mremap`).

@@ -126,7 +126,7 @@ $ cargo +nightly miri --version
 miri 0.1.0 (6c709eb428 2026-11-25)
 ```
 
-Note: no 1.75 toolchain is installed; the crate's MSRV 1.75 is a declaration, not locally verified with a 1.75 compiler. Clippy/rustfmt available on stable; Miri available only on nightly.
+Note: no 1.80 toolchain is installed; MSRV `1.80` (`Cargo.toml`) uses `offset_of!` (1.77+) and const-repeat expressions (1.79+), and is satisfied by the installed `1.100.0` toolchain. Clippy/rustfmt available on stable; Miri available only on nightly.
 
 ## 4. Criterion availability probe
 
