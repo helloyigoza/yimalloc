@@ -561,8 +561,8 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
 #[derive(Clone, Copy)]
 struct Bin {
     head: usize,
-    len: u32,
-    cap: u32,
+    /// Remaining push slots before calling `flush_slow` (`0` when `FRESH` or `DEAD`).
+    space: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -597,7 +597,7 @@ struct Tcache {
 thread_local! {
     static TC: UnsafeCell<Tcache> = const {
         UnsafeCell::new(Tcache {
-            bins: [Bin { head: 0, len: 0, cap: 0 }; SMALL_CLASSES],
+            bins: [Bin { head: 0, space: 0 }; SMALL_CLASSES],
             spares: [0; SMALL_CLASSES],
             large: [LargeSlot::EMPTY; LARGE_SLOTS],
             large_bytes: 0,
@@ -614,7 +614,7 @@ fn tcache() -> *mut Tcache {
 }
 
 /// Try popping an exact-layout large block from this thread's large cache.
-#[inline]
+#[inline(always)]
 pub(crate) fn large_cache_pop(size: usize, align: usize) -> Option<*mut u8> {
     let tc = unsafe { &mut *tcache() };
     for slot in &mut tc.large {
@@ -628,24 +628,15 @@ pub(crate) fn large_cache_pop(size: usize, align: usize) -> Option<*mut u8> {
     None
 }
 
-/// Try caching a freed large block; returns `true` if retained, `false` if caller must free.
-#[inline]
-pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool {
-    if size > MAX_LARGE_BYTES {
-        return false;
-    }
-    let t = tcache();
-    if unsafe { (*t).state } == FRESH {
-        unsafe { try_arm(t) };
-    }
+/// Cold slow-path eviction for `large_cache_push` so the fast hit path avoids
+/// allocating or zeroing a stack eviction buffer.
+#[cold]
+#[inline(never)]
+fn large_cache_evict_and_push(t: *mut Tcache, ptr: *mut u8, size: usize, align: usize) -> bool {
     let mut evicted = [LargeSlot::EMPTY; LARGE_SLOTS];
     let mut n_evicted = 0usize;
     let stored = {
         let tc = unsafe { &mut *t };
-        if tc.state == DEAD {
-            return false;
-        }
-        // Free slots until we have room within MAX_LARGE_BYTES and an empty slot.
         let mut empty_idx = None;
         for (i, slot) in tc.large.iter().enumerate() {
             if slot.ptr == 0 {
@@ -653,22 +644,20 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
                 break;
             }
         }
-        if empty_idx.is_none() || tc.large_bytes + size > MAX_LARGE_BYTES {
-            for _ in 0..LARGE_SLOTS {
-                let idx = tc.large_cursor % LARGE_SLOTS;
-                tc.large_cursor = tc.large_cursor.wrapping_add(1);
-                let slot = tc.large[idx];
-                if slot.ptr != 0 {
-                    tc.large[idx] = LargeSlot::EMPTY;
-                    tc.large_bytes -= slot.size;
-                    evicted[n_evicted] = slot;
-                    n_evicted += 1;
-                    if empty_idx.is_none() {
-                        empty_idx = Some(idx);
-                    }
-                    if tc.large_bytes + size <= MAX_LARGE_BYTES {
-                        break;
-                    }
+        for _ in 0..LARGE_SLOTS {
+            let idx = tc.large_cursor % LARGE_SLOTS;
+            tc.large_cursor = tc.large_cursor.wrapping_add(1);
+            let slot = tc.large[idx];
+            if slot.ptr != 0 {
+                tc.large[idx] = LargeSlot::EMPTY;
+                tc.large_bytes -= slot.size;
+                evicted[n_evicted] = slot;
+                n_evicted += 1;
+                if empty_idx.is_none() {
+                    empty_idx = Some(idx);
+                }
+                if tc.large_bytes + size <= MAX_LARGE_BYTES {
+                    break;
                 }
             }
         }
@@ -697,6 +686,36 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
     stored
 }
 
+/// Try caching a freed large block; returns `true` if retained, `false` if caller must free.
+#[inline(always)]
+pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool {
+    if size > MAX_LARGE_BYTES {
+        return false;
+    }
+    let t = tcache();
+    if unsafe { (*t).state } == FRESH {
+        unsafe { try_arm(t) };
+    }
+    let tc = unsafe { &mut *t };
+    if tc.state == DEAD {
+        return false;
+    }
+    if tc.large_bytes + size <= MAX_LARGE_BYTES {
+        for slot in &mut tc.large {
+            if slot.ptr == 0 {
+                *slot = LargeSlot {
+                    ptr: ptr as usize,
+                    size,
+                    align,
+                };
+                tc.large_bytes += size;
+                return true;
+            }
+        }
+    }
+    large_cache_evict_and_push(t, ptr, size, align)
+}
+
 /// Allocate one block of class `c` (`size` is only used for statistics).
 ///
 /// # Safety
@@ -711,7 +730,7 @@ pub(crate) unsafe fn alloc_small(size: usize, c: usize) -> *mut u8 {
     if head != 0 {
         // SAFETY: cached blocks are free and store their successor in word 0.
         bin.head = unsafe { next_of(head) };
-        bin.len -= 1;
+        bin.space += 1;
         stats::note_alloc(size);
         return head as *mut u8;
     }
@@ -734,10 +753,10 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
     // SAFETY: the block is being freed; word 0 becomes our intrusive link.
     unsafe { set_next(ptr as usize, bin.head) };
     bin.head = ptr as usize;
-    bin.len += 1;
-    let over = bin.len > bin.cap;
+    let (next_space, underflow) = bin.space.overflowing_sub(1);
+    bin.space = next_space;
     stats::note_dealloc(size);
-    if over {
+    if underflow {
         // SAFETY: `bin` is no longer used.
         unsafe { flush_slow(t, c) };
     }
@@ -757,7 +776,7 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
         debug_assert!(bin.head == 0);
         // SAFETY: `spare` is a non-empty `batch(c)` list of free blocks.
         bin.head = unsafe { next_of(spare) };
-        bin.len = (batch(c) - 1) as u32;
+        bin.space = 1;
         stats::note_alloc(size);
         return spare as *mut u8;
     }
@@ -768,7 +787,7 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
             let bin = &mut tc.bins[c];
             debug_assert!(bin.head == 0);
             bin.head = unsafe { next_of(h) };
-            bin.len = (want - 1) as u32;
+            bin.space = 1;
             stats::note_alloc(size);
             return h as *mut u8;
         }
@@ -780,7 +799,11 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
     let bin = &mut tc.bins[c];
     debug_assert!(bin.head == 0);
     bin.head = unsafe { next_of(head) };
-    bin.len = (n - 1) as u32;
+    bin.space = if tc.state == DEAD {
+        0
+    } else {
+        (batch(c) - (n - 1)) as u32
+    };
     stats::note_alloc(size);
     head as *mut u8
 }
@@ -796,18 +819,17 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
         drain_bin_to_pages(tc, c);
         return;
     }
-    if tc.bins[c].len <= tc.bins[c].cap {
+    if tc.bins[c].space != u32::MAX {
         return;
     }
     let b = batch(c);
     let bin = &mut tc.bins[c];
-    debug_assert_eq!(bin.len as usize, b + 1);
     // O(1) split: keep the newly freed `bin.head` and detach the `b`-block tail.
     let keep_head = bin.head;
     let chain = unsafe { next_of(keep_head) };
     unsafe { set_next(keep_head, 0) };
     bin.head = keep_head;
-    bin.len = 1;
+    bin.space = (b - 1) as u32;
 
     if tc.spares[c] == 0 {
         tc.spares[c] = chain;
@@ -842,12 +864,12 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
 fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
     let head = tc.bins[c].head;
     let spare = tc.spares[c];
+    tc.bins[c].head = 0;
+    tc.bins[c].space = 0;
+    tc.spares[c] = 0;
     if head == 0 && spare == 0 {
         return;
     }
-    tc.bins[c].head = 0;
-    tc.bins[c].len = 0;
-    tc.spares[c] = 0;
     let mut unmap = 0usize;
     {
         let mut central = lock(&CENTRAL[c].0);
@@ -871,7 +893,8 @@ unsafe fn try_arm(t: *mut Tcache) {
     if exit_guard::arm() {
         let tc = unsafe { &mut *t };
         for c in 0..SMALL_CLASSES {
-            tc.bins[c].cap = batch(c) as u32;
+            let b = batch(c) as u32;
+            tc.bins[c].space = if tc.bins[c].head == 0 { b } else { b - 1 };
         }
         tc.state = ARMED;
     }
@@ -884,7 +907,6 @@ fn thread_exit() {
         let tc = unsafe { &mut *t };
         tc.state = DEAD;
         for c in 0..SMALL_CLASSES {
-            tc.bins[c].cap = 0;
             drain_bin_to_pages(tc, c);
         }
         let saved = tc.large;

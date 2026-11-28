@@ -157,7 +157,6 @@ fn big_sys_layout(layout: Layout) -> Option<Layout> {
 
 /// Big-object path: backed directly by `System` (with a small thread-local
 /// reuse cache in `classical`), zero header overhead.
-#[cold]
 #[inline(never)]
 unsafe fn big_alloc(layout: Layout) -> *mut u8 {
     let sys_layout = match big_sys_layout(layout) {
@@ -199,7 +198,6 @@ unsafe fn big_alloc_zeroed(layout: Layout) -> *mut u8 {
     p
 }
 
-#[cold]
 #[inline(never)]
 unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
     let sys_layout = match big_sys_layout(layout) {

@@ -5,9 +5,12 @@
 
 mod common;
 
-use common::{alloc_name, bench_line, fmt3, mops, scaled_ops, sys_alloc, sys_dealloc, table, Lcg};
+use common::{
+    alloc_name, bench_line, fmt3, median, mops, scaled_ops, sys_alloc, sys_dealloc, table, Lcg,
+};
 
 const DEFAULT_OPS: usize = 100_000;
+const ROUNDS: usize = 3;
 const ALIGN: usize = 16;
 
 fn size_for(bucket: usize, rng: &mut Lcg) -> usize {
@@ -26,16 +29,37 @@ fn main() {
     println!(
         "# suite=mixed alloc={route} ops={ops} rss_before={rss_before} hwm_before={peak_before}"
     );
-    println!("# distribution: 70% <=256B, 20% 512B..8KiB, 10% 16KiB..1MiB; short-lived + growing long-lived set");
+    println!("# distribution: 70% <=256B, 20% 272B..7712B, 10% 16KiB..1MiB; interleaved A/B rounds (median of {ROUNDS})");
 
     let mut rows = Vec::new();
-    for (label, system) in [("yimalloc", false), ("system", true)] {
-        for (mode, long_lived) in [("short", false), ("long", true), ("mixed", true)] {
-            let live_limit = if long_lived { 4096 } else { 0 };
-            let (ns, peak_delta) = run(ops, system, long_lived, live_limit, mode == "mixed");
+    for (mode, long_lived) in [("short", false), ("long", true), ("mixed", true)] {
+        let live_limit = if long_lived { 4096 } else { 0 };
+        let mut yi_ns = Vec::with_capacity(ROUNDS);
+        let mut sys_ns = Vec::with_capacity(ROUNDS);
+        let mut yi_peak = 0i64;
+        let mut sys_peak = 0i64;
+        for round in 0..ROUNDS {
+            let (yi, sys) = if round % 2 == 0 {
+                let yi = run(ops, false, long_lived, live_limit, mode == "mixed");
+                let sys = run(ops, true, long_lived, live_limit, mode == "mixed");
+                (yi, sys)
+            } else {
+                let sys = run(ops, true, long_lived, live_limit, mode == "mixed");
+                let yi = run(ops, false, long_lived, live_limit, mode == "mixed");
+                (yi, sys)
+            };
+            yi_ns.push(yi.0);
+            sys_ns.push(sys.0);
+            yi_peak = yi_peak.max(yi.1);
+            sys_peak = sys_peak.max(sys.1);
+        }
+        for (label, alloc_str, ns, peak_delta) in [
+            ("yimalloc", route, median(yi_ns), yi_peak),
+            ("system", "system", median(sys_ns), sys_peak),
+        ] {
             bench_line(
                 "mixed",
-                if system { "system" } else { route },
+                alloc_str,
                 &[
                     ("mode", mode.into()),
                     ("metric", "ns_per_op".into()),
