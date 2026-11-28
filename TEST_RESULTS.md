@@ -47,29 +47,36 @@ Both print `c smoke OK` (exit 0).
 
 ### Re-run in this pass vs. not re-run
 
-- **Re-run and passing:** every row of the table above, `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo bench --no-run`, `cargo build --manifest-path preload/Cargo.toml --release`, and both C smoke variants.
-- **Not re-run in this pass:** Miri, ASan, TSan, and the C benchmark comparisons. Their results below predate the current tree and are kept for reference only; they are **not** claimed as covering it.
+- **Re-run and passing:** every row of the table above, `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo doc`, `cargo bench --no-run`, `cargo build --manifest-path preload/Cargo.toml --release`, both C smoke variants, and the Miri / ASan / TSan runs in §3.
+- **Not re-run in this pass:** the C benchmark comparisons in `BENCHMARKS.md`. Those numbers predate the current tree and are kept for reference only; they are **not** claimed as covering it.
 
 ## 3. Dynamic Verification & Concurrency Model Checking (Nightly Miri, ASan, TSan)
 
-### Miri (`MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks"`)
-- `cargo +nightly miri test --lib --no-default-features`: **22 passed, 0 failed** (158.53s) *(two direct Linux inline-`asm!` `os::tests` excluded under `cfg(not(miri))`)*
-- `cargo +nightly miri test --test concurrency_model --no-default-features`: **3 passed, 0 failed** (135.96s) *(includes Vyukov MPMC exhaustive interleavings and `fresh_thread_first_op_dealloc_32_does_not_overflow`)*
-- `cargo +nightly miri test --test hardening_cabi --features "c-abi hardening stats"`: **13 passed, 0 failed** (14.80s)
-- `cargo +nightly miri test --test regressions --features stats`: **4 passed, 0 failed** (325.05s)
-- `cargo +nightly miri test --test global_alloc`: **4 passed, 0 failed** (11.58s)
+All three were **re-run against the current tree** during the production-readiness pass.
 
-### AddressSanitizer (`RUSTFLAGS="-Z sanitizer=address"`, `--target x86_64-unknown-linux-gnu`)
-- `cargo +nightly test --target x86_64-unknown-linux-gnu --test regressions --features stats`: **4 passed, 0 failed** (0.32s)
-- `cargo +nightly test --target x86_64-unknown-linux-gnu --test hardening_cabi --features "c-abi hardening stats"`: **13 passed, 0 failed** (0.01s)
-- `YIMALLOC_BENCH_OPS=20000 cargo +nightly bench --target x86_64-unknown-linux-gnu --bench mixed`: **pass** (`short` `23.377 ns/op`, `long` `380.408 ns/op`, `mixed` `46.617 ns/op`)
-- `YIMALLOC_BENCH_OPS=20000 cargo +nightly bench --target x86_64-unknown-linux-gnu --bench procon`: **pass** (`procon` `12.764 Mops/s`, `larson` `56.739 Mops/s`, `vec_grow` `61.662 Mops/s`)
+### Miri (`MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks"`, 48 passed / 0 failed)
+- `cargo +nightly miri test --lib --no-default-features`: **22 passed, 0 failed** (168.84s) *(the two direct Linux inline-`asm!` `os::tests` are excluded under `cfg(not(miri))`)*
+- `cargo +nightly miri test --test concurrency_model --no-default-features`: **3 passed, 0 failed** (124.73s)
+- `cargo +nightly miri test --test global_alloc`: **4 passed, 0 failed** (12.32s)
+- `cargo +nightly miri test --test hardening_cabi --features "c-abi hardening stats"`: **15 passed, 0 failed** (14.51s)
+- `cargo +nightly miri test --test regressions --features stats`: **4 passed, 0 failed** (332.11s)
 
-### ThreadSanitizer (`RUSTFLAGS="-Z sanitizer=thread"`, `-Z build-std --target x86_64-unknown-linux-gnu`)
-- `cargo +nightly test -Z build-std --target x86_64-unknown-linux-gnu --test regressions --features stats`: **4 passed, 0 failed** (1.93s)
-- `cargo +nightly test -Z build-std --target x86_64-unknown-linux-gnu --test concurrency_model --no-default-features`: **3 passed, 0 failed** (0.17s)
-- `cargo +nightly test -Z build-std --target x86_64-unknown-linux-gnu --test stress --no-default-features`: **1 passed, 0 failed** (21.79s)
-- `YIMALLOC_BENCH_OPS=20000 cargo +nightly bench -Z build-std --target x86_64-unknown-linux-gnu --bench procon`: **pass** (`procon` `5.701 Mops/s`, `larson` `3.854 Mops/s`, `vec_grow` `15.698 Mops/s`)
+Miri emits `integer-to-pointer cast` warnings from `classical::large_cache_evict_and_push` and friends. These are expected: the allocator stores pointers in `usize` fields and never does provenance arithmetic with them across compilations, so this is the documented storage form, not a UB report.
+
+### AddressSanitizer (`RUSTFLAGS="-Z sanitizer=address"`, `--target x86_64-unknown-linux-gnu`, 30 passed / 0 failed)
+- `--test regressions --features stats`: **4 passed** (0.32s)
+- `--test hardening_cabi --features "c-abi hardening stats"`: **15 passed** (0.01s)
+- `--test large_objects`: **6 passed** (0.11s) *(new in this pass)*
+- `--test basic`: **5 passed** (0.21s)
+
+### ThreadSanitizer (`RUSTFLAGS="-Z sanitizer=thread"`, `-Z build-std --target x86_64-unknown-linux-gnu`, 8 passed / 0 failed)
+- `--test concurrency_model --no-default-features`: **3 passed** (0.19s)
+- `--test regressions --features stats`: **4 passed** (2.38s)
+- `--test stress --no-default-features`: **1 passed** (26.38s)
+
+### Not re-run in this pass
+
+The sanitizer **benchmark** invocations (`mixed`, `procon` under ASan/TSan) and every C-ABI benchmark comparison in `BENCHMARKS.md`. Those figures predate the current tree; they are kept for reference and are not claimed as covering it.
 
 ## 4. C ABI, `errno` & `fork()` Safety Verification (`preload/`)
 
