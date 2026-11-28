@@ -1,0 +1,5 @@
+# Allocator tests snapshot process-global stats counters (live_bytes/total_*),
+# so test binaries must not run tests concurrently. This is a dev-only setting;
+# it does not affect library users or benchmarks.
+[env]
+RUST_TEST_THREADS = "1"

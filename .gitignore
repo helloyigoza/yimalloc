@@ -1,0 +1,9 @@
+/target
+/target-w2
+/target-w3
+/target-w4
+/.opencode
+Cargo.lock.orig
+**/*.rs.bk
+*.profraw
+perf.data*

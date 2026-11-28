@@ -1,0 +1,606 @@
+//! A pure-Rust general-purpose allocator with a classical size-class baseline
+//! and feature-gated experimental designs.
+//!
+//! Routing rule (single source of truth):
+//! - Requests with `size <= 16384` and `align <= 16` use the highest-precedence
+//!   enabled experiment (falling back to `classical` on capacity exhaustion),
+//!   or `classical` when no experiment is enabled.
+//! - Requests with `align > 16` whose rounded size `<= 16384` route directly
+//!   to `classical` via `class::class_for_layout` (classical pages align every
+//!   block of class `c` to `class_align(c)`).
+//! - Everything larger routes to the big-object path backed by
+//!   `std::alloc::System` (with a small thread-local reuse cache).
+//!
+//! All backing memory comes from `std::alloc::System` explicitly, so installing
+//! this crate as `#[global_allocator]` never recurses.
+
+#![cfg_attr(not(test), no_std)]
+// W4-owned experiment modules use explicit index loops; leave their code untouched.
+#![allow(clippy::needless_range_loop)]
+// W4-owned experiment test helpers contain redundant usize casts.
+#![allow(clippy::unnecessary_cast)]
+
+extern crate std;
+
+pub mod class;
+pub mod classical;
+pub mod experimental;
+pub mod stats;
+
+pub use stats::{
+    current_rss_bytes, heap_stats, peak_rss_bytes, reset_stats, stats_enabled, HeapStats,
+};
+
+use core::alloc::{GlobalAlloc, Layout};
+use std::alloc::System;
+
+/// The allocator type. Downstream binaries declare their own
+/// `#[global_allocator] static A: yimalloc::Yimalloc = yimalloc::Yimalloc;`;
+/// the library never installs itself globally.
+pub struct Yimalloc;
+
+impl Yimalloc {
+    pub const fn new() -> Self {
+        Yimalloc
+    }
+}
+
+impl Default for Yimalloc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // unused variants are documentation of the precedence order
+enum Route {
+    Classical,
+    Big,
+    #[cfg(feature = "x-freelist")]
+    Freelist,
+    #[cfg(feature = "x-transfer")]
+    Transfer,
+    #[cfg(feature = "x-slab")]
+    Slab,
+    #[cfg(feature = "x-arena")]
+    Arena,
+    #[cfg(feature = "x-bitmap")]
+    Bitmap,
+}
+
+/// Requests above this size (or with rounded size > `BIG_MAX`) bypass size classes.
+pub(crate) const BIG_MAX: usize = 16384;
+
+const fn has_experiment() -> bool {
+    cfg!(any(
+        feature = "x-freelist",
+        feature = "x-transfer",
+        feature = "x-slab",
+        feature = "x-arena",
+        feature = "x-bitmap"
+    ))
+}
+
+/// Feature-precedence route selection.
+#[inline]
+#[allow(dead_code)]
+fn route(size: usize, align: usize) -> Route {
+    if size == 0 {
+        Route::Classical
+    } else if size > BIG_MAX || align > 16 {
+        if class::class_for_layout(size, align, BIG_MAX).is_some() && align <= 16 {
+            // Unreachable since size <= BIG_MAX && align <= 16 handled below.
+            Route::Classical
+        } else if class::class_for_layout(size, align, BIG_MAX).is_some() {
+            Route::Classical
+        } else {
+            Route::Big
+        }
+    } else {
+        #[cfg(feature = "x-freelist")]
+        {
+            Route::Freelist
+        }
+        #[cfg(all(not(feature = "x-freelist"), feature = "x-transfer"))]
+        {
+            Route::Transfer
+        }
+        #[cfg(all(
+            not(feature = "x-freelist"),
+            not(feature = "x-transfer"),
+            feature = "x-slab"
+        ))]
+        {
+            Route::Slab
+        }
+        #[cfg(all(
+            not(feature = "x-freelist"),
+            not(feature = "x-transfer"),
+            not(feature = "x-slab"),
+            feature = "x-arena"
+        ))]
+        {
+            Route::Arena
+        }
+        #[cfg(all(
+            not(feature = "x-freelist"),
+            not(feature = "x-transfer"),
+            not(feature = "x-slab"),
+            not(feature = "x-arena"),
+            feature = "x-bitmap"
+        ))]
+        {
+            Route::Bitmap
+        }
+        #[cfg(all(
+            not(feature = "x-freelist"),
+            not(feature = "x-transfer"),
+            not(feature = "x-slab"),
+            not(feature = "x-arena"),
+            not(feature = "x-bitmap")
+        ))]
+        {
+            Route::Classical
+        }
+    }
+}
+
+#[inline]
+fn big_sys_layout(layout: Layout) -> Option<Layout> {
+    let align = layout.align().max(16);
+    let size = layout.size();
+    let bucket_size = if size > BIG_MAX && size <= 1024 * 1024 && align <= 4096 {
+        // Two sub-buckets per power of two in (16 KiB ..= 1 MiB]: 12 buckets
+        // total, <= 33% internal slack, exact powers of two stay unchanged.
+        let bits = usize::BITS - 1 - (size - 1).leading_zeros();
+        let step = 1usize << (bits - 1);
+        (size + step - 1) & !(step - 1)
+    } else {
+        size
+    };
+    Layout::from_size_align(bucket_size, align).ok()
+}
+
+/// Big-object path: backed directly by `System` (with a small thread-local
+/// reuse cache in `classical`), zero header overhead.
+#[cold]
+#[inline(never)]
+unsafe fn big_alloc(layout: Layout) -> *mut u8 {
+    let sys_layout = match big_sys_layout(layout) {
+        Some(l) => l,
+        None => return core::ptr::null_mut(),
+    };
+    if let Some(p) = classical::large_cache_pop(sys_layout.size(), sys_layout.align()) {
+        stats::note_alloc(layout.size());
+        return p;
+    }
+    // SAFETY: non-empty size, power-of-two align; System is explicit.
+    let p = unsafe { System.alloc(sys_layout) };
+    if !p.is_null() {
+        stats::note_alloc(layout.size());
+    }
+    p
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
+    let sys_layout = match big_sys_layout(layout) {
+        Some(l) => l,
+        None => return,
+    };
+    stats::note_dealloc(layout.size());
+    if classical::large_cache_push(ptr, sys_layout.size(), sys_layout.align()) {
+        return;
+    }
+    // SAFETY: `ptr` came from `System.alloc(sys_layout)`.
+    unsafe { System.dealloc(ptr, sys_layout) };
+}
+
+/// Grow/shrink a big block in place with `System.realloc`.
+unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    let old_sys = match big_sys_layout(layout) {
+        Some(l) => l,
+        None => return core::ptr::null_mut(),
+    };
+    let new_layout = match Layout::from_size_align(new_size, layout.align()) {
+        Ok(l) => l,
+        Err(_) => return core::ptr::null_mut(),
+    };
+    let new_sys = match big_sys_layout(new_layout) {
+        Some(l) => l,
+        None => return core::ptr::null_mut(),
+    };
+    // `System.realloc` only preserves alignment <= 16 reliably on glibc.
+    if old_sys.align() <= 16 && new_sys.align() <= 16 {
+        // SAFETY: `ptr` came from `System.alloc(old_sys)` and new_size > 0.
+        let p = unsafe { System.realloc(ptr, old_sys, new_sys.size()) };
+        if !p.is_null() {
+            stats::note_realloc(layout.size(), new_size);
+        }
+        return p;
+    }
+    // SAFETY: fallback alloc + copy + dealloc for over-aligned big blocks.
+    let new_ptr = unsafe { big_alloc(new_layout) };
+    if new_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    let copy = layout.size().min(new_size);
+    // SAFETY: both blocks have >= `copy` bytes and do not overlap.
+    unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy) };
+    // SAFETY: `ptr` was allocated with `layout`.
+    unsafe { big_dealloc(ptr, layout) };
+    new_ptr
+}
+
+#[cfg(any(
+    feature = "x-freelist",
+    feature = "x-transfer",
+    feature = "x-slab",
+    feature = "x-arena",
+    feature = "x-bitmap"
+))]
+unsafe fn experiment_alloc(layout: Layout, idx: u8) -> *mut u8 {
+    #[cfg(feature = "x-freelist")]
+    {
+        unsafe { experimental::freelist::alloc(layout, idx) }
+    }
+    #[cfg(all(not(feature = "x-freelist"), feature = "x-transfer"))]
+    {
+        return unsafe { experimental::transfer::alloc(layout, idx) };
+    }
+    #[cfg(all(
+        not(feature = "x-freelist"),
+        not(feature = "x-transfer"),
+        feature = "x-slab"
+    ))]
+    {
+        return unsafe { experimental::slab::alloc(layout, idx) };
+    }
+    #[cfg(all(
+        not(feature = "x-freelist"),
+        not(feature = "x-transfer"),
+        not(feature = "x-slab"),
+        feature = "x-arena"
+    ))]
+    {
+        return unsafe { experimental::arena::alloc(layout, idx) };
+    }
+    #[cfg(all(
+        not(feature = "x-freelist"),
+        not(feature = "x-transfer"),
+        not(feature = "x-slab"),
+        not(feature = "x-arena"),
+        feature = "x-bitmap"
+    ))]
+    {
+        unsafe { experimental::bitmap::alloc(layout, idx) }
+    }
+}
+
+#[cfg(any(
+    feature = "x-freelist",
+    feature = "x-transfer",
+    feature = "x-slab",
+    feature = "x-arena",
+    feature = "x-bitmap"
+))]
+unsafe fn experiment_dealloc(ptr: *mut u8, layout: Layout) {
+    #[cfg(feature = "x-freelist")]
+    {
+        unsafe { experimental::freelist::dealloc(ptr, layout) };
+    }
+    #[cfg(all(not(feature = "x-freelist"), feature = "x-transfer"))]
+    {
+        unsafe { experimental::transfer::dealloc(ptr, layout) };
+        return;
+    }
+    #[cfg(all(
+        not(feature = "x-freelist"),
+        not(feature = "x-transfer"),
+        feature = "x-slab"
+    ))]
+    {
+        unsafe { experimental::slab::dealloc(ptr, layout) };
+        return;
+    }
+    #[cfg(all(
+        not(feature = "x-freelist"),
+        not(feature = "x-transfer"),
+        not(feature = "x-slab"),
+        feature = "x-arena"
+    ))]
+    {
+        unsafe { experimental::arena::dealloc(ptr, layout) };
+        return;
+    }
+    #[cfg(all(
+        not(feature = "x-freelist"),
+        not(feature = "x-transfer"),
+        not(feature = "x-slab"),
+        not(feature = "x-arena"),
+        feature = "x-bitmap"
+    ))]
+    {
+        unsafe { experimental::bitmap::dealloc(ptr, layout) };
+    }
+}
+
+/// Dispatcher used by both `GlobalAlloc` and the benchmark API.
+///
+/// # Safety
+/// `layout` must be non-empty; the caller must pair each pointer with the same
+/// layout at deallocation time.
+#[inline(always)]
+pub(crate) unsafe fn raw_alloc(layout: Layout) -> *mut u8 {
+    let size = layout.size();
+    let align = layout.align();
+
+    if !has_experiment() {
+        if let Some(c) = class::class_for_layout(size, align, BIG_MAX) {
+            // SAFETY: `c < SMALL_CLASSES` and its natural alignment covers `align`.
+            return unsafe { classical::alloc_small(size, c) };
+        }
+        // SAFETY: non-empty layout outside small classes.
+        return unsafe { big_alloc(layout) };
+    }
+
+    if size <= BIG_MAX && align <= 16 {
+        let idx = class::class_index(size) as u8;
+        #[cfg(any(
+            feature = "x-freelist",
+            feature = "x-transfer",
+            feature = "x-slab",
+            feature = "x-arena",
+            feature = "x-bitmap"
+        ))]
+        {
+            // SAFETY: align <= 16 and `idx` is this layout's class.
+            let p = unsafe { experiment_alloc(layout, idx) };
+            if !p.is_null() {
+                return p;
+            }
+        }
+        // SAFETY: `idx` is valid and `align <= 16 <= class_align(idx)`.
+        return unsafe { classical::alloc_small(size, usize::from(idx)) };
+    }
+
+    if let Some(c) = class::class_for_layout(size, align, BIG_MAX) {
+        // SAFETY: over-aligned small request handled by classical.
+        return unsafe { classical::alloc_small(size, c) };
+    }
+
+    // SAFETY: non-empty big layout.
+    unsafe { big_alloc(layout) }
+}
+
+/// # Safety
+/// `ptr` must be a live result of `raw_alloc` with the same `layout`.
+#[inline(always)]
+pub(crate) unsafe fn raw_dealloc(ptr: *mut u8, layout: Layout) {
+    if ptr.is_null() {
+        return;
+    }
+    let size = layout.size();
+    let align = layout.align();
+
+    if !has_experiment() {
+        if let Some(c) = class::class_for_layout(size, align, BIG_MAX) {
+            // SAFETY: matches `raw_alloc` routing.
+            unsafe { classical::dealloc_small(ptr, size, c) };
+            return;
+        }
+        // SAFETY: matches `raw_alloc` big path.
+        unsafe { big_dealloc(ptr, layout) };
+        return;
+    }
+
+    if size <= BIG_MAX && align <= 16 {
+        #[cfg(any(
+            feature = "x-freelist",
+            feature = "x-transfer",
+            feature = "x-slab",
+            feature = "x-arena",
+            feature = "x-bitmap"
+        ))]
+        {
+            // SAFETY: pointer came from the active experiment or classical fallback.
+            unsafe { experiment_dealloc(ptr, layout) };
+            return;
+        }
+    }
+
+    if let Some(c) = class::class_for_layout(size, align, BIG_MAX) {
+        // SAFETY: matches `raw_alloc` over-aligned classical path.
+        unsafe { classical::dealloc_small(ptr, size, c) };
+        return;
+    }
+
+    // SAFETY: matches `raw_alloc` big path.
+    unsafe { big_dealloc(ptr, layout) };
+}
+
+unsafe impl GlobalAlloc for Yimalloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let layout = if layout.size() == 0 {
+            match Layout::from_size_align(1, layout.align()) {
+                Ok(l) => l,
+                Err(_) => return core::ptr::null_mut(),
+            }
+        } else {
+            layout
+        };
+        // SAFETY: layout is non-empty; GlobalAlloc caller upholds pairing rules.
+        unsafe { raw_alloc(layout) }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
+        let layout = if layout.size() == 0 {
+            match Layout::from_size_align(1, layout.align()) {
+                Ok(l) => l,
+                Err(_) => return,
+            }
+        } else {
+            layout
+        };
+        // SAFETY: pointer came from this allocator with the same layout.
+        unsafe { raw_dealloc(ptr, layout) };
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: delegate to our alloc with the same preconditions.
+        let p = unsafe { self.alloc(layout) };
+        if p.is_null() {
+            return p;
+        }
+        // SAFETY: p has at least layout.size() writable bytes.
+        unsafe { core::ptr::write_bytes(p, 0, layout.size()) };
+        p
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            // SAFETY: null input; delegate to alloc with normalized size.
+            return unsafe {
+                self.alloc(
+                    match Layout::from_size_align(new_size.max(1), layout.align()) {
+                        Ok(l) => l,
+                        Err(_) => return core::ptr::null_mut(),
+                    },
+                )
+            };
+        }
+        let new_size = new_size.max(1);
+        let old_norm = layout.size().max(1);
+
+        let old_class = class::class_for_layout(old_norm, layout.align(), BIG_MAX);
+        let new_class = class::class_for_layout(new_size, layout.align(), BIG_MAX);
+
+        // Fast path: both requests resolve to the exact same size class.
+        if old_class.is_some() && old_class == new_class {
+            stats::note_realloc(layout.size(), new_size);
+            return ptr;
+        }
+
+        // Big -> big: delegate to System.realloc when alignment is <= 16.
+        if old_class.is_none() && new_class.is_none() {
+            // SAFETY: both layouts route to the big path.
+            return unsafe { big_realloc_system(ptr, layout, new_size) };
+        }
+
+        let new_layout = match Layout::from_size_align(new_size, layout.align()) {
+            Ok(l) => l,
+            Err(_) => return core::ptr::null_mut(),
+        };
+        // SAFETY: allocate new, copy prefix, free old.
+        let new_ptr = unsafe { self.alloc(new_layout) };
+        if new_ptr.is_null() {
+            return core::ptr::null_mut();
+        }
+        let copy = layout.size().min(new_size);
+        // SAFETY: both blocks have at least `copy` valid bytes and are distinct.
+        unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy) };
+        // SAFETY: pointer came from this allocator with the original layout.
+        unsafe { self.dealloc(ptr, layout) };
+        new_ptr
+    }
+}
+
+/// Run `f` with the internal instance of the allocator.
+pub fn with_allocator<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Allocate for benchmarking without going through the process global allocator.
+#[inline(always)]
+pub fn benchmark_alloc(size: usize, align: usize) -> *mut u8 {
+    let layout = match Layout::from_size_align(size.max(1), align.max(1)) {
+        Ok(l) => l,
+        Err(_) => return core::ptr::null_mut(),
+    };
+    // SAFETY: layout is non-empty and valid; caller pairs with benchmark_dealloc.
+    unsafe { raw_alloc(layout) }
+}
+
+/// Free a pointer returned by `benchmark_alloc`.
+#[inline(always)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn benchmark_dealloc(p: *mut u8, size: usize, align: usize) {
+    if p.is_null() {
+        return;
+    }
+    let layout = match Layout::from_size_align(size.max(1), align.max(1)) {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    // SAFETY: pointer came from raw_alloc with this layout.
+    unsafe { raw_dealloc(p, layout) };
+}
+
+/// Reallocate a pointer returned by `benchmark_alloc` (mirrors `GlobalAlloc::realloc`).
+#[inline(always)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn benchmark_realloc(p: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
+    let layout = match Layout::from_size_align(old_size.max(1), align.max(1)) {
+        Ok(l) => l,
+        Err(_) => return core::ptr::null_mut(),
+    };
+    // SAFETY: layout is valid; caller pairs with benchmark_alloc/benchmark_dealloc.
+    unsafe { Yimalloc.realloc(p, layout, new_size) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_round_trip_and_zero_size() {
+        for &size in &[1usize, 16, 64, 100, 16384, 16385, 65536, 1048576] {
+            for &align in &[1usize, 8, 16, 64, 4096] {
+                let p = benchmark_alloc(size, align);
+                assert!(!p.is_null(), "alloc failed size={size} align={align}");
+                assert_eq!((p as usize) % align, 0, "bad alignment size={size}");
+                // SAFETY: block has >= size writable bytes.
+                unsafe { core::ptr::write_bytes(p, 0xa5, size.min(64)) };
+                benchmark_dealloc(p, size, align);
+            }
+        }
+        let p = benchmark_alloc(0, 8);
+        assert!(!p.is_null());
+        benchmark_dealloc(p, 0, 8);
+    }
+
+    #[test]
+    fn big_path_alignment_64k() {
+        let p = benchmark_alloc(4096, 65536);
+        assert!(!p.is_null());
+        assert_eq!((p as usize) % 65536, 0);
+        // SAFETY: block has >= 4096 writable bytes.
+        unsafe { core::ptr::write_bytes(p, 0x33, 4096) };
+        benchmark_dealloc(p, 4096, 65536);
+    }
+
+    #[test]
+    fn routing_table_representatives() {
+        assert_eq!(
+            route(16, 8) != Route::Classical,
+            cfg!(any(
+                feature = "x-freelist",
+                feature = "x-transfer",
+                feature = "x-slab",
+                feature = "x-arena",
+                feature = "x-bitmap"
+            ))
+        );
+        assert_eq!(route(64, 64), Route::Classical);
+        assert_eq!(route(16385, 16), Route::Big);
+        assert_eq!(route(16, 8192), Route::Classical);
+        assert_eq!(route(16, 32768), Route::Big);
+        assert_eq!(route(0, 16), Route::Classical);
+    }
+}

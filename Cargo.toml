@@ -1,0 +1,89 @@
+[package]
+name = "yimalloc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "A pure-Rust general-purpose memory allocator: classical size-class baseline plus feature-gated experimental designs, all benchmarked against std::alloc::System."
+repository = "https://github.com/helloyigoza/yimalloc"
+keywords = ["allocator", "memory", "malloc", "global-allocator"]
+categories = ["memory-management", "no-std"]
+readme = "README.md"
+# Keep local build artifacts and repo-local test config out of published
+# packages. LICENSE-MIT / LICENSE-APACHE are intentionally NOT excluded.
+exclude = [
+    "/target",
+    "/target-w2",
+    "/target-w3",
+    "/target-w4",
+    "/.cargo/config.toml",
+    "**/*.rs.bk",
+]
+
+[lib]
+name = "yimalloc"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+criterion = "0.5"
+
+[features]
+default = []
+# Per-operation heap accounting (three atomics per alloc, three per free).
+# OFF by default: a global allocator must not pay for counters nobody reads.
+stats = []
+nightly = []
+no-global = []
+x-freelist = []
+x-transfer = []
+x-slab = []
+x-arena = []
+x-bitmap = []
+
+[[bench]]
+name = "alloc_churn"
+path = "benches/alloc_churn.rs"
+harness = false
+
+[[bench]]
+name = "multithread"
+path = "benches/multithread.rs"
+harness = false
+
+[[bench]]
+name = "mixed"
+path = "benches/mixed.rs"
+harness = false
+
+[[bench]]
+name = "large"
+path = "benches/large.rs"
+harness = false
+
+[[bench]]
+name = "realloc"
+path = "benches/realloc.rs"
+harness = false
+
+[[bench]]
+name = "latency"
+path = "benches/latency.rs"
+harness = false
+
+[[bench]]
+name = "rss"
+path = "benches/rss.rs"
+harness = false
+
+[[bench]]
+name = "micro"
+path = "benches/micro.rs"
+harness = false
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 1
