@@ -1,0 +1,24 @@
+[package]
+name = "yv-rss"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "yv-rss"
+path = "src/main.rs"
+
+[dependencies]
+yimalloc = { path = "/tmp/yl-010", optional = true }
+
+[features]
+default = []
+# yimalloc as #[global_allocator], crate with a callable purge()
+ym = ["dep:yimalloc"]
+# yimalloc as #[global_allocator], crate WITHOUT purge() (0.1.0 @ c961951)
+ym_nopurge = ["dep:yimalloc"]
+# plain glibc malloc baseline
+sys = []
+
+[profile.release]
+debug = false

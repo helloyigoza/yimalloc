@@ -666,3 +666,41 @@ The `fragmented_rotate` realloc pattern is valid for both routes.
 Machine-readable form: `reports/2026-11-28/bench/summary.tsv`; per-bench narrative:
 `reports/2026-11-28/bench/summary.md`.
 
+
+## Idle-RSS campaign, 0.1.0 vs 0.1.1 (2026-11-29)
+
+Separate harness (`/tmp/yimalloc-rss`, source kept in
+`reports/2026-11-29/rss/harness-main.rs.txt`): 12 worker threads on 8 CPUs,
+burst -> half-free -> park -> `purge()` -> join, 5 process reps, median
+`VmRSS` in MB. Full logs and per-category runs: `reports/2026-11-29/rss/`.
+
+This campaign answers one question only: **does the 0.1.1 `purge()` ordering fix
+actually return pages to the OS?** It is not a throughput benchmark.
+
+| Build | start | pre_purge | post_purge | after_join | final |
+|---|---:|---:|---:|---:|---:|
+| 0.1.0 `c961951` (no `purge` symbol) | 2.64 | 250.71 | 250.78 | 41.30 | 41.30 |
+| 0.1.0 `fec54ff` (pre-fix purge order) | 2.63 | 250.64 | 234.71 | 44.91 | 30.23 |
+| `0.1.1` RC (fixed order) | 2.65 | 254.16 | 230.47 | 48.86 | **23.11** |
+| glibc `System` (reference) | 2.38 | 296.82 | 296.88 | 4.29 | 4.29 |
+
+| Build | pre -> post | purge bytes returned | after_join -> final |
+|---|---:|---:|---:|
+| 0.1.0 `c961951` | **+0.06 MB** | 0 B | 0.00 |
+| 0.1.0 `fec54ff` | −15.93 MB | 16.12 MiB | −14.68 MB |
+| `0.1.1` RC | **−23.69 MB** | **24.11 MiB** | −25.75 MB |
+
+Per-rep pre->post deltas (kB) for the 0.1.1 RC: −24256, −24160, −24016, −24096,
+−24256. `purge1` returns everything; `purge2`/`purge3` return 0 B (the pre-fix
+build still returned 64 KiB on `purge2`, i.e. leftover work).
+
+**Caveat, stated plainly:** `purge()` alone does not close the parked-thread
+gap. ~230 MB stays resident with 12 threads parked, of which 143.21 MB is the
+mandatory live set; after the threads exit, a further 13.48 MiB is returned.
+The purgeable improvement is localised to the `large` category: after purge
+84.24 vs 92.25 MB (−8.0 MB) and at `final` 3.15 vs 11.16 MB (−8.0 MB), matching
+the extra 8 MiB returned (`24.00` vs `16.00` MiB, i.e. the
+`LARGE_BIN_MAX_BYTES = 8 MiB` cap). `small` and `medium` show no purge effect in
+either build — their retention is per-thread `Tcache`, which is design and is
+released only at thread exit. Byte-level evidence:
+`reports/2026-11-29/rss/REPORT.md`.

@@ -1,0 +1,19 @@
+config=fec category=large
+config=fec nthreads=12 small=20000 medium=2000 large=200 large_size=65536
+config=fec stage=start vmrss_kb=2720 vmhwm_kb=2780
+config=fec stage=all_parked parked=12
+config=fec stage=pre_purge vmrss_kb=110776 vmhwm_kb=118644
+config=fec stage=purge1 bytes=16777216
+config=fec stage=purge2 bytes=0
+config=fec stage=purge3 bytes=0
+config=fec stage=purge_total bytes=16777216
+config=fec stage=post_purge vmrss_kb=94460 vmhwm_kb=118644
+config=fec stage=delta delta_kb=-16316 delta_mb=-15.93
+config=fec stage=workers_done freed_blocks=1200 kept_blocks=1200
+config=fec stage=after_join vmrss_kb=23484 vmhwm_kb=118644
+config=fec stage=final_purge1 bytes=12451840
+config=fec stage=final_purge2 bytes=196608
+config=fec stage=final_purge3 bytes=0
+config=fec stage=final_purge_total bytes=12648448
+config=fec stage=final vmrss_kb=11424 vmhwm_kb=118644
+rc=0

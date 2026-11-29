@@ -1,0 +1,268 @@
+//! /tmp/yimalloc-rss — RSS measurement harness (lives OUTSIDE the repo).
+//!
+//! Production shape: N threads allocate a mix of small/medium/large blocks,
+//! free roughly half, then PARK on a barrier while still holding their
+//! per-thread caches (Tcache).  The main thread measures VmRSS/VmHWM while the
+//! workers are parked, calls purge() three times, sleeps, measures again and
+//! prints the delta.
+//!
+//! One machine-parseable line per stage: `key=value` pairs, space separated.
+
+use std::alloc::{alloc, dealloc, Layout};
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
+
+const NTHREADS: usize = 12;
+const N_SMALL: usize = 20_000;
+const N_MEDIUM: usize = 2_000;
+const N_LARGE: usize = 200;
+const LARGE_SIZE: usize = 64 * 1024;
+
+#[cfg(any(feature = "ym", feature = "ym_nopurge"))]
+#[global_allocator]
+static GLOBAL: yimalloc::Yimalloc = yimalloc::Yimalloc;
+
+struct Rng(u64);
+impl Rng {
+    #[inline]
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+struct Blk {
+    p: *mut u8,
+    size: usize,
+    align: usize,
+}
+
+#[inline]
+unsafe fn touch(p: *mut u8, len: usize) {
+    let mut off = 0usize;
+    while off < len {
+        core::ptr::write_volatile(p.add(off), 0xA5);
+        off += 4096;
+    }
+    if len > 0 {
+        core::ptr::write_volatile(p.add(len - 1), 0x5A);
+    }
+}
+
+#[inline]
+unsafe fn alloc_blk(size: usize, align: usize) -> Blk {
+    let layout = Layout::from_size_align(size, align).expect("bad layout");
+    let p = alloc(layout);
+    if p.is_null() {
+        eprintln!("FATAL oom size={size} align={align}");
+        std::process::exit(2);
+    }
+    touch(p, size);
+    Blk { p, size, align }
+}
+
+#[inline]
+unsafe fn free_blk(b: &Blk) {
+    dealloc(b.p, Layout::from_size_align_unchecked(b.size, b.align));
+}
+
+/// Free every other block (keep the even indices), like a steady-state
+/// workload that halved its live set.
+unsafe fn free_half(v: &mut Vec<Blk>) -> usize {
+    let mut freed = 0usize;
+    for i in 0..v.len() {
+        if i % 2 == 1 {
+            free_blk(&v[i]);
+            freed += 1;
+        }
+    }
+    // Keep only the even-index blocks live.
+    let mut keep = Vec::with_capacity(v.len() / 2 + 1);
+    for i in (0..v.len()).step_by(2) {
+        keep.push(Blk {
+            p: v[i].p,
+            size: v[i].size,
+            align: v[i].align,
+        });
+    }
+    *v = keep;
+    freed
+}
+
+fn read_kb(field: &str) -> u64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|x| x.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn rss() -> (u64, u64) {
+    (read_kb("VmRSS:"), read_kb("VmHWM:"))
+}
+
+fn stage_line(stage: &str, label: &str) {
+    let (r, h) = rss();
+    println!(
+        "config={label} stage={stage} vmrss_kb={r} vmhwm_kb={h}",
+        label = label,
+        stage = stage,
+        r = r,
+        h = h
+    );
+}
+
+fn main() {
+    let label = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // Optional second arg: measure ONE category only, so the residual RSS can
+    // be attributed per group (`small` 16..=256 B, `medium` 1..=8 KiB,
+    // `large` 64 KiB). Default `mixed` runs the production shape.
+    let category = std::env::args().nth(2).unwrap_or_else(|| "mixed".to_string());
+    println!("config={label} category={category}");
+    let category: &'static str = Box::leak(category.into_boxed_str());
+
+
+    println!("config={label} nthreads={NTHREADS} small={N_SMALL} medium={N_MEDIUM} large={N_LARGE} large_size={LARGE_SIZE}");
+    stage_line("start", &label);
+
+    // Two barriers: all N workers + main synchronise when the workloads are
+    // built and the workers are parked; the second one is released by main
+    // after the measurements so the worker Tcache stays alive while idle.
+    let parked = Arc::new(Barrier::new(NTHREADS + 1));
+    let release = Arc::new(Barrier::new(NTHREADS + 1));
+
+    let mut handles = Vec::with_capacity(NTHREADS);
+    for t in 0..NTHREADS {
+        let parked = Arc::clone(&parked);
+        let release = Arc::clone(&release);
+        let h = std::thread::Builder::new()
+            .name(format!("w{t}"))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut rng = Rng(0x9E37_79B9_7F4A_7C15u64 ^ ((t as u64 + 1) * 0x2545_F491_4F6C_DD1D));
+                let do_small = category == "mixed" || category == "small";
+                let do_medium = category == "mixed" || category == "medium";
+                let do_large = category == "mixed" || category == "large";
+                let mut small: Vec<Blk> =
+                    Vec::with_capacity(if do_small { N_SMALL } else { 0 });
+                let mut medium: Vec<Blk> =
+                    Vec::with_capacity(if do_medium { N_MEDIUM } else { 0 });
+                let mut large: Vec<Blk> =
+                    Vec::with_capacity(if do_large { N_LARGE } else { 0 });
+
+                for _ in 0..if do_small { N_SMALL } else { 0 } {
+                    let size = 16 + (rng.next() % 241) as usize; // 16..=256
+                    let align = if rng.next() & 1 == 0 { 8 } else { 16 };
+                    small.push(unsafe { alloc_blk(size, align) });
+                }
+                const MED: [usize; 8] = [1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192];
+                for _ in 0..if do_medium { N_MEDIUM } else { 0 } {
+                    let size = MED[(rng.next() as usize) % MED.len()];
+                    let align = if rng.next() & 1 == 0 { 8 } else { 16 };
+                    medium.push(unsafe { alloc_blk(size, align) });
+                }
+                for _ in 0..if do_large { N_LARGE } else { 0 } {
+                    large.push(unsafe { alloc_blk(LARGE_SIZE, 16) });
+                }
+
+                // Free roughly half of each group; keep the rest live.
+                let f1 = unsafe { free_half(&mut small) };
+                let f2 = unsafe { free_half(&mut medium) };
+                let f3 = unsafe { free_half(&mut large) };
+
+                // Park: hold the live set and the Tcache while idle.
+                parked.wait();
+                release.wait();
+
+                // Cleanup after measurement.
+                for b in small.iter() {
+                    unsafe { free_blk(b) };
+                }
+                for b in medium.iter() {
+                    unsafe { free_blk(b) };
+                }
+                for b in large.iter() {
+                    unsafe { free_blk(b) };
+                }
+                (f1 + f2 + f3, small.len() + medium.len() + large.len())
+            })
+            .expect("spawn");
+        handles.push(h);
+    }
+
+    // (a) Wait until all N workers are parked.
+    parked.wait();
+    println!("config={label} stage=all_parked parked={NTHREADS}");
+
+    // (b) Measure with the workers parked and their caches alive.
+    let (pre_rss, pre_hwm) = rss();
+    println!("config={label} stage=pre_purge vmrss_kb={r} vmhwm_kb={h}", label = label, r = pre_rss, h = pre_hwm);
+
+    // (c) purge three times.
+    let mut total: usize = 0;
+    for i in 1..=3 {
+        #[cfg(feature = "ym")]
+        let bytes = yimalloc::purge();
+        #[cfg(not(feature = "ym"))]
+        let bytes = 0usize;
+        total = total.wrapping_add(bytes);
+        println!("config={label} stage=purge{i} bytes={bytes}", label = label, i = i, bytes = bytes);
+    }
+    println!("config={label} stage=purge_total bytes={total}", label = label, total = total);
+
+    // (d) settle, then measure again.
+    std::thread::sleep(Duration::from_millis(1000));
+    stage_line("post_purge", &label);
+
+    // (e) delta.
+    let (post, _) = rss();
+    let delta = post as i64 - pre_rss as i64;
+    println!(
+        "config={label} stage=delta delta_kb={delta} delta_mb={mb:.2}",
+        label = label,
+        delta = delta,
+        mb = delta as f64 / 1024.0
+    );
+
+    // (g) release the workers; they free the live set and exit.
+    release.wait();
+    let mut freed = 0usize;
+    let mut kept = 0usize;
+    for h in handles {
+        if let Ok((f, k)) = h.join() {
+            freed += f;
+            kept += k;
+        }
+    }
+    println!("config={label} stage=workers_done freed_blocks={freed} kept_blocks={kept}", label = label, freed = freed, kept = kept);
+    stage_line("after_join", &label);
+
+    // (h) Everything is freed and all worker Tcache objects are gone. A final
+    // purge here must actually return pages to the OS: this separates
+    // "purge does not work" from "live threads legitimately retain caches".
+    let mut ftotal: usize = 0;
+    for i in 1..=3 {
+        #[cfg(feature = "ym")]
+        let bytes = yimalloc::purge();
+        #[cfg(not(feature = "ym"))]
+        let bytes = 0usize;
+        ftotal = ftotal.wrapping_add(bytes);
+        println!("config={label} stage=final_purge{i} bytes={bytes}", label = label, i = i, bytes = bytes);
+    }
+    println!("config={label} stage=final_purge_total bytes={ftotal}", label = label, ftotal = ftotal);
+    std::thread::sleep(Duration::from_millis(500));
+    stage_line("final", &label);
+}

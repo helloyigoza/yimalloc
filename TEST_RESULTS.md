@@ -1,10 +1,10 @@
 # Test & Sanitizer Results
 
-All lints, cross-target checks, Rust test profiles, package validation, and `global_smoke` below ran cleanly as recorded. Miri, ASan, TSan, and the C `fork()`/`errno` checks are **pre-change** runs: they were recorded before the current uncommitted `src/`/`preload/` edits and are not claimed to cover the current tree.
+All lints, cross-target checks, Rust test profiles, package validation, and `global_smoke` below ran cleanly as recorded. Miri, ASan, TSan, and the C `fork()`/`errno` checks are **pre-change** runs: they were recorded before the 0.1.1 `src/`/`preload/` edits and are not claimed to cover the current tree.
 
 ## 1. Lint, Cross-Target, Preload & Package Checks
 
-- `cargo clippy --all-targets --all-features -- -D warnings`: **pass** (0 warnings)
+- `cargo clippy --all-targets -- -D warnings`: **FAILED at HEAD `fec54ff`** with 3 errors (`src/classical.rs:2007` `clippy::while_let_loop`, `src/stats.rs:308` `clippy::type_complexity`, `benches/multithread.rs:227` `clippy::redundant_closure`); `--all-features` **alone passed** (0 errors) because without `--all-targets` cargo does not compile `#[cfg(test)]` modules; `--all-features --all-targets` had 4 errors (the three above plus `src/experimental/freelist.rs:459` `unused_unsafe`). Under the 0.1.1 fixes all of these are exit 0 (verified in this tree on 2026-11-29: `--all-targets`, `--all-features --all-targets`, `--no-default-features --all-targets`, and `--manifest-path preload/Cargo.toml` all report `Finished` with exit 0).
 - `cargo clippy --no-default-features --all-targets -- -D warnings`: **pass** (0 warnings)
 - `cargo clippy --manifest-path preload/Cargo.toml -- -D warnings`: **pass** (0 warnings)
 - `cargo check --target x86_64-pc-windows-gnu --all-features`: **pass** (0 errors)
@@ -13,7 +13,7 @@ All lints, cross-target checks, Rust test profiles, package validation, and `glo
 
 ## 2. Unit, Integration & Feature Matrix (`cargo test`)
 
-12 integration binaries live in `tests/` and cover: `alignment` (3), `alloc_failure` (3, Linux non-Miri), `basic` (5), `concurrency_model` (3), `deep_stress` (5), `fork_safety` (3, Linux non-Miri), `global_alloc` (4), `hardening_cabi` (0 without features; 7 under `c-abi`; 7 under `hardening`; 14 under `c-abi hardening stats`; 14 under `--all-features`), `large_objects` (6), `regressions` (4), `stats` (3), and `stress` (1).
+16 integration test files are tracked in `tests/` at HEAD `fec54ff`, covering: `alignment` (3), `alloc_failure` (3), `basic` (5), `canonical_sizes` (2), `concurrency_model` (3), `deep_stress` (5), `fork_safety` (5), `global_alloc` (4), `hardening_cabi` (17 test functions, feature-gated and observed as 0 / 7 / 9 / 16 / 17 / 16 under default / `c-abi` / `hardening` / `c-abi,hardening` / `c-abi hardening stats` / `--all-features`; `--all-features` is 16 because `small_16b_double_free_is_caught_by_hardening` is `#[cfg(not(any(x-freelist, x-slab, x-arena, x-bitmap)))]`), `large_objects` (6), `page_size` (2), `purge` (2), `realloc_alignment` (4), `regressions` (4), `stats` (3), `stress` (1). 0.1.1 adds `tests/bitmap_concurrency.rs` (1 concurrent abandon/pop race test), so `ls tests/*.rs | wc -l` is **17** as of this writing; if `tests/idle_rss.rs` also lands it becomes **18**. That gives 19 `test result:` suites now (17 integration binaries + lib + doctest), 20 with `idle_rss`.
 
 `fork_safety` and `large_objects` were added during the production-readiness pass. The former covers registration idempotency and 8 fork cycles under 4 churning threads. The latter is the first coverage of the `> 1 MiB` standalone `mmap`/`mremap` path, the `LargeBins` bucket range, multi-segment page pressure, and large `alloc_zeroed`.
 
@@ -72,7 +72,7 @@ they were themselves run under Miri:
 | `cargo test --doc` | 1 | **0** | pass |
 | `cargo run --release --example global_smoke` | — | 1 example | pass (RSS 28.1 MB, peak 47.5 MB) |
 
-*(Each "suite" row is one `test result:` line: 12 integration binaries + the lib target + the doc-test target = 14. Under `--features system-backing` and `--all-features` the 2 direct-syscall `os::tests` are `#[cfg]`-skipped. Difference between rows comes from feature-gated tests: `hardening_cabi` contributes 0/7/7/14 and `x-bitmap` adds 10 lib tests.)*
+*(Each "suite" row is one `test result:` line. The historical rows above were recorded on the baseline tree, which had 12 integration binaries + lib + doctest = 14 suites. The remediation tree has 16 integration binaries (18 suites; 19 once `tests/bitmap_concurrency.rs` is included) and the post-remediation totals are in "Post-remediation gates" below. Under `--features system-backing` and `--all-features` the 2 direct-syscall `os::tests` are `#[cfg]`-skipped. Difference between rows comes from feature-gated tests: `hardening_cabi` and `x-bitmap`'s 10 lib tests.)*
 
 | `cargo package --allow-dirty` | — | — | see §1 (authoritative count: `cargo package --list`) | pass |
 
@@ -122,7 +122,7 @@ The spread (T1 85–165, T4 149–514) is far larger than any expected allocator
 
 ## 3. Dynamic Verification & Concurrency Model Checking (Nightly Miri, ASan, TSan)
 
-These are **pre-change** runs: they were recorded before the current uncommitted `src/` edits and are not claimed to cover the current tree.
+These are **pre-change** runs: they were recorded before the 0.1.1 `src/` edits and are not claimed to cover the current tree.
 
 ### Miri (`MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks"`, 48 passed / 0 failed)
 - `cargo +nightly miri test --lib --no-default-features`: **22 passed, 0 failed** (168.84s) *(the two direct Linux inline-`asm!` `os::tests` are excluded under `cfg(not(miri))`)*
@@ -162,8 +162,8 @@ The sanitizer **benchmark** invocations (`mixed`, `procon` under ASan/TSan) and 
 
 ## Post-remediation gates (2026-11-28)
 
-All of the following were executed on the working tree (uncommitted changes on top of
-`c961951`). Raw logs: `reports/2026-11-28/tests/`.
+All of the following were executed on the working tree that became commit
+`fec54ff` (changes on top of `c961951`). Raw logs: `reports/2026-11-28/tests/`.
 
 | Gate | Result | Log |
 |---|---|---|
@@ -193,3 +193,58 @@ cycle, so 16 KiB/64 KiB-page kernel behaviour is reasoned from code and tested o
 4 KiB-page x86_64 host. The Miri/ASan/TSan results recorded earlier in this file remain
 **pre-change** and are not claimed to cover the current tree.
 
+
+## 5. 0.1.1 release-candidate gates (2026-11-29)
+
+All commands below were run serially on the working tree that becomes the 0.1.1
+commit, on the same host as §1 (Linux 7.0.0-44, x86_64, 4 KiB pages). Raw log:
+`reports/2026-11-29/gates/matrix.log`.
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all --check` | pass (exit 0) |
+| `cargo clippy --offline --all-targets -- -D warnings` | pass (exit 0, 0 warnings) |
+| `cargo clippy --offline --all-features -- -D warnings` | pass (exit 0) |
+| `cargo clippy --offline --all-features --all-targets -- -D warnings` | pass (exit 0) |
+| `cargo clippy --offline --manifest-path preload/Cargo.toml --all-targets -- -D warnings` | pass (exit 0) |
+| `cargo check --offline` / `--benches` | pass (exit 0) |
+| `cargo test --offline` (default) | 19 suites, **90 passed, 0 failed** |
+| `--no-default-features --features c-abi` | 19 suites, **101 / 0** |
+| `… hardening` | 19 suites, **99 / 0** |
+| `… stats` | 19 suites, **90 / 0** |
+| `… system-backing` | 19 suites, **82 / 0** |
+| `… x-slab` / `x-freelist` / `x-arena` | 19 suites, **95 / 94 / 95**, 0 failed |
+| `… x-bitmap` | 19 suites, **109 / 0** |
+| `… x-transfer` | 19 suites, **90 / 0** |
+| `… c-abi,hardening` | 19 suites, **110 / 0** |
+| `… c-abi,stats` | 19 suites, **102 / 0** |
+| `… "c-abi hardening stats"` | 19 suites, **111 / 0** |
+| `cargo test --offline --all-features` | 19 suites, **136 / 0** |
+| `cargo build --offline --manifest-path preload/Cargo.toml --release` | pass |
+| `cargo package --list --allow-dirty` | pass, **60 files** |
+
+19 suites = 17 integration binaries (`tests/*.rs`, including the new
+`bitmap_concurrency`) + the lib target + the doc-test target. Feature counts
+differ by feature-gated tests: `hardening_cabi` contributes 0 / 7 / 9 / 16 /
+17 / 16 under default / `c-abi` / `hardening` / `c-abi,hardening` /
+`c-abi hardening stats` / `--all-features`, and `x-bitmap` adds its lib tests
+plus `bitmap_concurrency`.
+
+Two tests are gated `#[cfg(not(feature = "hardening"))]`:
+`os::purge_bin_tests::purge_large_bins_drains_and_accounts` and
+`classical::tests::purge_releases_global_large_bins`. Under `hardening`,
+`os::uses_large_pool` returns `false` (`src/os.rs:1566`), so `> 16 KiB` blocks
+take the `standalone_mmap`/`munmap` path and never populate
+`LARGE_BINS_GLOBAL`; `purge_large_bins()` legitimately returns 0 there, so the
+pool-cache assertion is invalid in that configuration — the same reason the
+`classical` test already skipped on the `system-backing` path.
+
+Compiled-test presence (`--lib -- --list`), verified per configuration:
+
+| features | `purge_large_bins_drains_and_accounts` | `purge_releases_global_large_bins` |
+|---|---|---|
+| default, `c-abi`, `stats`, `x-slab`, `x-freelist`, `x-arena`, `x-bitmap`, `x-transfer`, `c-abi,stats` | present | present |
+| `system-backing` | absent (whole direct-VM `mod imp` is `#[cfg]`-excluded) | present; returns early at runtime |
+| `hardening`, `c-abi,hardening`, `--all-features` | absent (gated) | absent (gated) |
+
+So both tests stay live in every configuration where large-object pooling exists.

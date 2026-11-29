@@ -1,0 +1,14 @@
+cargo test (default)                       suites=19  passed=90   failed=0   exit=0
+features=c-abi                             suites=19  passed=101  failed=0   exit=0
+features=hardening                         suites=19  passed=99   failed=0   exit=0
+features=stats                             suites=19  passed=90   failed=0   exit=0
+features=system-backing                    suites=19  passed=82   failed=0   exit=0
+features=x-slab                            suites=19  passed=95   failed=0   exit=0
+features=x-freelist                        suites=19  passed=94   failed=0   exit=0
+features=x-arena                           suites=19  passed=95   failed=0   exit=0
+features=x-bitmap                          suites=19  passed=109  failed=0   exit=0
+features=c-abi,hardening                   suites=19  passed=110  failed=0   exit=0
+features=c-abi,stats                       suites=19  passed=102  failed=0   exit=0
+cargo test --all-features                  suites=19  passed=136  failed=0   exit=0
+features=x-transfer                        suites=19  passed=90   failed=0   exit=0
+features="c-abi hardening stats"           suites=19  passed=111  failed=0   exit=0

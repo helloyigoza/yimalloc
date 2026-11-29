@@ -2,20 +2,64 @@
 
 This report records what was changed in response to the read-only audit
 ([`audit-verification.md`](audit-verification.md)), what was verified, and what
-was deliberately left alone. **No commits were made**; the tree was left dirty
-by design. Baseline commit: `c961951`.
+was deliberately left alone. Baseline commit: `c961951`. The remediation work
+**is committed** (`c961951..fec54ff`), and the crate was published to
+crates.io as **0.1.0** on 2026-11-29T05:28:49Z. **0.1.1** is an unpublished
+release candidate whose additional production-RSS fixes are described in
+["0.1.1 — production RSS remediation"](#011--production-rss-remediation-2026-11-29)
+below.
 
 Environment: `rustc 1.100.0` / `cargo 1.100.0`, AMD Ryzen 9 9950X, 8 vCPU,
 Linux 7.0.0-44-generic, glibc 2.43, x86_64 only. Full environment capture:
 `reports/2026-11-28/env.txt`.
+
+## 0.1.1 — production RSS remediation (2026-11-29)
+
+0.1.0 shipped with the remediation above but regressed **idle RSS** in a real
+18-thread server. 0.1.1 fixes the purge ordering and the large-bin accounting.
+Two independent measurements are reported; only these numbers were measured.
+
+### Production report (user-provided, `/root/escape-agent`, 18-thread server)
+
+Latency **improved**:
+
+| Metric | mimalloc | yimalloc 0.1.0 | Change |
+|---|---|---|---|
+| `startup.cold.spawn_to_info` | — | 93.75 -> 69.97 ms | **-25.4 %** |
+| warm `spawn->info` p95 | — | 101.80 -> 80.73 ms | **-20.7 %** |
+| `history.walk` p95 | — | 1.33 -> 0.74 ms | **-44.4 %** |
+
+Idle RSS **regressed**: `idle_rss.vmrss` 56.69 MB under mimalloc (PASS, gate
+<=60 MB) vs **74.93 MB** under yimalloc 0.1.0 (UNMET), **+18.24 MB / +32.2 %**.
+HTTP peak VmHWM was ~70.4 MB vs ~59.3 MB.
+
+### Harness measurement (`/tmp/yimalloc-rss`, 12 threads, burst -> half-free -> park, 5 reps, median VmRSS in MB)
+
+| Build | start | pre_purge | post_purge | after_join | final | purge result |
+|---|---|---|---|---|---|---|
+| 0.1.0 `c961951` (**no purge symbol**) | 2.64 | 250.71 | 250.78 | 41.30 | 41.30 | 0 B |
+| 0.1.0 `fec54ff` (pre-fix purge, wrong order) | 2.63 | 250.64 | 234.71 | 44.91 | 30.23 | -15.93 MB, 16.12 MiB returned |
+| glibc `System` | 2.38 | 296.82 | 296.88 | 4.29 | 4.29 | n/a (delta +0.07 MB) |
+| **0.1.1-wip (fixed order)** | **2.65** | **254.16** | **230.47** | **48.86** | **23.11** | **-23.69 MB, 24.11 MiB returned** |
+
+Honest caveat: **purge alone does not close the parked-thread gap.** ~230 MB
+stays resident with 12 threads parked, of which 143.21 MB is the mandatory live
+set. After the worker threads **exit**, a further 13.48 MiB is returned and
+VmRSS drops 48.86 -> 23.11 MB, proving the remainder is thread-owned `Tcache`
+retention released only at thread exit (per-thread bound ~6.02 MiB = 0.67 MiB
+bins + 1.35 MiB spares + 4.0 MiB large cache). The per-thread `Tcache` byte
+budget (target <= 256 KiB/thread) was **not** implemented in 0.1.1 and remains
+the next lever. Evidence: `reports/2026-11-29/rss/REPORT.md`, logs and
+`summary.tsv` beside it.
 
 ## Executive summary
 
 Three P0 defects, six P1 classes and the actionable P2 items were fixed. The
 feature matrix went from 9 green configurations to **11 green configurations,
 all with 0 failures**, and the test count rose from 72 to 87 in the default
-build (lib + integration). `cargo package --list --allow-dirty` reports **59**
-files.
+build (lib + integration). `cargo package --list --allow-dirty` reported **59**
+files for 0.1.0; the 0.1.1 tree (with `tests/bitmap_concurrency.rs`) reports
+**60**.
 
 Two findings are worth calling out.
 
@@ -55,7 +99,7 @@ Other gates (`reports/2026-11-28/tests/`):
 | `cargo check --offline --benches` | PASS (9 bench targets) |
 | `cargo build --offline --manifest-path preload/Cargo.toml` | PASS (`cdylib` + `staticlib`) |
 | `rustfmt --check` on all changed sources | clean |
-| `cargo package --list --allow-dirty --offline` | 59 files |
+| `cargo package --list --allow-dirty --offline` | 59 files (0.1.0); 60 in the 0.1.1 tree |
 | `tests/stress.rs` × 8 consecutive runs | 8/8 pass (`stress-8runs.log`) |
 
 **Pre-existing failures: none.** All nine baseline configurations were already
@@ -66,7 +110,7 @@ green, so every defect below was latent rather than a red test.
 | ID | File:line after fix | Change | Evidence |
 |---|---|---|---|
 | **P0-1** | `src/classical.rs:239-257`, `:259-269`, `:271-330` | Replaced `freelist_mask` + `block ^ 0x10` with one odd-multiplier mixer and two distinct salts (`next_mask` salt 0, `chain_mask` salt `CHAIN_SALT`). The old form collapsed: `^0x10` flips block bit 4, `>>4` maps it to bit 0, `& !0xF` clears it. `\|1` keeps a valid link from encoding to 0; the odd multiplier is invertible so encode/decode round-trips | `classical.rs:1835` `link_masks_separate_next_and_chain_domains`; `:1861` `link_mask_round_trip_and_null_sentinel` |
-| **P0-2** | `src/os.rs:97` `page_size()`, `:112-189` `detect_page_size()`, `:194-210` `madvise_safe`, `:900/1303/1367` madvise call sites, `:470`/`:1410-1450`/`:1647`/`:1653` vm roundings | Runtime kernel page size from `/proc/self/auxv` `AT_PAGESZ` (raw `openat`/`read` + stack buffer, so detection cannot re-enter the allocator; TLS `DetectGuard` recursion gate; pow2 4096..=65536 else 4096). `madvise_safe` floors start / ceils end to the runtime page, so an advice range can never cover a live neighbour. `OS_PAGE` kept and documented as a 4 KiB *logical granule* | `tests/page_size.rs`; full matrix |
+| **P0-2** | `src/os.rs:97` `page_size()`, `:112-189` `detect_page_size()`, `:194-210` `madvise_safe`, `:900/1303/1367` madvise call sites, `:470`/`:1410-1450`/`:1647`/`:1653` vm roundings | Runtime kernel page size from `/proc/self/auxv` `AT_PAGESZ` (raw `openat`/`read` + stack buffer, so detection cannot re-enter the allocator; TLS `DetectGuard` recursion gate; pow2 4096..=65536 else 4096). `madvise_span`/`madvise_safe` round the start **up** and the end **down** to the runtime page (`(align_up(ptr, p), (ptr + len) & !(p - 1))`, `src/os.rs:195-198`), so the advised range is always a whole-page *subrange* of the requested span and can never cover a live neighbour. `OS_PAGE` kept and documented as a 4 KiB *logical granule* | `tests/page_size.rs`; full matrix |
 | **P0-3** | `src/os.rs:938` `canonical_large_size`, `:955` `bin_canonical_size`, `:1463/:1487/:1516` `debug_assert`s, `:2101` rewritten test, `:1805-1850` bin audit | Canonical-size contract asserted in `big_alloc`/`big_alloc_zeroed`/`big_dealloc`. The old test (halved `Layout` without `big_realloc`) was replaced by canonical layouts, `big_realloc` grow **and** shrink with 0xC3 prefix checks, and dealloc with the final layout. `check_pools` now locks `LARGE_BINS_GLOBAL` and audits bucket round-trip, list length (cycle cap), 4 KiB alignment, and `total_bytes == Σ count × canonical` | `check_pools` green in every config; rewritten test passes |
 | **P1 fork** | `src/lib.rs:462-465`, `:201-264`; `preload/src/lib.rs:92,98,204` | `maybe_install()` added to `big_alloc_zeroed`. `install()` distinguishes re-entrant (TLS `IN_INSTALL` → `false`, never self-deadlocks) from competing thread (bounded spin then `yield_now`, never proceeds unregistered); `InstallGuard` is panic-safe and outlives the state store. `ensure_atfork()` added to `free`/`cfree`/`malloc_usable_size` | `tests/fork_safety.rs` (+2 tests) |
 | **P1 c-abi** | `src/cabi.rs:550`, `:560-570`, `:444-493`; `preload/src/lib.rs:218-264` | `valloc`/`pvalloc` use `os::page_size()` with `checked_add` retained. `realloc` relocation uniformly targets `C_REALLOC_ALIGN = 16` (ISO C guarantees only `max_align_t`) while `old_layout` keeps `old_align` so a 32 KiB-aligned block is still freed as such. Seven new exports: `free_sized`, `free_aligned_sized`, `_ZdlPv`, `_ZdaPv`, `_ZdlPvm`, `_ZdaPvm`, `malloc_trim` → `purge()` | `tests/realloc_alignment.rs` (4 cases); `preload/smoke.c` |
@@ -195,7 +239,7 @@ cargo check --offline && cargo check --offline --benches
 cargo test --offline
 cargo test --offline --features c-abi,hardening
 cargo build --offline --release --manifest-path preload/Cargo.toml
-cargo package --list --allow-dirty --offline | wc -l   # expect 59
+cargo package --list --allow-dirty --offline | wc -l   # expect 60 (59 in 0.1.0)
 ```
 
 ## Benchmark campaign v2 (rigorous)

@@ -1,0 +1,19 @@
+config=sys category=mixed
+config=sys nthreads=12 small=20000 medium=2000 large=200 large_size=65536
+config=sys stage=start vmrss_kb=2440 vmhwm_kb=2444
+config=sys stage=all_parked parked=12
+config=sys stage=pre_purge vmrss_kb=303940 vmhwm_kb=304180
+config=sys stage=purge1 bytes=0
+config=sys stage=purge2 bytes=0
+config=sys stage=purge3 bytes=0
+config=sys stage=purge_total bytes=0
+config=sys stage=post_purge vmrss_kb=304008 vmhwm_kb=304180
+config=sys stage=delta delta_kb=68 delta_mb=0.07
+config=sys stage=workers_done freed_blocks=133200 kept_blocks=133200
+config=sys stage=after_join vmrss_kb=4392 vmhwm_kb=304180
+config=sys stage=final_purge1 bytes=0
+config=sys stage=final_purge2 bytes=0
+config=sys stage=final_purge3 bytes=0
+config=sys stage=final_purge_total bytes=0
+config=sys stage=final vmrss_kb=4392 vmhwm_kb=304180
+rc=0

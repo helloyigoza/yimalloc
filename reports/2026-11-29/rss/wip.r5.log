@@ -1,0 +1,19 @@
+config=wip category=mixed
+config=wip nthreads=12 small=20000 medium=2000 large=200 large_size=65536
+config=wip stage=start vmrss_kb=2708 vmhwm_kb=2768
+config=wip stage=all_parked parked=12
+config=wip stage=pre_purge vmrss_kb=247660 vmhwm_kb=251380
+config=wip stage=purge1 bytes=16924672
+config=wip stage=purge2 bytes=131072
+config=wip stage=purge3 bytes=0
+config=wip stage=purge_total bytes=17055744
+config=wip stage=post_purge vmrss_kb=231300 vmhwm_kb=251380
+config=wip stage=delta delta_kb=-16360 delta_mb=-15.98
+config=wip stage=workers_done freed_blocks=133200 kept_blocks=133200
+config=wip stage=after_join vmrss_kb=41372 vmhwm_kb=251380
+config=wip stage=final_purge1 bytes=11272192
+config=wip stage=final_purge2 bytes=1048576
+config=wip stage=final_purge3 bytes=0
+config=wip stage=final_purge_total bytes=12320768
+config=wip stage=final vmrss_kb=30768 vmhwm_kb=251380
+rc=0

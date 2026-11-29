@@ -1,0 +1,19 @@
+config=010 category=mixed
+config=010 nthreads=12 small=20000 medium=2000 large=200 large_size=65536
+config=010 stage=start vmrss_kb=2704 vmhwm_kb=2764
+config=010 stage=all_parked parked=12
+config=010 stage=pre_purge vmrss_kb=256504 vmhwm_kb=265000
+config=010 stage=purge1 bytes=0
+config=010 stage=purge2 bytes=0
+config=010 stage=purge3 bytes=0
+config=010 stage=purge_total bytes=0
+config=010 stage=post_purge vmrss_kb=256568 vmhwm_kb=265000
+config=010 stage=delta delta_kb=64 delta_mb=0.06
+config=010 stage=workers_done freed_blocks=133200 kept_blocks=133200
+config=010 stage=after_join vmrss_kb=42288 vmhwm_kb=265000
+config=010 stage=final_purge1 bytes=0
+config=010 stage=final_purge2 bytes=0
+config=010 stage=final_purge3 bytes=0
+config=010 stage=final_purge_total bytes=0
+config=010 stage=final vmrss_kb=42288 vmhwm_kb=265000
+rc=0
