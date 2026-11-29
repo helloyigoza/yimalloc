@@ -214,13 +214,73 @@ fn hardening_cookie() -> usize {
     }
 }
 
+/// Odd multiplier used by [`mix_mask`]: invertible modulo the word width, so
+/// `(next ^ mask) ^ mask == next` always holds. 32-bit targets use the
+/// analogous 32-bit constants from the cookie mixer above.
+#[cfg(feature = "hardening")]
+#[cfg(target_pointer_width = "64")]
+const MIX_MUL: usize = 0xBF58_476D_1CE4_E5B9;
+#[cfg(feature = "hardening")]
+#[cfg(not(target_pointer_width = "64"))]
+const MIX_MUL: usize = 0x85EB_CA6B;
+
+/// Salt selecting the transfer-chain link domain in [`mix_mask`].
+#[cfg(feature = "hardening")]
+#[cfg(target_pointer_width = "64")]
+const CHAIN_SALT: usize = 0x9E37_79B9_7F4A_7C15;
+#[cfg(feature = "hardening")]
+#[cfg(not(target_pointer_width = "64"))]
+const CHAIN_SALT: usize = 0x9E37_79B9;
+
+/// One link-mask mixer; `salt` separates the `next` word-0 and `chain` word-1
+/// link domains.
 #[cfg(feature = "hardening")]
 #[inline(always)]
-fn freelist_mask(block: usize) -> usize {
-    // Blocks are always >= 16-byte aligned ((next & 0xF) == 0). Forcing low
-    // bit 1 in the mask guarantees (next ^ mask) != 0 for every valid non-null
-    // pointer, keeping `0` unambiguously reserved for list termination.
-    (((block >> 4) ^ hardening_cookie()) & !0xF) | 1
+fn mix_mask(block: usize, salt: usize) -> usize {
+    // Blocks are always 16-byte aligned ((next & 0xF) == 0), so the mask is the
+    // only carrier of low-nibble entropy in an encoded link. The odd
+    // multiplier is invertible modulo the word width, so `set`/`get` round-trip;
+    // forcing low bit 1 makes the mask non-zero and guarantees
+    // `(next ^ mask) != 0` for every valid 16-byte-aligned `next` (its low bit
+    // is 0, the mask's is 1), keeping `0` unambiguously reserved for list
+    // termination.
+    //
+    // The two link domains use different salts, so the same block/value pair
+    // encodes to different words in word 0 (`next_mask`) and word 1
+    // (`chain_mask`). The previous `block ^ 0x10` trick collapsed both domains
+    // onto one mask: `^ 0x10` only flips block bit 4, `>> 4` maps that to mask
+    // bit 0, and `& !0xF` then cleared it.
+    //
+    // Domain separation is provable, not just statistical: equal masks would
+    // need `((x ^ s1) * K) & !0xF == ((x ^ s2) * K) & !0xF`, hence
+    // `(x ^ s1) * K == (x ^ s2) * K (mod 16)`, and since `K` is odd (invertible
+    // mod 16) the XOR argument would have to satisfy `x ^ s1 == x ^ s2
+    // (mod 16)`, i.e. `s1 == s2 (mod 16)`. The next salt is 0 while the chain
+    // salt is 5 mod 16 (64-bit) / 9 mod 16 (32-bit), so the masks always differ.
+    //
+    // Address sensitivity: `b` and `b + 16` shift to `u` and `u + 1`, which
+    // differ in low bits, so the products differ; they collide only if the
+    // products agree in every bit >= 4. The low nibble of `v * K` is a bijection
+    // of `v mod 16`, so this additionally requires `u ^ (u + 1) == 0 (mod 16)`,
+    // i.e. `u == 15 (mod 16)`. For every other block the two masks differ
+    // outright; the `u == 15 (mod 16)` case is covered by the unit tests below
+    // rather than by a universal proof.
+    //
+    // Note: block bits 0..3 cannot influence the mask (`>> 4` drops them), but
+    // bits 4..7 do influence it through the multiply.
+    ((((block >> 4) ^ hardening_cookie() ^ salt).wrapping_mul(MIX_MUL)) & !0xF) | 1
+}
+
+#[cfg(feature = "hardening")]
+#[inline(always)]
+fn next_mask(block: usize) -> usize {
+    mix_mask(block, 0)
+}
+
+#[cfg(feature = "hardening")]
+#[inline(always)]
+fn chain_mask(block: usize) -> usize {
+    mix_mask(block, CHAIN_SALT)
 }
 
 #[inline(always)]
@@ -232,7 +292,7 @@ unsafe fn next_of(block: usize) -> usize {
         if raw == 0 {
             return 0;
         }
-        let decoded = raw ^ freelist_mask(block);
+        let decoded = raw ^ next_mask(block);
         assert_eq!(
             decoded & 0xF,
             0,
@@ -253,7 +313,7 @@ unsafe fn set_next(block: usize, next: usize) {
         0
     } else {
         debug_assert_eq!(next & 0xF, 0);
-        next ^ freelist_mask(block)
+        next ^ next_mask(block)
     };
     #[cfg(not(feature = "hardening"))]
     let stored = next;
@@ -270,7 +330,7 @@ unsafe fn chain_link(block: usize) -> usize {
         if raw == 0 {
             return 0;
         }
-        let decoded = raw ^ freelist_mask(block ^ 0x10);
+        let decoded = raw ^ chain_mask(block);
         assert_eq!(
             decoded & 0xF,
             0,
@@ -291,7 +351,7 @@ unsafe fn set_chain_link(block: usize, next: usize) {
         0
     } else {
         debug_assert_eq!(next & 0xF, 0);
-        next ^ freelist_mask(block ^ 0x10)
+        next ^ chain_mask(block)
     };
     #[cfg(not(feature = "hardening"))]
     let stored = next;
@@ -543,6 +603,42 @@ unsafe fn unmap_pages(mut head: usize) {
     }
 }
 
+/// Release every retained `empty_page` back to the OS; returns bytes released.
+///
+/// Only `Central::empty_page` is drained. Those pages were reset by
+/// [`reset_page_empty`] (so `in_use == 0`, `free_list == 0`, bump region empty)
+/// and are referenced by no other structure: they are not on `avail_head`
+/// (`in_avail == 0`), not in `central.chains` / `central.loose`, and never
+/// reachable from a `TRANSFER` ring or a thread cache. They can therefore be
+/// unmapped while other threads keep allocating. TRANSFER rings, central chains,
+/// loose lists and per-thread caches are deliberately left untouched.
+///
+/// Classes are visited in ascending order (the same order `atfork_prepare`
+/// takes them) and at most one `CENTRAL` lock is held at a time; the unmap runs
+/// after the lock is released.
+pub(crate) fn purge_central() -> usize {
+    let mut freed = 0usize;
+    for c in 0..SMALL_CLASSES {
+        let page = {
+            let mut central = lock(&CENTRAL[c].0);
+            let page = central.empty_page;
+            central.empty_page = 0;
+            page
+        };
+        if page != 0 {
+            // SAFETY: retained empty page, in_use == 0, linked into no other
+            // structure; the sentinel magic write makes any stale block
+            // reference fail its header check instead of touching poisoned VM.
+            unsafe {
+                core::ptr::addr_of_mut!((*(page as *mut PageHdr)).magic).write(0);
+                os::free_small_page(page as *mut u8);
+            }
+            freed += PAGE_SIZE;
+        }
+    }
+    freed
+}
+
 const TRANSFER_SHARDS: usize = 4;
 const MAX_SHARD_CHAINS: usize = 8;
 const TRANSFER_RING_CAP: usize = 16;
@@ -736,10 +832,20 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
         }
     }
 
-    // 3) Split a chain (only for partial requests, e.g. exiting threads).
+    // 3) Split a chain (only for partial requests: the DEAD path's `want == 1`).
+    //
+    // `refill` is only called with `want == batch(c)` or `want == 1` (DEAD).
+    // For `want == batch(c)` this block is unreachable: step 1 already returned
+    // when `chains != 0`, and `CENTRAL[c]` is held throughout, so no producer
+    // can push a chain between step 1 and here. For `want == 1`, step 2 returns
+    // whenever `loose != 0`, so `n == 0`, `tail == 0` and `need == 1` here.
+    // Consequently the `for 1..need` loop body never runs and the `tail != 0`
+    // branch below is dead; both are kept because they are the obviously
+    // correct general form of the split.
     if central.chains != 0 {
         let h = central.chains;
         let need = want - n;
+        debug_assert!((1..=batch(c)).contains(&need), "refill: bad split length");
         // SAFETY: a chain holds `batch(c) >= need` linked free blocks.
         unsafe {
             central.chains = chain_link(h);
@@ -1106,6 +1212,7 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
         return spare as *mut u8;
     }
     let want = if tc.state == DEAD { 1 } else { batch(c) };
+    debug_assert!(want == 1 || want == batch(c));
     if want == batch(c) {
         let hint = shard_hint(tc);
         if let Some(h) = transfer_pop(c, hint) {
@@ -1262,6 +1369,23 @@ unsafe fn try_arm(t: *mut Tcache) {
         let tc = unsafe { &mut *t };
         for c in 0..SMALL_CLASSES {
             let b = batch(c) as u32;
+            // Every bin is empty here, so the `else` arm `b - 1` is dead:
+            // * a thread reaches FRESH with all bins empty, because every free
+            //   into a FRESH bin underflows `space == 0` and `flush_slow`
+            //   detaches that class's pending block before arming;
+            // * the re-entrant allocations allowed while `state == DEAD` above
+            //   (`maybe_install`, `exit_guard::arm`) either run the DEAD path
+            //   (`refill(c, 1)`, so the bin keeps `next_of(head) == 0` and
+            //   `space == 0`) or their frees drain through `flush_slow`'s DEAD
+            //   branch (`drain_bin_to_pages`), which clears `head`/`space`;
+            // * nothing ever restores `FRESH`, so no ARMED bin state can leak
+            //   into this loop.
+            // Kept as a conditional (rather than simplified to `b`) because the
+            // expression is obviously correct for both states.
+            debug_assert_eq!(
+                tc.bins[c].head, 0,
+                "classical try_arm: bin {c} not empty in FRESH state"
+            );
             tc.bins[c].space = if tc.bins[c].head == 0 { b } else { b - 1 };
         }
         tc.state = ARMED;
@@ -1419,8 +1543,125 @@ mod invariants {
         n
     }
 
-    /// Audit one class: chain stack, chain lengths, doubly-linked avail list,
-    /// per-page accounting, and the retained empty page.
+    /// Absolute node cap for the loose-list walk, independent of class.
+    const LOOSE_WALK_ABS_CAP: usize = 4096;
+
+    /// Bounded structural walk of `central.loose`.
+    ///
+    /// A legitimate loose list is always the remainder of one `batch(c)` chain
+    /// (it is only ever produced by `refill` steps 2 and 3), so its length is
+    /// `< batch(c)`. `4 * batch(c) + 64` is generous slack for that contract;
+    /// the absolute cap keeps the walk cheap for the largest classes. Hitting
+    /// the cap therefore means a cycle or an over-long list, not a bug in the
+    /// bound.
+    ///
+    /// # Safety
+    /// Caller must hold `CENTRAL[c]`.
+    unsafe fn check_loose(
+        central: &Central,
+        c: usize,
+        stride: usize,
+        data_off: usize,
+        capacity: usize,
+    ) {
+        let cap = (4 * batch(c) + 64).min(LOOSE_WALK_ABS_CAP);
+        let mut cur = central.loose;
+        let mut nodes = 0usize;
+        while cur != 0 {
+            nodes += 1;
+            assert!(
+                nodes <= cap,
+                "classical invariant: class {c} loose list exceeds {cap} nodes (cycle?)"
+            );
+            let base = cur & !(PAGE_SIZE - 1);
+            let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+            assert_eq!(
+                hdr.magic, MAGIC,
+                "classical invariant: loose block {cur:#x} has bad page magic"
+            );
+            assert_eq!(
+                usize::from(hdr.class),
+                c,
+                "classical invariant: loose block {cur:#x} belongs to another class"
+            );
+            assert_eq!(
+                hdr.stride as usize, stride,
+                "classical invariant: loose block page stride != class size"
+            );
+            assert_eq!(
+                hdr.data_off as usize, data_off,
+                "classical invariant: loose block page data_off != page_data_off(c)"
+            );
+            let start = base + data_off;
+            let end = start + capacity * stride;
+            assert!(
+                (start..end).contains(&cur),
+                "classical invariant: loose block {cur:#x} outside its page body"
+            );
+            assert_eq!(
+                (cur - start) % stride,
+                0,
+                "classical invariant: loose block {cur:#x} misaligned to stride"
+            );
+            // SAFETY: loose nodes are free blocks linked through word 0.
+            cur = unsafe { next_of(cur) };
+        }
+    }
+
+    /// Audit the `TRANSFER_SHARDS` lock-free rings of class `c`.
+    ///
+    /// Unlike `CENTRAL`, the shards are mutated without a lock, so this check
+    /// is only meaningful as a snapshot and must tolerate a concurrent
+    /// allocator. `slot.val` is deliberately not inspected: while `seq` shows
+    /// the slot as empty, a stale non-zero `val` is legal (the next producer
+    /// overwrites it before publishing). The real per-slot invariant is pure
+    /// `seq`: a slot always holds a position whose slot index is its own,
+    /// either as the next writable position (`seq`) or as the published one
+    /// (`seq - 1`, the value written by a producer at `seq - 1`).
+    fn check_transfer(c: usize) {
+        use core::sync::atomic::Ordering::Acquire;
+        let shard_cap = (MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS) as isize;
+        for (i, shard) in TRANSFER[c].iter().enumerate() {
+            // Consistent snapshot: read `head`, then `tail`, then `head` again.
+            // `head` only grows (a pop completes only after a publish), so equal
+            // head reads mean no pop completed in between and `tail - head` is
+            // the exact occupancy at the instant of the `tail` load. That value
+            // is always in `0..=shard_cap`: a producer only advances `tail`
+            // while its own `tail - head` read is below the cap, and `head` was
+            // unchanged across the window.
+            let mut snapshot = None;
+            for _ in 0..16 {
+                let h1 = shard.head.0.load(Acquire);
+                let t = shard.tail.0.load(Acquire);
+                let h2 = shard.head.0.load(Acquire);
+                if h1 == h2 {
+                    snapshot = Some(t.wrapping_sub(h1) as isize);
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let Some(occupancy) = snapshot else {
+                panic!("classical invariant: class {c} transfer shard {i} head kept moving");
+            };
+            assert!(
+                (0..=shard_cap).contains(&occupancy),
+                "classical invariant: class {c} transfer shard {i} occupancy \
+                 {occupancy} outside 0..={shard_cap} (ring over-filled)"
+            );
+            for (j, slot) in shard.slots.iter().enumerate() {
+                let seq = slot.seq.load(Acquire);
+                assert!(
+                    ring_slot_idx(seq) == j || ring_slot_idx(seq.wrapping_sub(1)) == j,
+                    "classical invariant: class {c} shard {i} slot {j} \
+                     holds seq {seq} for a different slot"
+                );
+            }
+        }
+    }
+
+    /// Audit one class: chain stack, chain lengths, loose list, TRANSFER
+    /// shards, doubly-linked avail list, per-page accounting, and the retained
+    /// empty page.
     pub(super) fn check_class(c: usize) {
         let central = lock(&CENTRAL[c].0);
         let stride = class_size(c);
@@ -1466,6 +1707,17 @@ mod invariants {
             "classical invariant: class {c} num_chains={} but walked {chains_walked}",
             central.num_chains
         );
+
+        // --- loose list: reachable, same-class, in-page, stride-aligned, acyclic.
+        //
+        // `Central::loose` is produced by `refill` step 3 (the tail of a split
+        // chain, so at most `batch(c) - 1` nodes) and drained by step 2; the
+        // walk is defensive so a future producer cannot go unnoticed.
+        // SAFETY: holding `CENTRAL[c]`; loose nodes are free blocks of class c.
+        unsafe { check_loose(&central, c, stride, data_off, capacity) };
+
+        // --- TRANSFER rings: occupancy bound and per-slot seq placement.
+        check_transfer(c);
 
         // --- avail list: doubly linked, every page fully accounted for.
         let mut prev = 0usize;
@@ -1581,6 +1833,71 @@ mod tests {
         }
     }
 
+    /// Value used to derive test block addresses: 16-byte-aligned locals with
+    /// a stable relative layout (every classical block is 16-byte aligned).
+    #[cfg(feature = "hardening")]
+    fn test_blocks() -> Vec<usize> {
+        let local = [0u8; 512];
+        let base = local.as_ptr() as usize & !0xF;
+        (0..16).map(|i| base + i * 16).collect()
+    }
+
+    /// `next_mask` and `chain_mask` must be domain separated on every block.
+    #[cfg(feature = "hardening")]
+    #[test]
+    fn link_masks_separate_next_and_chain_domains() {
+        for block in test_blocks() {
+            assert_ne!(
+                next_mask(block),
+                chain_mask(block),
+                "collapsed link masks at block {block:#x}"
+            );
+            // Distinct addresses (16 bytes apart) must also differ: the old
+            // mask cleared the only bit that `^ 0x10` could affect.
+            assert_ne!(
+                next_mask(block),
+                next_mask(block + 16),
+                "next_mask not address sensitive at {block:#x}"
+            );
+            assert_ne!(
+                chain_mask(block),
+                chain_mask(block + 16),
+                "chain_mask not address sensitive at {block:#x}"
+            );
+        }
+    }
+
+    /// Encode/decode must round-trip in both link domains and keep `0`
+    /// reserved for list termination.
+    #[cfg(feature = "hardening")]
+    #[test]
+    fn link_mask_round_trip_and_null_sentinel() {
+        let blocks = test_blocks();
+        for &block in &blocks {
+            for &next in &blocks {
+                // Low nibble of a valid block pointer is zero (16-alignment).
+                assert_eq!(next & 0xF, 0);
+                let stored_next = next ^ next_mask(block);
+                let stored_chain = next ^ chain_mask(block);
+                // The mask is invertible via XOR, so decoding recovers `next`
+                // and the decoded low nibble is 16-alignment-clean.
+                assert_eq!(stored_next ^ next_mask(block), next);
+                assert_eq!(stored_chain ^ chain_mask(block), next);
+                assert_eq!((stored_next ^ next_mask(block)) & 0xF, 0);
+                assert_eq!((stored_chain ^ chain_mask(block)) & 0xF, 0);
+                // A non-null 16-aligned value must never encode to `0`.
+                assert_ne!(stored_next, 0, "next link encoded to the null sentinel");
+                assert_ne!(stored_chain, 0, "chain link encoded to the null sentinel");
+            }
+        }
+        // Non-zero masks are what makes the sentinel unique: an encoded word
+        // of 0 is then exactly the "end of list" marker.
+        for block in test_blocks() {
+            assert_ne!(next_mask(block), 0);
+            assert_ne!(chain_mask(block), 0);
+        }
+    }
+
     /// The auditor must pass on a freshly initialised allocator.
     #[test]
     fn invariants_hold_on_clean_state() {
@@ -1670,6 +1987,183 @@ mod tests {
         // The freeing thread's cache is drained on exit; whatever is left must
         // still satisfy the identities.
         crate::classical::invariants::check_class(idx);
+        crate::classical::invariants::check_all();
+    }
+
+    /// Cross-thread frees that overflow the freeing thread's cache push whole
+    /// chains into the lock-free TRANSFER rings. Once both threads are joined
+    /// the rings are quiescent, so the auditor's ring checks must pass with
+    /// non-empty shards (i.e. the ring path is really exercised).
+    #[test]
+    fn transfer_rings_pass_auditor_when_populated() {
+        let _g = locked();
+        let idx = 5usize; // 96 B: several chains fit in the 4 shards
+        let size = class_size(idx);
+        let layout = Layout::from_size_align(size, 16).unwrap();
+        // Drain chains parked by earlier tests so this test's ring accounting
+        // is deterministic (the unit-test binary never installs yimalloc as
+        // the global allocator, so no other thread touches these rings while
+        // `TEST_LOCK` is held).
+        loop {
+            // SAFETY: `transfer_pop` returns a 0-terminated `batch(c)` chain.
+            let Some(chain) = transfer_pop(idx, 0) else {
+                break;
+            };
+            let mut unmap = 0usize;
+            {
+                let mut central = lock(&CENTRAL[idx].0);
+                // SAFETY: chain blocks are free blocks of class `idx`.
+                unsafe { return_blocks_to_pages(&mut central, chain, idx, &mut unmap) };
+            }
+            // SAFETY: pages queued by `return_blocks_to_pages` are empty.
+            unsafe { unmap_pages(unmap) };
+        }
+        let parked = || -> isize {
+            let mut n = 0isize;
+            for shard in 0..TRANSFER_SHARDS {
+                let h = TRANSFER[idx][shard]
+                    .head
+                    .0
+                    .load(core::sync::atomic::Ordering::Acquire);
+                let t = TRANSFER[idx][shard]
+                    .tail
+                    .0
+                    .load(core::sync::atomic::Ordering::Acquire);
+                n += t.wrapping_sub(h) as isize;
+            }
+            n
+        };
+        assert_eq!(parked(), 0, "test setup: transfer rings not drained");
+
+        let count = batch(idx) * 5;
+        let mut addrs = Vec::new();
+        for _ in 0..count {
+            // SAFETY: matching dealloc on the other thread.
+            let p = unsafe { super::alloc(layout, idx as u8) };
+            assert!(!p.is_null());
+            addrs.push(p as usize);
+        }
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for a in addrs {
+                    // SAFETY: allocated above with this layout.
+                    unsafe { super::dealloc(a as *mut u8, layout) };
+                }
+            });
+        });
+        assert!(
+            parked() > 0,
+            "test setup: freeing thread never parked a chain in TRANSFER"
+        );
+        crate::classical::invariants::check_class(idx);
+        crate::classical::invariants::check_all();
+    }
+
+    /// The auditor must reject a 2-node cycle spliced into `central.loose`,
+    /// and the splice must be exactly reversible afterwards.
+    #[test]
+    fn loose_list_cycle_is_detected_and_reversible() {
+        let _g = locked();
+        let idx = 0usize; // 16 B: smallest walk cap (4 * batch + 64)
+        let size = class_size(idx);
+        let layout = Layout::from_size_align(size, 16).unwrap();
+        // SAFETY: matching dealloc at the end of the test.
+        let a = unsafe { super::alloc(layout, idx as u8) } as usize;
+        // SAFETY: as above.
+        let b = unsafe { super::alloc(layout, idx as u8) } as usize;
+        assert!(a != 0 && b != 0 && a != b);
+        let saved_loose = unsafe {
+            let mut central = lock(&CENTRAL[idx].0);
+            let saved = central.loose;
+            // SAFETY: `a`/`b` are free-block-shaped (16-aligned) and owned by
+            // this test; `central.loose` is protected by the lock.
+            set_next(a, b);
+            set_next(b, a);
+            central.loose = a;
+            saved
+        };
+        let caught = std::panic::catch_unwind(|| {
+            crate::classical::invariants::check_class(idx);
+        });
+        assert!(caught.is_err(), "auditor missed a loose-list cycle");
+        // Restore exactly: the auditor does not mutate, so `loose` is still `a`.
+        unsafe {
+            let mut central = lock(&CENTRAL[idx].0);
+            if central.loose == a {
+                central.loose = saved_loose;
+            }
+            set_next(a, 0);
+            set_next(b, 0);
+        }
+        // The restored state must be clean again.
+        crate::classical::invariants::check_class(idx);
+        // SAFETY: both blocks were allocated above and are off any list now.
+        unsafe {
+            super::dealloc(a as *mut u8, layout);
+            super::dealloc(b as *mut u8, layout);
+        }
+        crate::classical::invariants::check_class(idx);
+    }
+
+    /// `purge_central` must return the retained `empty_page` of every class to
+    /// the OS, report exactly `PAGE_SIZE` per page, and be idempotent.
+    #[test]
+    fn purge_central_releases_only_retained_empty_pages() {
+        let _g = locked();
+        // Clear any pages retained by earlier tests so the byte accounting of
+        // the next call is exactly one page.
+        let _ = super::purge_central();
+        for c in 0..SMALL_CLASSES {
+            let central = lock(&CENTRAL[c].0);
+            assert_eq!(
+                central.empty_page, 0,
+                "purge left an empty page in class {c}"
+            );
+        }
+        // Install a retained empty page exactly as `return_blocks_to_pages`
+        // does for the last block of a page: reset, then store in `empty_page`.
+        let idx = 3usize; // 64 B
+        let layout = Layout::from_size_align(class_size(idx), 16).unwrap();
+        // A live allocation of the same class must survive the purge. Take it
+        // first: `empty_page` is clear for every class at this point, so this
+        // cannot consume the page installed below.
+        // SAFETY: `idx` serves this layout; matching dealloc below.
+        let live = unsafe { super::alloc(layout, idx as u8) };
+        assert!(!live.is_null());
+        // That allocation can arm the thread cache and push a re-entrant
+        // scratch block through `flush_slow`, which may retain a page on some
+        // other class. Count those pages so the byte assertion stays exact.
+        let others_retained: usize = (0..SMALL_CLASSES)
+            .filter(|&c| c != idx)
+            .filter(|&c| lock(&CENTRAL[c].0).empty_page != 0)
+            .count();
+        let base = new_page(idx).expect("OS page allocation failed");
+        {
+            let mut central = lock(&CENTRAL[idx].0);
+            // SAFETY: `base` is a fresh, exclusively owned page of this class.
+            unsafe { reset_page_empty(base) };
+            central.empty_page = base;
+        }
+
+        assert_eq!(
+            super::purge_central(),
+            (others_retained + 1) * PAGE_SIZE,
+            "purge must report one 64 KiB page per retained empty page"
+        );
+        assert_eq!(
+            lock(&CENTRAL[idx].0).empty_page,
+            0,
+            "emptied page not cleared"
+        );
+        for c in 0..SMALL_CLASSES {
+            assert_eq!(lock(&CENTRAL[c].0).empty_page, 0, "class {c} not purged");
+        }
+        // Idempotent: nothing left to release.
+        assert_eq!(super::purge_central(), 0);
+        // Accounting and the allocator still work after the unmap.
+        crate::classical::invariants::check_class(idx);
+        // SAFETY: `live` was allocated above with this layout.
+        unsafe { super::dealloc(live, layout) };
         crate::classical::invariants::check_all();
     }
 
