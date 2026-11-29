@@ -55,6 +55,8 @@ const SHARD_INIT: PaddedShard = PaddedShard(ForkMutex::new(MapShard {
 
 static LARGE_MAP: [PaddedShard; MAP_SHARDS] = [SHARD_INIT; MAP_SHARDS];
 
+// NOTE: the `>> 12` below is a pointer-mix constant (mixing away the
+// page-aligned low bits of heap addresses), *not* a hardcoded page size.
 #[inline]
 fn hash_ptr(ptr: usize) -> usize {
     #[cfg(target_pointer_width = "64")]
@@ -419,6 +421,9 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
     if fast_small_tracked() && os::seg_bitmap_contains_small_page(addr) {
         if let Some((old_stride, _old_class_align, c)) = unsafe { classical::cabi_small_info(ptr) }
         {
+            // Same-class fast path: returning `ptr` keeps whatever alignment
+            // the block already has (>= the originally requested one), so it
+            // is always at least max_align_t.
             if let Some(nc) = class::class_for_layout(new_size, C_REALLOC_ALIGN, BIG_MAX) {
                 if nc == c {
                     return ptr;
@@ -439,17 +444,25 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
     let Some((old_size, old_align)) = map_get(addr) else {
         return null_mut();
     };
+    // `old_layout` MUST keep `old_align`: it is the alignment the block was
+    // truly allocated with, and `raw_dealloc(ptr, old_layout)` below dispatches
+    // on it. A 32768-aligned block freed with align 16 would be misrouted into
+    // the large pool instead of `munmap`.
     let Ok(old_layout) = Layout::from_size_align(old_size, old_align) else {
         return null_mut();
     };
-    let Ok(new_layout) = Layout::from_size_align(new_size, old_align) else {
+    // ISO C `realloc` only guarantees `max_align_t` (16) for the *new* block.
+    // Relocating at `old_align` would silently over-allocate (e.g. 32 KiB for a
+    // 100-byte `posix_memalign(32768, ...)` request grown to 32 bytes).
+    let Ok(new_layout) = Layout::from_size_align(new_size, C_REALLOC_ALIGN) else {
         return null_mut();
     };
     let needs_map =
-        !fast_small_tracked() || !matches!(route(new_size, old_align), Route::Classical);
+        !fast_small_tracked() || !matches!(route(new_size, C_REALLOC_ALIGN), Route::Classical);
 
     // 1) In-place resize at the exact same address: never fails metadata update.
     if needs_map && unsafe { crate::try_realloc_in_place(ptr, old_layout, new_size) }.is_some() {
+        // Same block, same true alignment: `old_align` stays recorded.
         let _ = map_update(addr, new_size, old_align);
         return ptr;
     }
@@ -459,14 +472,15 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
     let new_ptr = if !needs_map {
         // Transitioning back into fast `SEG_BITMAP`-tracked small class: route
         // through `yi_c_malloc_aligned` so `stats` uses matching `stride` units.
-        unsafe { yi_c_malloc_aligned(new_size, old_align) }
+        unsafe { yi_c_malloc_aligned(new_size, C_REALLOC_ALIGN) }
     } else {
         unsafe { crate::raw_alloc(new_layout) }
     };
     if new_ptr.is_null() {
         return null_mut();
     }
-    if needs_map && !map_insert(new_ptr as usize, new_size, old_align) {
+    // Record the NEW block's true alignment, which is `C_REALLOC_ALIGN`.
+    if needs_map && !map_insert(new_ptr as usize, new_size, C_REALLOC_ALIGN) {
         unsafe { crate::raw_dealloc(new_ptr, new_layout) };
         return null_mut();
     }
@@ -533,7 +547,8 @@ pub unsafe fn yi_c_aligned_alloc(alignment: usize, size: usize) -> *mut u8 {
 /// Same preconditions as [`yi_c_malloc`].
 #[inline]
 pub unsafe fn yi_c_valloc(size: usize) -> *mut u8 {
-    unsafe { yi_c_malloc_aligned(size, 4096) }
+    let page = crate::os::page_size();
+    unsafe { yi_c_malloc_aligned(size, page) }
 }
 
 /// C `pvalloc(size)`.
@@ -542,12 +557,34 @@ pub unsafe fn yi_c_valloc(size: usize) -> *mut u8 {
 /// Same preconditions as [`yi_c_malloc`].
 #[inline]
 pub unsafe fn yi_c_pvalloc(size: usize) -> *mut u8 {
+    let page = crate::os::page_size();
+    debug_assert!(page.is_power_of_two() && page >= 4096);
     // Round up to a page multiple. `checked_add` (not `saturating_add`) so a
     // request near `usize::MAX` fails instead of wrapping to a *smaller*
     // rounded size, which would hand out a block tinier than requested.
-    let Some(rounded) = size.max(1).checked_add(4095) else {
+    let Some(rounded) = size.max(1).checked_add(page - 1) else {
         return null_mut();
     };
-    let rounded = rounded & !4095;
-    unsafe { yi_c_malloc_aligned(rounded, 4096) }
+    let rounded = rounded & !page.wrapping_sub(1);
+    unsafe { yi_c_malloc_aligned(rounded, page) }
+}
+
+/// `malloc_trim(pad)` support: drain the allocator's warm pools.
+///
+/// Returns glibc's documented value: 1 when memory was actually released to the
+/// OS, 0 otherwise. `pad` is ignored (this allocator has no single "top" heap
+/// whose trailing free bytes could be kept).
+///
+/// Deliberately NOT provided: `mallinfo` / `mallinfo2` / `mallopt` /
+/// `malloc_stats`. Their struct layout is ABI-visible and their semantics
+/// (arena accounting, option tuning) cannot be honoured faithfully; faking them
+/// would silently mislead callers, which is worse than letting libc's versions
+/// answer or omitting them.
+#[inline]
+pub fn yi_c_malloc_trim(_pad: usize) -> core::ffi::c_int {
+    if crate::purge() > 0 {
+        1
+    } else {
+        0
+    }
 }

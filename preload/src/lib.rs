@@ -59,6 +59,21 @@ mod os_hooks {
     pub(super) unsafe fn set_errno(_err: c_int) {}
 }
 
+// Export-surface policy notes:
+//
+// * `__libc_malloc` / `__libc_free` / `__libc_memalign` are intentionally NOT
+//   exported. glibc's internal callers bypass interposition, and pairing an
+//   interposed `__libc_free` with libc-internal allocations (or vice versa)
+//   produces mismatched-free corruption that is far riskier than the benefit.
+// * C++ `operator new` / `operator delete` are intentionally NOT exported.
+//   Unexported operators resolve to libc's, which in turn route through the
+//   interposed `malloc` / `free` on the PLT in the supported toolchains, so
+//   only the sized/aligned `delete` entrypoints that libstdc++ may bind
+//   directly need real definitions here (see the `_Zd*` block below).
+// * `mallinfo2` / `mallopt` / `malloc_stats` are intentionally omitted: their
+//   struct layout/ABI and semantics cannot be honoured faithfully, and faking
+//   them is worse than leaving the libc versions in place.
+
 #[no_mangle]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
     os_hooks::ensure_atfork();
@@ -69,13 +84,18 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
     p.cast::<c_void>()
 }
 
+// `free` can take `LARGE_MAP` / `LARGE_POOL` locks, so it must never run before
+// the `pthread_atfork` handlers exist. In static `.a` links the constructor's
+// object file may be dropped by the linker, hence the explicit ensure here.
 #[no_mangle]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
+    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cfree(ptr: *mut c_void) {
+    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
@@ -100,11 +120,7 @@ pub unsafe extern "C" fn realloc(ptr: *mut c_void, new_size: usize) -> *mut c_vo
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn reallocarray(
-    ptr: *mut c_void,
-    nmemb: usize,
-    size: usize,
-) -> *mut c_void {
+pub unsafe extern "C" fn reallocarray(ptr: *mut c_void, nmemb: usize, size: usize) -> *mut c_void {
     os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_reallocarray(ptr.cast::<u8>(), nmemb, size) };
     if p.is_null() && nmemb != 0 && size != 0 {
@@ -181,5 +197,68 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
+    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_malloc_usable_size(ptr.cast::<u8>()) }
+}
+
+// ---------------------------------------------------------------------------
+// C23 sized free + C++14/17 sized & destroying delete.
+//
+// All of these ignore any size/alignment argument: this allocator carries each
+// allocation's size in `PageHdr` (small classes) or the 64-shard `AllocMap`
+// (large/over-aligned), so a free needs no size hint.
+// ---------------------------------------------------------------------------
+
+/// C23 `free_sized(ptr, size)`.
+#[no_mangle]
+pub unsafe extern "C" fn free_sized(ptr: *mut c_void, _size: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C23 `free_aligned_sized(ptr, alignment, size)`.
+#[no_mangle]
+pub unsafe extern "C" fn free_aligned_sized(ptr: *mut c_void, alignment: usize, _size: usize) {
+    debug_assert!(alignment.is_power_of_two());
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++ `operator delete(void*)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdlPv(ptr: *mut c_void) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++ `operator delete[](void*)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdaPv(ptr: *mut c_void) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++14 sized `operator delete(void*, size_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdlPvm(ptr: *mut c_void, _size: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++14 sized `operator delete[](void*, size_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdaPvm(ptr: *mut c_void, _size: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// `malloc_trim(pad)`.
+///
+/// Drains the warm pools via [`yimalloc::purge`] and reports whether anything
+/// was released, matching glibc's "1 if memory was actually released" contract.
+#[no_mangle]
+pub unsafe extern "C" fn malloc_trim(pad: usize) -> c_int {
+    // `purge` takes pool/central locks, so the atfork handlers must exist.
+    os_hooks::ensure_atfork();
+    cabi::yi_c_malloc_trim(pad)
 }

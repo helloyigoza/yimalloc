@@ -9,6 +9,9 @@ name = "yimalloc_preload"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
+# NOTE: `c-abi` is enabled on the DEPENDENCY. The preload package itself declares
+# no features, so `cargo build --features c-abi` on this manifest is an error;
+# build the crate normally and the dependency feature is always on.
 yimalloc = { path = "..", features = ["c-abi"] }
 
 [profile.release]

@@ -31,6 +31,26 @@ pub use stats::{
     current_rss_bytes, heap_stats, peak_rss_bytes, reset_stats, stats_enabled, HeapStats,
 };
 
+/// Release cached memory back to the OS and return the number of bytes released.
+///
+/// Drains the OS-level warm page pools maintained by `src/os.rs` and the
+/// central free lists in `classical`, so subsequent allocations fault pages in
+/// again. It is safe to call at any time and from any thread; concurrent
+/// allocators simply keep running against the remaining pool state.
+///
+/// Explicitly NOT drained by this function:
+/// - the lock-free TRANSFER rings used by the `x-transfer` experiment,
+/// - per-thread allocation caches (the classical `Tcache` bins and spares, and
+///   its large-object slots) — those are only released on thread exit,
+/// - any state owned by the experimental modules (`x-freelist`, `x-transfer`,
+///   `x-slab`, `x-arena`, `x-bitmap`).
+///
+/// Because per-thread caches keep their contents, a single call may return
+/// less than the process's total cached bytes.
+pub fn purge() -> usize {
+    crate::os::purge_warm_pools() + crate::classical::purge_central()
+}
+
 /// Register `pthread_atfork` handlers that serialize the allocator's internal
 /// locks across `fork()`.
 ///
@@ -41,7 +61,11 @@ pub use stats::{
 /// registration happens at most once per process.
 ///
 /// Returns `true` when the handlers are installed, `false` on platforms without
-/// `pthread_atfork` or when registration failed.
+/// `pthread_atfork` or when registration failed. A `false` result does not
+/// poison later calls: a failed or in-flight registration can be retried.
+/// On the thread that is currently registering, a re-entrant call (e.g. from a
+/// `malloc` inside `pthread_atfork`) returns `false` immediately and the outer
+/// registration still completes normally.
 pub fn install_fork_handlers() -> bool {
     fork_support::install()
 }
@@ -58,17 +82,66 @@ pub fn fork_handlers_installed() -> bool {
 
 #[cfg(all(target_os = "linux", not(miri)))]
 mod fork_support {
+    use core::cell::Cell;
     use core::ffi::c_int;
     use core::sync::atomic::{AtomicU8, Ordering};
+    use std::thread_local;
 
     const UNINSTALLED: u8 = 0;
-    /// Another thread is inside `pthread_atfork` right now. Re-entrant callers
-    /// (e.g. a `malloc` performed by `pthread_atfork` itself) must not block,
-    /// so they return immediately and let the outer registration complete.
+    /// Some thread is inside `pthread_atfork` right now. A thread that hits
+    /// this state waits for the installer to finish (bounded spin + yield)
+    /// instead of proceeding unregistered; see `install`.
     const INSTALLING: u8 = 1;
     const INSTALLED: u8 = 2;
 
+    /// Bounded spin before yielding while waiting for another installer.
+    const SPIN_LIMIT: u32 = 64;
+
     static STATE: AtomicU8 = AtomicU8::new(UNINSTALLED);
+
+    // True only on the thread currently inside `pthread_atfork`. `pthread_atfork`
+    // is allowed to allocate internally; such a re-entrant `malloc` must return
+    // immediately (uncached) instead of waiting for its own registration or
+    // starting a second one.
+    thread_local! {
+        static IN_INSTALL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// True when this thread is inside `pthread_atfork`. `try_with` keeps this
+    /// panic-free if the TLS is already destroyed during thread teardown.
+    #[inline]
+    fn in_install() -> bool {
+        IN_INSTALL.try_with(|f| f.get()).unwrap_or(false)
+    }
+
+    /// Enter the installer role on this thread, returning `None` when this
+    /// thread is already inside `pthread_atfork` (a re-entrant `malloc`) or the
+    /// TLS is gone during thread teardown. Both cases must return without
+    /// waiting or registering: waiting would self-deadlock on the re-entrant
+    /// call and registration is meaningless while a thread is tearing down.
+    fn enter_install() -> Option<InstallGuard> {
+        match IN_INSTALL.try_with(|f| {
+            if f.get() {
+                false
+            } else {
+                f.set(true);
+                true
+            }
+        }) {
+            Ok(true) => Some(InstallGuard),
+            _ => None,
+        }
+    }
+
+    /// Clears `IN_INSTALL` on drop, so the flag is reset even if
+    /// `pthread_atfork` panics through FFI.
+    struct InstallGuard;
+
+    impl Drop for InstallGuard {
+        fn drop(&mut self) {
+            let _ = IN_INSTALL.try_with(|f| f.set(false));
+        }
+    }
 
     extern "C" {
         fn pthread_atfork(
@@ -126,23 +199,59 @@ mod fork_support {
     }
 
     pub(super) fn install() -> bool {
+        // The installer holds NO allocator locks while calling
+        // `pthread_atfork`: `maybe_install` runs before the first lock in
+        // `big_alloc`, `big_alloc_zeroed` and `try_arm`, the `.init_array` entry
+        // runs before `main` and any allocation, and preload's `ensure_atfork`
+        // runs before allocation as well. So a fork during registration cannot
+        // observe the atfork prepare path deadlocking against this thread.
+        if in_install() {
+            // Re-entrant `malloc` from inside `pthread_atfork` on the installing
+            // thread. Never block or register again: run uncached and let the
+            // outer call finish.
+            return false;
+        }
+        let mut spins = 0u32;
         loop {
             match STATE.load(Ordering::Acquire) {
                 INSTALLED => return true,
-                // A concurrent registration is in flight. Never block here: a
-                // re-entrant `malloc` inside `pthread_atfork` must not wait.
-                INSTALLING => return false,
+                // Another thread is registering. Wait for it: proceeding
+                // unregistered would leave this thread's `fork()` uncovered.
+                INSTALLING => {
+                    if spins < SPIN_LIMIT {
+                        spins += 1;
+                        core::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                    continue;
+                }
                 _ => {}
             }
             if STATE
                 .compare_exchange(UNINSTALLED, INSTALLING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                // Registration window: mark this thread re-entrant so a `malloc`
+                // performed inside `pthread_atfork` returns immediately instead
+                // of waiting on its own `INSTALLING` state. The guard also
+                // clears the flag if `pthread_atfork` unwinds.
+                let _guard = match enter_install() {
+                    Some(g) => g,
+                    // TLS disappeared during thread teardown between the check
+                    // and the CAS: undo and let the caller run uncached.
+                    None => {
+                        STATE.store(UNINSTALLED, Ordering::Release);
+                        return false;
+                    }
+                };
                 // SAFETY: first and only registration of these handlers in this
                 // state. A failure is NOT latched: early process constructors can
                 // run before libc's atfork list is ready on some loaders, and a
                 // later allocator slow path should be able to retry.
                 let rc = unsafe { pthread_atfork(Some(prepare), Some(parent), Some(child)) };
+                // The guard lives until this block ends, i.e. after the state
+                // store below: a re-entrant malloc must still see IN_INSTALL.
                 if rc == 0 {
                     STATE.store(INSTALLED, Ordering::Release);
                     return true;
@@ -159,9 +268,15 @@ mod fork_support {
     /// is not otherwise referenced, so lazy registration makes `fork()` safety
     /// independent of link-time reachability. One relaxed load on cold paths
     /// only — the fast path never observes it.
+    ///
+    /// `install()` is entered for both `UNINSTALLED` and `INSTALLING`: if
+    /// another thread is mid-registration this thread must wait for the
+    /// handlers to exist rather than proceed unregistered. The re-entrant
+    /// `malloc` from the installer's own `pthread_atfork` is distinguished by
+    /// the thread-local guard inside `install()` and returns immediately.
     #[inline]
     pub(crate) fn maybe_install() {
-        if STATE.load(Ordering::Relaxed) == UNINSTALLED {
+        if STATE.load(Ordering::Relaxed) != INSTALLED {
             install();
         }
     }
@@ -349,6 +464,9 @@ unsafe fn big_alloc(layout: Layout) -> *mut u8 {
 #[cold]
 #[inline(never)]
 unsafe fn big_alloc_zeroed(layout: Layout) -> *mut u8 {
+    // Fork handlers must exist before this thread takes a page-pool lock, even
+    // when the process has only ever made zeroed large allocations.
+    crate::fork_support::maybe_install();
     let sys_layout = match big_sys_layout(layout) {
         Some(l) => l,
         None => return core::ptr::null_mut(),
@@ -440,6 +558,21 @@ unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *
         return ptr;
     }
     let copy = layout.size().min(new_size);
+    // Relocation: prefer a matching TLS-cached large block, reusing the old
+    // block in the cache instead of returning it to the OS. Same
+    // domain (`big_sys_layout` size/align) as `big_alloc`/`big_dealloc`; stats
+    // are only touched by the single `note_realloc` below.
+    if let Some(new_ptr) = classical::large_cache_pop(new_sys.size(), new_sys.align()) {
+        // SAFETY: `new_ptr` has `new_sys.size() >= copy` bytes and is distinct
+        // from `ptr` (it was cached, not live); `ptr` has `layout.size() >= copy`.
+        unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy) };
+        if !classical::large_cache_push(ptr, old_sys.size(), old_sys.align()) {
+            // SAFETY: `ptr` came from `os::big_alloc(old_sys)`.
+            unsafe { os::big_dealloc(ptr, old_sys) };
+        }
+        stats::note_realloc(old_norm, new_size);
+        return new_ptr;
+    }
     // SAFETY: `ptr` came from `os::big_alloc(old_sys)` and `new_sys` is valid.
     let p = unsafe { os::big_realloc(ptr, old_sys, new_sys, copy) };
     if !p.is_null() {
@@ -848,5 +981,30 @@ mod tests {
         assert_eq!(route(16, 8192), Route::Classical);
         assert_eq!(route(16, 32768), Route::Big);
         assert_eq!(route(0, 16), Route::Classical);
+    }
+
+    #[test]
+    fn purge_is_callable_and_idempotent() {
+        let small = benchmark_alloc(64, 8);
+        let large = benchmark_alloc(65536, 16);
+        assert!(!small.is_null() && !large.is_null());
+        // SAFETY: both pointers came from the matching benchmark_alloc calls.
+        unsafe {
+            benchmark_dealloc(small, 64, 8);
+            benchmark_dealloc(large, 65536, 16);
+        }
+        // No exact-byte assertion: per-thread caches are intentionally retained,
+        // and other test threads may populate the pools concurrently. The second
+        // call is the idempotence check: nothing was allocated in between, so it
+        // must not release a large amount.
+        let _ = crate::purge();
+        let second = crate::purge();
+        let cap = 8 * 1024 * 1024;
+        assert!(second <= cap, "second purge returned {second} bytes");
+        // The allocator must keep working after its pools were drained.
+        let p = benchmark_alloc(128, 16);
+        assert!(!p.is_null());
+        // SAFETY: `p` came from `benchmark_alloc(128, 16)`.
+        unsafe { benchmark_dealloc(p, 128, 16) };
     }
 }

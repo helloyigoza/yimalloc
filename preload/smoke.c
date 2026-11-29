@@ -11,10 +11,30 @@
 // It exercises the C-ABI surface the way real programs do: malloc/free churn,
 // realloc growth across class and pool boundaries, calloc zeroing,
 // posix_memalign/valloc/memalign alignment, malloc_usable_size, 8 MiB
-// standalone mappings, and the documented errno behavior for invalid
-// `aligned_alloc` alignments.
+// standalone mappings, the documented errno behavior for invalid
+// `aligned_alloc` alignments, and the C23 sized free / C++ sized delete /
+// malloc_trim entrypoints.
 
 #define _GNU_SOURCE
+#include <stddef.h>
+
+/* Extra C23 / C++ delete entrypoints exercised below.
+ *
+ * Declared `weak` *before* the rest of the libc headers so these references stay
+ * weak even on toolchains whose `<stdlib.h>` declares `free_sized` strongly
+ * (glibc >= 2.39 does, and its definition is itself a weak libc symbol). That
+ * keeps this file linkable against older libcs / libstdc++ builds that lack
+ * them; every call site tests the pointer for NULL first.
+ *
+ * In C these are ordinary C-linkage declarations: the allocator defines the
+ * `_Z*` names literally (no C++ mangling is applied by Rust `no_mangle`), so no
+ * `extern "C"` is involved here. */
+extern void free_sized(void *ptr, size_t size) __attribute__((weak));
+extern void free_aligned_sized(void *ptr, size_t alignment, size_t size) __attribute__((weak));
+extern void _ZdlPv(void *ptr) __attribute__((weak));
+extern void _ZdaPv(void *ptr) __attribute__((weak));
+extern void _ZdlPvm(void *ptr, size_t size) __attribute__((weak));
+extern void _ZdaPvm(void *ptr, size_t size) __attribute__((weak));
 #include <errno.h>
 #include <malloc.h>
 #include <stdint.h>
@@ -151,6 +171,54 @@ int main(void) {
         void *q = realloc(p, 0);
         if (q != NULL) return 21;
         free(NULL);
+    }
+
+    /* ---- C23 sized free / C++ sized delete / malloc_trim ------------------ */
+    {
+        if (free_sized != NULL) {
+            void *p = malloc(100);
+            if (!p) return 22;
+            memset(p, 0x11, 100);
+            free_sized(p, 100);
+        }
+        if (free_aligned_sized != NULL) {
+            void *p = NULL;
+            if (posix_memalign(&p, 4096, 100) != 0) return 23;
+            free_aligned_sized(p, 4096, 100);
+        }
+        if (_ZdlPv != NULL) {
+            void *p = malloc(64);
+            if (!p) return 24;
+            _ZdlPv(p);
+        }
+        if (_ZdaPv != NULL) {
+            void *p = malloc(64);
+            if (!p) return 25;
+            _ZdaPv(p);
+        }
+        if (_ZdlPvm != NULL) {
+            void *p = malloc(64);
+            if (!p) return 26;
+            _ZdlPvm(p, 64);
+        }
+        if (_ZdaPvm != NULL) {
+            void *p = malloc(64);
+            if (!p) return 27;
+            _ZdaPvm(p, 64);
+        }
+        /* NULL must be tolerated by every delete/sized-free entrypoint. */
+        if (free_sized != NULL) free_sized(NULL, 0);
+        if (_ZdlPv != NULL) _ZdlPv(NULL);
+        if (_ZdaPvm != NULL) _ZdaPvm(NULL, 0);
+
+        /* malloc_trim must release pooled memory (best effort; return value
+         * is 1 only when something was actually released). */
+        for (int i = 0; i < 64; i++) {
+            void *p = malloc(8192);
+            if (!p) return 28;
+            free(p);
+        }
+        (void)malloc_trim(0);
     }
 
     printf("c smoke OK\n");
