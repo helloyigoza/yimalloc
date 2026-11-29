@@ -2004,11 +2004,8 @@ mod tests {
         // is deterministic (the unit-test binary never installs yimalloc as
         // the global allocator, so no other thread touches these rings while
         // `TEST_LOCK` is held).
-        loop {
-            // SAFETY: `transfer_pop` returns a 0-terminated `batch(c)` chain.
-            let Some(chain) = transfer_pop(idx, 0) else {
-                break;
-            };
+        // SAFETY: `transfer_pop` returns a 0-terminated `batch(c)` chain.
+        while let Some(chain) = transfer_pop(idx, 0) {
             let mut unmap = 0usize;
             {
                 let mut central = lock(&CENTRAL[idx].0);
@@ -2164,6 +2161,134 @@ mod tests {
         crate::classical::invariants::check_class(idx);
         // SAFETY: `live` was allocated above with this layout.
         unsafe { super::dealloc(live, layout) };
+        crate::classical::invariants::check_all();
+    }
+
+    /// Regression for the purge-ordering defect: `purge()` must drain the
+    /// central caches BEFORE advising the OS warm pools, so a page released by
+    /// `purge_central` is advised by the `purge_warm_pools` stage of the SAME
+    /// call instead of staying resident until the next `purge()`.
+    ///
+    /// Setup makes the retained-dirty path deterministic: a planted empty page
+    /// (exactly what `return_blocks_to_pages` leaves behind) shares its 2 MiB
+    /// segment with a second, still-allocated slice, so `os::free_small_page`
+    /// cannot take its full-segment-unmap branch and must mark the slice warm
+    /// dirty. The contract is then observable without reaching into `os`:
+    ///
+    /// * correct order: stage 3 advises that slice in the same call, so an
+    ///   immediately following `purge()` releases nothing (`second == 0`);
+    /// * old order: the slice is deposited after the advice, so the second
+    ///   call releases at least one 64 KiB slice.
+    ///
+    /// The test is direct-VM only: the `System` backend has no warm pools.
+    #[test]
+    fn purge_settles_in_one_call_ordering_regression() {
+        let _g = locked();
+        if !crate::os::uses_direct_vm() {
+            eprintln!("skipping: no warm pools on the System-backed path");
+            return;
+        }
+        const SEG_MASK: usize = 2 * 1024 * 1024 - 1;
+        // Settle every pool and central cache first.
+        let _ = crate::purge();
+        let c = 7usize; // 128 B class
+
+        // 1) Take two slices from the pool. The second allocation is served
+        //    from the pool's `avail_hint` (the just-activated segment), so the
+        //    pair shares a segment deterministically: the segment cannot be
+        //    emptied by freeing either one alone.
+        let page = new_page(c).expect("OS page allocation failed");
+        let seg = page & !SEG_MASK;
+        let live = crate::os::alloc_small_page();
+        assert!(!live.is_null(), "second slice allocation failed");
+        assert_eq!(
+            (live as usize) & !SEG_MASK,
+            seg,
+            "test setup: second slice did not land in the planted page's segment"
+        );
+        assert_ne!(
+            live as usize & !(PAGE_SIZE - 1),
+            page,
+            "test setup: same slice twice"
+        );
+        // 2) Plant an empty page exactly as `return_blocks_to_pages` does.
+        {
+            let mut central = lock(&CENTRAL[c].0);
+            assert_eq!(
+                central.empty_page, 0,
+                "test setup: empty_page already retained"
+            );
+            // SAFETY: fresh, exclusively owned page of this class.
+            unsafe { reset_page_empty(page) };
+            central.empty_page = page;
+        }
+        // 3) One purge must reclaim both the unmapped page and the warm slice
+        //    it becomes; a second purge has nothing left to do.
+        let first = crate::purge();
+        assert!(
+            first >= PAGE_SIZE,
+            "purge() reported {first} bytes, expected at least the planted page"
+        );
+        let second = crate::purge();
+        assert_eq!(
+            second, 0,
+            "purge() did not settle in one call: {second} bytes were only released by the \
+             next call, i.e. a page freed by purge_central landed in the warm pool after \
+             the advice stage ran (purge_central must run before purge_warm_pools)"
+        );
+        // Cleanup: release the extra slice; whatever retention policy the pool
+        // applies afterwards is not under test.
+        // SAFETY: `live` is an unused slice obtained from `alloc_small_page`.
+        unsafe { crate::os::free_small_page(live) };
+        let _ = crate::purge();
+    }
+
+    /// A2 regression: `purge()` must release the global large-bin cache
+    /// (`LARGE_BINS_GLOBAL`), not just the segment pools. Freed 64 KiB blocks
+    /// overflow this thread's 8-slot large cache (8 blocks retained there by
+    /// design) and land in the global bins; without the `purge_large_bins`
+    /// stage they would stay resident forever. Direct-VM only.
+    // Hardening routes large blocks to standalone mmap/munmap, so the global
+    // large-bin cache is never populated (same reason this test skips on the
+    // System-backed path).
+    #[cfg(not(feature = "hardening"))]
+    #[test]
+    fn purge_releases_global_large_bins() {
+        let _g = locked();
+        if !crate::os::uses_direct_vm() {
+            eprintln!("skipping: no large bins on the System-backed path");
+            return;
+        }
+        // Settle first so the measurement below is attributable.
+        let _ = crate::purge();
+        const BLOCK: usize = 64 * 1024;
+        const N: usize = 16; // 8 fill the TLS slots, the rest must reach the bins
+        let mut ptrs = Vec::with_capacity(N);
+        for _ in 0..N {
+            let p = crate::benchmark_alloc(BLOCK, 16);
+            assert!(!p.is_null(), "large allocation failed");
+            ptrs.push(p);
+        }
+        for p in ptrs {
+            // SAFETY: paired with `benchmark_alloc(BLOCK, 16)` above.
+            unsafe { crate::benchmark_dealloc(p, BLOCK, 16) };
+        }
+        // The evicted blocks sit in `LARGE_BINS_GLOBAL`; one purge must get
+        // them back to the OS (bin release + same-call warm-pool advice).
+        let first = crate::purge();
+        assert!(
+            first >= (N - 8) * BLOCK,
+            "purge() returned {first} bytes: the {N} freed 64 KiB blocks were not \
+             released (expected at least {} from the large-bin stage)",
+            (N - 8) * BLOCK
+        );
+        // The allocator keeps working afterwards and the bins stay drained of
+        // this test's blocks.
+        let p = crate::benchmark_alloc(BLOCK, 16);
+        assert!(!p.is_null());
+        // SAFETY: paired with the allocation just above.
+        unsafe { crate::benchmark_dealloc(p, BLOCK, 16) };
+        let _ = crate::purge();
         crate::classical::invariants::check_all();
     }
 

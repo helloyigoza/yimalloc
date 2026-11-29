@@ -33,22 +33,57 @@ pub use stats::{
 
 /// Release cached memory back to the OS and return the number of bytes released.
 ///
-/// Drains the OS-level warm page pools maintained by `src/os.rs` and the
-/// central free lists in `classical`, so subsequent allocations fault pages in
-/// again. It is safe to call at any time and from any thread; concurrent
-/// allocators simply keep running against the remaining pool state.
+/// Stages run from the highest-level cache to the lowest, and each stage is
+/// ordered before the OS advice that reclaims the pages it frees:
+///
+/// 1. `classical::purge_central` unmaps every retained `Central::empty_page`
+///    (the one page per class held as hysteresis). Pages it returns to the
+///    `os` small segment pool are advised by stage 3 of this same call.
+/// 2. `os::purge_large_bins` releases fully-free blocks held in the global
+///    `LARGE_BINS_GLOBAL` bucket cache (12 bins, capped at 8 MiB warm) through
+///    the normal `LargeSegmentPool` free path.
+/// 3. `os::purge_warm_pools` issues `MADV_DONTNEED` for the dirty free slices
+///    of the small segment pool and for the dirty free granules of the large
+///    segment pool (only spans whose every granule is free, so a live neighbour
+///    sharing a 16/64 KiB kernel page is never discarded).
+///
+/// The returned value sums each stage's own count of bytes released (stage 1:
+/// bytes unmapped; stage 2: bin bytes drained; stage 3: bytes advised). Stage 2
+/// hands its blocks to the segment pool that stage 3 then advises, so a span
+/// counted by both stages appears twice: the value is an upper bound on the
+/// RSS reduction of one call, not a measurement of it.
+///
+/// It is safe to call at any time and from any thread; concurrent allocators
+/// keep working against the remaining pool state (every stage only takes state
+/// that is provably unreferenced, or that the owning lock protects).
 ///
 /// Explicitly NOT drained by this function:
-/// - the lock-free TRANSFER rings used by the `x-transfer` experiment,
-/// - per-thread allocation caches (the classical `Tcache` bins and spares, and
-///   its large-object slots) — those are only released on thread exit,
+/// - per-thread allocator caches: the classical `Tcache` bins/spares and its
+///   8-slot large-block cache (`MAX_LARGE_BYTES = 4 MiB`) — live threads keep
+///   these by design and release them only on thread exit,
+/// - the lock-free `TRANSFER` rings (cross-thread batch handoff), which may
+///   hold blocks parked by threads that are still running,
 /// - any state owned by the experimental modules (`x-freelist`, `x-transfer`,
-///   `x-slab`, `x-arena`, `x-bitmap`).
+///   `x-slab`, `x-arena`, `x-bitmap`): they expose no page-return hook, so no
+///   purge is attempted for them rather than faking one,
+/// - one retained segment per `os` pool (`SmallSegmentPool` /
+///   `LargeSegmentPool` keep a single fully-empty segment as hysteresis) and the
+///   resident allocator metadata (segment tables); these are bounded and part
+///   of the allocator's working set,
+/// - standalone `mmap`ed huge allocations, which are already returned on free.
 ///
-/// Because per-thread caches keep their contents, a single call may return
-/// less than the process's total cached bytes.
+/// Because per-thread caches and rings keep their contents, a single call may
+/// return less than the process's total cached bytes.
 pub fn purge() -> usize {
-    crate::os::purge_warm_pools() + crate::classical::purge_central()
+    // Highest-level caches first: pages they release fall back into the `os`
+    // warm pools, which the final stage advises/unmaps in this same call. The
+    // reverse order would leave those pages resident until the next `purge()`.
+    let mut freed = crate::classical::purge_central();
+    // Stage 2 drains the global large-bin cache; stage 3 then advises the
+    // granules it just returned to the warm pool, in this same call.
+    freed += crate::os::purge_large_bins();
+    freed += crate::os::purge_warm_pools();
+    freed
 }
 
 /// Register `pthread_atfork` handlers that serialize the allocator's internal
