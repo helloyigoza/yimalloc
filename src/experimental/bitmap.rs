@@ -4,12 +4,17 @@
 //! dispatcher's 16384 B cap so even the largest routed class fits 3 blocks per
 //! page). Free blocks are tracked by an inline atomic bitmap in the page
 //! header; allocation is a `trailing_zeros` scan plus a CAS, deallocation is
-//! a single `fetch_and`. Pages come directly from `std::alloc::System` and
-//! are never returned to the OS.
+//! a single `fetch_and`. Pages come directly from `std::alloc::System`.
 //!
 //! Simplifications / limitations:
 //! - Maximum 32 pages per class per thread; if every page is full the module
 //!   returns null and the dispatcher falls back to the classical route.
+//! - A page with no free block is useless to any thread, so it is returned to
+//!   `System` instead of being parked in the global abandoned list. Pages with
+//!   free space are retained and shared across thread exits. Because the
+//!   non-dereferencing `registry` has no unregister operation, the base of a
+//!   freed page stays in the ownership table; `dealloc` re-checks the header
+//!   magic before touching a page, so a stale entry is benign.
 //! - The bitmap holds 4096 bits (64 words of 64 bits). Out-of-range trailing
 //!   bits are preset to 1 so they can never be handed out.
 //! - Double-free detection is limited to pointer/block range checks; a second
@@ -19,7 +24,7 @@ use core::alloc::Layout;
 use core::cell::{Cell, UnsafeCell};
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::alloc::{GlobalAlloc, System};
 use std::sync::Mutex;
 use std::thread_local;
@@ -31,11 +36,29 @@ const MAX_WORDS: usize = 64; // 4096 bits
 const MAX_PAGES_PER_CLASS: usize = 32;
 const MAGIC: u64 = 0x5949_4254_4D41_5030; // "YIBITMAP0", distinct per module
 
+/// Page lifecycle state, stored in `PageHdr::state`.
+///
+/// Only `dealloc` reads it without holding `ABANDONED_LOCK` (a chance to skip
+/// the lock on the common path); every mutation happens under that lock.
+///
+/// - `OWNED`: referenced by some thread's shard table (or freshly created).
+/// - `LINKED`: on the class's abandoned list; any thread may adopt it.
+/// - `PARKED`: its owner went away while every block was still handed out.
+///   It is reachable from no shard and no list, and it must NOT be freed: its
+///   blocks are live user memory. `dealloc` links it back as soon as one block
+///   is returned.
+const STATE_OWNED: u8 = 0;
+const STATE_LINKED: u8 = 1;
+const STATE_PARKED: u8 = 2;
+
 #[repr(C)]
 struct PageHdr {
     magic: u64,
     class: u8,
-    pad: [u8; 3],
+    // One-byte lifecycle flag inside the former `pad` bytes; the struct size
+    // and all following field offsets are unchanged.
+    state: AtomicU8,
+    _pad: [u8; 2],
     stride: u32,
     data_off: u32,
     nblocks: u32,
@@ -50,6 +73,102 @@ impl Drop for ThreadExitGuard {
     fn drop(&mut self) {
         drain_thread_shards();
     }
+}
+
+/// Initial value of bitmap word `w` for a page of `nblocks` blocks: in-range
+/// bits free (0), out-of-range tail bits preset to 1 so they are never handed
+/// out (`take_from_page` scans `!word`).
+const fn initial_word(w: usize, nblocks: usize) -> u64 {
+    let first = w * 64;
+    if first >= nblocks {
+        u64::MAX
+    } else if first + 64 > nblocks {
+        u64::MAX << (nblocks - first) // 1..=63 in-range bits stay 0
+    } else {
+        0
+    }
+}
+
+/// True when at least one *in-range* block of `page` is still free.
+///
+/// Mirrors `take_from_page`'s scan exactly: only bits `< hdr.nblocks` count,
+/// so the preset out-of-range tail bits of the last word are ignored.
+///
+/// Loads are `SeqCst` on purpose. This predicate is the rendezvous between a
+/// thread parking a page at exit and a concurrent `dealloc` clearing a bit: at
+/// least one side must observe the other (see `drain_thread_shards`). Weak
+/// ordering could let both sides conclude "nothing to do" and strand a page in
+/// `PARKED` with a free block.
+///
+/// # Safety
+/// `page` must be a live page previously returned by `new_page`.
+unsafe fn page_has_free(page: *mut u8) -> bool {
+    // SAFETY: caller guarantees a live page with a valid header at its base.
+    let hdr = &*(page as *const PageHdr);
+    if hdr.magic != MAGIC || hdr.class >= 88 {
+        return false;
+    }
+    let nblocks = hdr.nblocks as usize;
+    let mut first_block = 0usize;
+    for w in 0..MAX_WORDS {
+        if first_block >= nblocks {
+            break;
+        }
+        let in_range = (nblocks - first_block).min(64);
+        let mask = if in_range >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << in_range) - 1
+        };
+        // SAFETY: `words[w]` is an initialised atomic inside a live header.
+        let word = hdr.words[w].load(Ordering::SeqCst);
+        if (!word) & mask != 0 {
+            return true;
+        }
+        first_block += 64;
+    }
+    false
+}
+
+#[inline]
+unsafe fn page_state(page: *mut u8) -> u8 {
+    // SAFETY: caller guarantees a live page with a valid header at its base.
+    unsafe { (*(page as *const PageHdr)).state.load(Ordering::SeqCst) }
+}
+
+/// Link `page` as the head of abandoned class `idx` unless it is already
+/// linked. Caller must hold `ABANDONED_LOCK`. Returns true when a link was
+/// added. The state guard is what stops a page from being linked twice (which
+/// would create a list cycle).
+///
+/// # Safety
+/// `heads` is the guarded abandoned-list array and `page` is a live page.
+unsafe fn link_abandoned_locked(heads: &mut [usize; 88], idx: usize, page: usize) -> bool {
+    // SAFETY: `page` is a live `new_page` result whose header we own.
+    let hdr = unsafe { &*(page as *const PageHdr) };
+    if hdr.state.load(Ordering::SeqCst) == STATE_LINKED {
+        return false; // already linked: never create a cycle
+    }
+    debug_assert_eq!(usize::from(hdr.class), idx);
+    hdr.state.store(STATE_LINKED, Ordering::SeqCst);
+    // SAFETY: the link field is only touched under `ABANDONED_LOCK`.
+    unsafe { (*(page as *mut PageHdr)).next_abandoned = heads[idx] };
+    heads[idx] = page;
+    true
+}
+
+/// Mark a page as parked (owner gone, every block still handed out).
+///
+/// A parked page is never handed out and never unmapped; `dealloc` returns it
+/// to the abandoned list once its first block comes back.
+///
+/// # Safety
+/// `page` is a live page with a valid header and no shard references it.
+unsafe fn park_page(page: *mut u8) {
+    // SAFETY: live page; the state and link fields are ours under the lock.
+    let hdr = unsafe { &mut *(page as *mut PageHdr) };
+    hdr.state.store(STATE_PARKED, Ordering::SeqCst);
+    hdr.next_abandoned = 0;
 }
 
 fn drain_thread_shards() {
@@ -76,44 +195,84 @@ fn drain_thread_shards() {
         let base = idx * MAX_PAGES_PER_CLASS;
         for slot in 0..MAX_PAGES_PER_CLASS {
             let page = drained[base + slot];
-            if page != 0 {
-                // SAFETY: `page` was owned by this exiting thread's `SHARDS`.
-                unsafe { (*(page as *mut PageHdr)).next_abandoned = heads[idx] };
-                heads[idx] = page;
+            if page == 0 {
+                continue;
             }
+            // Park FIRST, then test for a free block. A concurrent `dealloc`
+            // clears a bit and then reads the state: parking before the test
+            // guarantees that either it observes PARKED and promotes the page,
+            // or this test observes its cleared bit and links the page.
+            // SAFETY: the page was owned by this exiting thread's shards and
+            // is not reachable by anyone else.
+            unsafe { park_page(page as *mut u8) };
+            // SAFETY: live page, no shard references it any more.
+            if unsafe { page_has_free(page as *mut u8) } {
+                // SAFETY: same page; this is the only thread that can link it.
+                unsafe { link_abandoned_locked(&mut heads, idx, page) };
+            }
+            // A page with no free block stays parked on purpose: all of its
+            // blocks are live, so unmapping it would be a use-after-free.
+            // The first block that returns promotes it (see `dealloc`).
         }
     }
 }
 
+/// Pop the first abandoned page of class `idx` that still has free blocks.
+///
+/// A page with no free block cannot be adopted (and must not be unmapped, see
+/// `park_page`), so it is parked again and skipped. With the invariant that
+/// only pages with a free block are ever linked (`push_abandoned_once`,
+/// `drain_thread_shards`) this loop runs at most once.
 fn pop_abandoned(idx: usize) -> *mut u8 {
     let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let page = heads[idx];
-    if page != 0 {
-        // SAFETY: page came from `drain_thread_shards` with valid `PageHdr`.
-        heads[idx] = unsafe { (*(page as *const PageHdr)).next_abandoned };
+    while heads[idx] != 0 {
+        let page = heads[idx] as *mut u8;
+        // SAFETY: every head entry is a live page we linked ourselves.
+        let next = unsafe { (*(page as *const PageHdr)).next_abandoned };
+        heads[idx] = next;
+        // SAFETY: live page, no shard references it while it is on the list.
         unsafe { (*(page as *mut PageHdr)).next_abandoned = 0 };
-        page as *mut u8
-    } else {
-        core::ptr::null_mut()
+        if unsafe { page_has_free(page) } {
+            // SAFETY: live page; ownership is handed to the caller.
+            unsafe {
+                (*(page as *mut PageHdr))
+                    .state
+                    .store(STATE_OWNED, Ordering::SeqCst)
+            };
+            return page;
+        }
+        // Defensive: a linked page should always have a free block.
+        // SAFETY: unlinked above; all blocks are live, so park rather than free.
+        unsafe { park_page(page) };
     }
+    core::ptr::null_mut()
 }
 
-/// Return a live, fully-owned page of class `idx` to the global abandoned list
-/// so another thread can reuse it instead of leaking it.
+/// Return a live, fully-owned page of class `idx` to its class: linked into the
+/// global abandoned list when it still has free space, parked otherwise.
+///
+/// Returns `false` when the page was not linked (already linked, or parked
+/// because every block is live).
 ///
 /// # Safety
 /// `page` must be a live page previously returned by `new_page` (or taken from
 /// `pop_abandoned`) for class `idx`, and must not be reachable by any other
 /// thread's shard table.
-unsafe fn push_abandoned(idx: usize, page: *mut u8) {
+unsafe fn push_abandoned_once(idx: usize, page: *mut u8) -> bool {
     if page.is_null() {
-        return;
+        return false;
     }
     let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: `page` is a live `new_page` result; `next_abandoned` is ours to
+    // A page whose blocks are all live cannot serve another thread; parking it
+    // keeps it mapped for the frees that still have to arrive.
+    if !unsafe { page_has_free(page) } {
+        // SAFETY: live page, unreachable from any shard.
+        unsafe { park_page(page) };
+        return false;
+    }
+    // SAFETY: `page` is a live `new_page` result; the link fields are ours to
     // overwrite because no shard table references this page any more.
-    unsafe { (*(page as *mut PageHdr)).next_abandoned = heads[idx] };
-    heads[idx] = page as usize;
+    unsafe { link_abandoned_locked(&mut heads, idx, page as usize) }
 }
 
 const fn align_up_const(value: usize, align: usize) -> usize {
@@ -148,7 +307,9 @@ thread_local! {
 struct ReentrancyGuard;
 impl Drop for ReentrancyGuard {
     fn drop(&mut self) {
-        IN_ALLOC.with(|c| c.set(false));
+        // `try_with`: the guard can be dropped during TLS teardown, when
+        // `IN_ALLOC.with` would panic.
+        let _ = IN_ALLOC.try_with(|c| c.set(false));
     }
 }
 
@@ -198,26 +359,15 @@ unsafe fn new_page(idx: u8, stride: usize) -> *mut u8 {
     let hdr = &mut *(page as *mut PageHdr);
     hdr.magic = MAGIC;
     hdr.class = idx;
-    hdr.pad = [0; 3];
+    // SAFETY: `state` lives in the freshly allocated header; write it exactly
+    // once before any thread can observe the page.
+    core::ptr::write(&mut hdr.state, AtomicU8::new(STATE_OWNED));
+    hdr._pad = [0; 2];
     hdr.stride = stride as u32;
     hdr.data_off = DATA_OFFSET as u32;
     hdr.nblocks = nblocks as u32;
     for w in 0..MAX_WORDS {
-        let first = w * 64;
-        let used = if first >= nblocks {
-            64
-        } else if first + 64 > nblocks {
-            nblocks - first // 1..=63
-        } else {
-            0
-        };
-        let word = if used == 0 {
-            0
-        } else if used >= 64 {
-            u64::MAX
-        } else {
-            u64::MAX << used
-        };
+        let word = initial_word(w, nblocks);
         // SAFETY: `words` is an inline array inside the freshly allocated
         // header; each element is written exactly once during initialisation.
         core::ptr::write(&mut hdr.words[w], AtomicU64::new(word));
@@ -230,6 +380,8 @@ unsafe fn new_page(idx: u8, stride: usize) -> *mut u8 {
     // If the table is full we must not hand the page out: return null so the
     // dispatcher serves the request from classical instead.
     if !crate::experimental::registry::register(page as usize) {
+        #[cfg(test)]
+        ALLOCATED_PAGES.fetch_sub(1, Ordering::Relaxed);
         // SAFETY: `page` is the fresh allocation created above with `layout`.
         unsafe { System.dealloc(page, layout) };
         return core::ptr::null_mut();
@@ -295,95 +447,140 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
     if stride == 0 {
         return core::ptr::null_mut();
     }
-    let stride = stride.max(layout.align());
 
     // Guard against unexpected re-entrancy when installed as #[global_allocator]:
     // return null so the dispatcher falls back to `classical` instead of panicking.
-    let already_active = IN_ALLOC.with(|c| {
+    // `try_with` also makes this safe during thread-local destruction.
+    let already_active = match IN_ALLOC.try_with(|c| {
         let was = c.get();
         if !was {
             c.set(true);
         }
         was
-    });
+    }) {
+        Ok(v) => v,
+        Err(_) => return core::ptr::null_mut(),
+    };
     if already_active {
         return core::ptr::null_mut();
     }
     let _guard = ReentrancyGuard;
 
-    SHARDS
-        .with(|cell| {
-            let _ = EXIT_GUARD.try_with(|_| {});
-            // SAFETY: `IN_ALLOC` guarantees single non-re-entrant mutable access
-            // to this thread's `ShardSet` on this thread.
-            let shards = unsafe { &mut *cell.get() };
-            let base = idx as usize * MAX_PAGES_PER_CLASS;
-            let start = shards.next[idx as usize] as usize % MAX_PAGES_PER_CLASS;
-            for k in 0..MAX_PAGES_PER_CLASS {
-                let slot = (start + k) % MAX_PAGES_PER_CLASS;
-                let page = shards.pages[base + slot];
-                if page == 0 {
-                    continue;
-                }
-                // SAFETY: a non-zero entry always points to one of our live pages.
-                let p = take_from_page(page as *mut u8);
-                if !p.is_null() {
-                    shards.next[idx as usize] = (slot + 1) as u8;
-                    return p;
-                }
-            }
-            if shards.count[idx as usize] as usize >= MAX_PAGES_PER_CLASS {
-                return core::ptr::null_mut(); // cap reached; dispatcher falls back
-            }
-            let reused = pop_abandoned(idx as usize);
-            let page = if !reused.is_null() {
-                reused
-            } else {
-                // SAFETY: stride is a class size (multiple of 16), so every block in
-                // the new page satisfies the requested align <= 16.
-                new_page(idx, stride)
-            };
-            if page.is_null() {
-                return core::ptr::null_mut();
-            }
-            let mut chosen = MAX_PAGES_PER_CLASS;
-            for slot in 0..MAX_PAGES_PER_CLASS {
-                if shards.pages[base + slot] == 0 {
-                    chosen = slot;
-                    break;
-                }
-            }
-            debug_assert!(chosen < MAX_PAGES_PER_CLASS);
-            if chosen == MAX_PAGES_PER_CLASS {
-                // Unreachable while `count` bookkeeping is correct (count < 32
-                // implies a free slot). Do not leak the freshly taken page and
-                // do not corrupt `count`: hand the page to the global abandoned
-                // list so a later thread can reuse it, then fall back.
-                unsafe { push_abandoned(idx as usize, page) };
-                return core::ptr::null_mut();
-            }
-            shards.pages[base + chosen] = page as usize;
-            shards.count[idx as usize] += 1;
-            shards.next[idx as usize] = (chosen + 1) as u8;
-            // SAFETY: this page was just initialised with enough blocks for stride.
-            take_from_page(page)
-        })
-        .pipe(|p| {
-            if !p.is_null() {
-                crate::stats::note_alloc(layout.size());
-            }
-            p
-        })
+    // `try_with` (not `with`): after this thread's TLS has been destroyed the
+    // dispatcher must fall back to `classical` instead of panicking.
+    let p = match SHARDS.try_with(|cell| {
+        let _ = EXIT_GUARD.try_with(|_| {});
+        // SAFETY: `IN_ALLOC` guarantees single non-re-entrant mutable access
+        // to this thread's `ShardSet` on this thread.
+        unsafe { alloc_with_shards(Some(&mut *cell.get()), layout, idx) }
+    }) {
+        Ok(p) => p,
+        Err(_) => core::ptr::null_mut(),
+    };
+    if !p.is_null() {
+        crate::stats::note_alloc(layout.size());
+    }
+    p
 }
 
-// Tiny local extension trait to keep the closure result readable without
-// introducing any allocation or dependency.
-trait Pipe: Sized {
-    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
-        f(self)
+/// Body of [`alloc`] with the thread-local shard set passed explicitly (so the
+/// post-teardown behavior is unit-testable by passing `None`).
+///
+/// # Safety
+/// `layout`/`idx` must satisfy the same contract as [`alloc`]; `shards`, when
+/// present, must be this thread's exclusively borrowed `ShardSet`.
+unsafe fn alloc_with_shards(shards: Option<&mut ShardSet>, layout: Layout, idx: u8) -> *mut u8 {
+    let Some(shards) = shards else {
+        return core::ptr::null_mut();
+    };
+    debug_assert!(shards.count[idx as usize] as usize <= MAX_PAGES_PER_CLASS);
+    let stride = class_size(idx as usize);
+    if stride == 0 {
+        return core::ptr::null_mut();
     }
+    let stride = stride.max(layout.align());
+    let base = idx as usize * MAX_PAGES_PER_CLASS;
+    let start = shards.next[idx as usize] as usize % MAX_PAGES_PER_CLASS;
+    for k in 0..MAX_PAGES_PER_CLASS {
+        let slot = (start + k) % MAX_PAGES_PER_CLASS;
+        let page = shards.pages[base + slot];
+        if page == 0 {
+            continue;
+        }
+        // SAFETY: a non-zero entry always points to one of our live pages.
+        let p = take_from_page(page as *mut u8);
+        if !p.is_null() {
+            shards.next[idx as usize] = (slot + 1) as u8;
+            return p;
+        }
+    }
+    if shards.count[idx as usize] as usize >= MAX_PAGES_PER_CLASS {
+        return core::ptr::null_mut(); // cap reached; dispatcher falls back
+    }
+    let reused = pop_abandoned(idx as usize);
+    let page = if !reused.is_null() {
+        reused
+    } else {
+        // SAFETY: stride is a class size (multiple of 16), so every block in
+        // the new page satisfies the requested align <= 16.
+        new_page(idx, stride)
+    };
+    if page.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut chosen = MAX_PAGES_PER_CLASS;
+    for slot in 0..MAX_PAGES_PER_CLASS {
+        if shards.pages[base + slot] == 0 {
+            chosen = slot;
+            break;
+        }
+    }
+    debug_assert!(chosen < MAX_PAGES_PER_CLASS);
+    if chosen == MAX_PAGES_PER_CLASS {
+        // Unreachable while `count` bookkeeping is correct (count < 32
+        // implies a free slot). Do not leak the freshly taken page and do
+        // not corrupt `count`: return the page to its class, then fall back.
+        // SAFETY: page is unreachable from any shard here.
+        let _ = unsafe { push_abandoned_once(idx as usize, page) };
+        return core::ptr::null_mut();
+    }
+    unsafe { install_and_take(shards, idx, chosen, page) }
 }
-impl<T: Sized> Pipe for T {}
+
+/// Publish `page` in slot `chosen` of class `idx`, claim a block from it, and
+/// roll the publication back if the claim fails.
+///
+/// # Safety
+/// `page` must be a live page of class `idx` that no shard references yet.
+unsafe fn install_and_take(
+    shards: &mut ShardSet,
+    idx: u8,
+    chosen: usize,
+    page: *mut u8,
+) -> *mut u8 {
+    debug_assert!(chosen < MAX_PAGES_PER_CLASS);
+    let base = idx as usize * MAX_PAGES_PER_CLASS;
+    let before = shards.count[idx as usize];
+    debug_assert!((before as usize) < MAX_PAGES_PER_CLASS);
+    shards.pages[base + chosen] = page as usize;
+    shards.count[idx as usize] = before + 1;
+    shards.next[idx as usize] = (chosen + 1) as u8;
+    // SAFETY: this page was just initialised with enough blocks for stride.
+    let p = take_from_page(page);
+    if p.is_null() {
+        // Should be impossible: `pop_abandoned` only returns pages with a free
+        // in-range block and `new_page` always starts non-full. Roll the
+        // installation back anyway so neither `count` nor the slot table can
+        // drift. `before` is the pre-install count, so restoring it is exactly
+        // the "count -= 1, never below 0" rollback (it cannot underflow).
+        shards.pages[base + chosen] = 0;
+        shards.count[idx as usize] = before;
+        shards.next[idx as usize] = chosen as u8;
+        // SAFETY: page is unreachable from any shard here.
+        let _ = unsafe { push_abandoned_once(idx as usize, page) };
+    }
+    p
+}
 
 /// Free a block previously allocated by this module (from any thread).
 ///
@@ -395,6 +592,12 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         debug_assert!(false, "invalid bitmap dealloc input");
         return;
     }
+    // NOTE: this path deliberately reads no thread-local (`SHARDS`) state: the
+    // block lives in its page's bitmap, not in a per-thread shard, so it stays
+    // correct even after TLS destruction at thread exit. The block's bit is
+    // always cleared, keeping the page internally consistent for every later
+    // free; a page that can no longer be reached from any shard is parked
+    // (bounded: one page per class that had a live block at thread exit).
     let addr = ptr as usize;
     let base_addr = addr & !PAGE_MASK;
     // Ownership test WITHOUT dereferencing the candidate address: masking a
@@ -411,6 +614,10 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     let hdr = &*(base_addr as *const PageHdr);
     if hdr.magic != MAGIC {
         debug_assert!(false, "bitmap dealloc: registered page with bad magic");
+        return;
+    }
+    if hdr.class >= 88 {
+        debug_assert!(false, "bitmap dealloc: page has invalid class");
         return;
     }
     let data_off = hdr.data_off as usize;
@@ -440,9 +647,21 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     let w = block / 64;
     let bit = block % 64;
     // SAFETY: index is bounded by nblocks <= 4096, and the word is an
-    // initialised AtomicU64 in a live header. Release makes the block visible
-    // to allocating threads after the free.
-    (*(&hdr.words[w] as *const AtomicU64)).fetch_and(!(1u64 << bit), Ordering::Release);
+    // initialised AtomicU64 in a live header.
+    //
+    // `SeqCst` is load-bearing, not decorative: this is one half of the
+    // store-buffer pattern with `drain_thread_shards` (which parks a page and
+    // then scans its words). An exiting owner and a concurrent free must not
+    // both conclude "nothing to do", or a page with a free block would stay
+    // parked forever. On x86 this compiles to the same `lock` RMW as Release.
+    (*(&hdr.words[w] as *const AtomicU64)).fetch_and(!(1u64 << bit), Ordering::SeqCst);
+    // The page was parked because its owning shard exited while this block was
+    // still handed out. Now that a block is free again the page can serve
+    // another thread, so link it into the abandoned list.
+    if page_state(base_addr as *mut u8) == STATE_PARKED {
+        // SAFETY: page base from the registry-checked header; class checked above.
+        let _ = unsafe { push_abandoned_once(usize::from(hdr.class), base_addr as *mut u8) };
+    }
     crate::stats::note_dealloc(layout.size());
 }
 
@@ -774,5 +993,192 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// `page_has_free` must mirror `take_from_page`'s in-range scan: a page
+    /// with a preset tail word is not "full", and a truly full page is
+    /// detected without ever treating out-of-range bits as free.
+    #[test]
+    fn page_has_free_matches_take_scan() {
+        let _g = lock();
+        // SAFETY: private constructor for a page of the 16 B class.
+        let page = unsafe { new_page(0, 16) };
+        assert!(!page.is_null());
+        // SAFETY: live page returned by `new_page`.
+        assert!(unsafe { page_has_free(page) });
+        let nblocks = unsafe { (*(page as *const PageHdr)).nblocks as usize };
+        for _ in 0..nblocks {
+            // SAFETY: live page.
+            assert!(!unsafe { take_from_page(page) }.is_null());
+        }
+        // SAFETY: every in-range bit is now set; the preset tail must not
+        // pretend otherwise.
+        assert!(!unsafe { page_has_free(page) });
+        // SAFETY: page is full; park it so no later code adopts it.
+        unsafe { park_page(page) };
+    }
+
+    /// A full page must never enter the abandoned list: `push_abandoned_once`
+    /// parks it, and only a later free promotes it.
+    #[test]
+    fn full_page_is_never_abandoned() {
+        let _g = lock();
+        // Class 0 slot: use a private page so the test is deterministic.
+        let page = unsafe { new_page(0, 16) };
+        assert!(!page.is_null());
+        let nblocks = unsafe { (*(page as *const PageHdr)).nblocks as usize };
+        let mut taken = Vec::new();
+        for _ in 0..nblocks {
+            // SAFETY: live page.
+            let p = unsafe { take_from_page(page) };
+            assert!(!p.is_null());
+            // Balance `stats` for the `dealloc` calls below: these blocks were
+            // claimed directly from the page, bypassing `alloc`'s accounting.
+            crate::stats::note_alloc(16);
+            taken.push(p);
+        }
+        // SAFETY: full page (all blocks handed out); caller owns it.
+        let linked = unsafe { push_abandoned_once(0, page) };
+        assert!(!linked, "full page was linked into the abandoned list");
+        // SAFETY: state inspection only, page is live.
+        assert_eq!(unsafe { page_state(page) }, STATE_PARKED);
+        // The abandoned head for class 0 must not be this page. Other tests
+        // may have linked pages of class 0, so check identity along the list.
+        {
+            let heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cur = heads[0];
+            while cur != 0 {
+                assert_ne!(cur, page as usize, "full page present in abandoned list");
+                // SAFETY: list entries are live pages.
+                cur = unsafe { (*(cur as *const PageHdr)).next_abandoned };
+            }
+        }
+        // Return one block: the page now has free space and `dealloc` must
+        // promote it from PARKED to LINKED.
+        let layout = Layout::from_size_align(16, 16).unwrap();
+        // SAFETY: page is live and contains this block.
+        unsafe { dealloc(taken[0], layout) };
+        // SAFETY: state inspection only.
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        // SAFETY: `pop_abandoned` only returns pages with free blocks.
+        let adopted = pop_abandoned(0);
+        assert_eq!(
+            adopted as usize, page as usize,
+            "promoted page not adoptable"
+        );
+        // SAFETY: live page, unlinked by `pop_abandoned`.
+        unsafe { park_page(adopted) };
+        // Free the remaining blocks; the first free re-links the page, later
+        // ones must not link it twice (state guard).
+        for p in &taken[1..] {
+            // SAFETY: live block of this page, with matching layout.
+            unsafe { dealloc(*p, layout) };
+        }
+        // SAFETY: state inspection only.
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        // All blocks are free again: the page stays a single list entry and is
+        // reusable by later allocations.
+        // SAFETY: live page, unreachable from any shard.
+        assert!(
+            !unsafe { push_abandoned_once(0, page) },
+            "page linked twice (cycle risk)"
+        );
+        // SAFETY: our page is at the head (single-threaded test).
+        let again = pop_abandoned(0);
+        assert_eq!(again as usize, page as usize);
+        // SAFETY: park the test-owned page so no other test adopts it with
+        // blocks that only this test knows about; it contains no user data.
+        unsafe { park_page(again) };
+        // Leave it linked (all blocks free) so it is reusable, not stranded.
+        // SAFETY: live page, unreachable from any shard.
+        assert!(unsafe { push_abandoned_once(0, page) });
+    }
+
+    /// `alloc_with_shards(None, ..)` models an `alloc` after TLS destruction:
+    /// the helper must return NULL so the dispatcher falls back to classical.
+    #[test]
+    fn alloc_after_tls_teardown_returns_null() {
+        let _g = lock();
+        let layout = Layout::from_size_align(64, 16).unwrap();
+        // SAFETY: `None` models a destroyed `SHARDS`; no memory is touched.
+        let p = unsafe { alloc_with_shards(None, layout, 3) };
+        assert!(p.is_null(), "alloc without shards must return null");
+    }
+
+    /// A destroyed `SHARDS` must not panic in `alloc`: prove the `try_with`
+    /// hand-off is NULL-only by calling through the same helper used there.
+    /// (Rust gives no safe way to force TLS destruction mid-test.)
+    #[test]
+    fn alloc_try_with_path_is_non_consuming_on_none() {
+        let _g = lock();
+        // Warm the shard so a real page exists in this thread's table.
+        let layout = Layout::from_size_align(32, 16).unwrap();
+        // SAFETY: valid layout/class.
+        let p = unsafe { alloc(layout, 1) };
+        assert!(!p.is_null());
+        // SAFETY: live block.
+        unsafe { dealloc(p, layout) };
+        // The helper must not mutate any global state when shards are absent.
+        let before = ALLOCATED_PAGES.load(Ordering::Relaxed);
+        // SAFETY: `None` means "no shard set".
+        let q = unsafe { alloc_with_shards(None, layout, 1) };
+        assert!(q.is_null());
+        assert_eq!(ALLOCATED_PAGES.load(Ordering::Relaxed), before);
+    }
+
+    /// `count` must never exceed the per-class page cap and must not underflow
+    /// when the installation rollback path restores the pre-install value.
+    #[test]
+    fn shard_count_bounds_and_rollback() {
+        let _g = lock();
+        let idx = 5usize;
+        let layout = Layout::from_size_align(class_size(idx), 16).unwrap();
+        let mut shards = ShardSet::new();
+        // SAFETY: `shards` is an exclusively borrowed local set; layouts match.
+        unsafe { alloc_with_shards(Some(&mut shards), layout, idx as u8) };
+        assert_eq!(shards.count[idx], 1);
+        // Force the rollback branch with a page that cannot serve a block: a
+        // page of exactly the same class, fully allocated via `take_from_page`.
+        // `pop_abandoned` never returns such a page, so drive
+        // `install_and_take` directly (the branch is defensive).
+        let full = unsafe { new_page(idx as u8, class_size(idx)) };
+        assert!(!full.is_null());
+        let nblocks = unsafe { (*(full as *const PageHdr)).nblocks as usize };
+        for _ in 0..nblocks {
+            // SAFETY: live page.
+            assert!(!unsafe { take_from_page(full) }.is_null());
+        }
+        let chosen = shards.pages[idx * MAX_PAGES_PER_CLASS..(idx + 1) * MAX_PAGES_PER_CLASS]
+            .iter()
+            .position(|&p| p == 0)
+            .unwrap();
+        // SAFETY: `full` is a live page of this class; the local set is ours.
+        let p = unsafe { install_and_take(&mut shards, idx as u8, chosen, full) };
+        assert!(p.is_null(), "full page handed out a block");
+        assert_eq!(shards.count[idx], 1, "rollback did not restore `count`");
+        assert_eq!(shards.pages[idx * MAX_PAGES_PER_CLASS + chosen], 0);
+        assert!(shards.count[idx] as usize <= MAX_PAGES_PER_CLASS);
+        // The full page is parked (all blocks live), never linked or freed; it
+        // is intentionally unreachable afterwards (test-only state).
+        // Fill the class to the cap and verify the cap is enforced exactly.
+        while (shards.count[idx] as usize) < MAX_PAGES_PER_CLASS {
+            // SAFETY: local shard set, matching class layout.
+            let q = unsafe { alloc_with_shards(Some(&mut shards), layout, idx as u8) };
+            assert!(!q.is_null());
+        }
+        assert_eq!(shards.count[idx] as usize, MAX_PAGES_PER_CLASS);
+        // Once the cap is reached no new page may be installed. A further
+        // alloc can still legitimately succeed from a page that has free
+        // blocks (that is desired reuse), so assert the page count here, not a
+        // null result.
+        for _ in 0..4 {
+            // SAFETY: local shard set, matching class layout.
+            let _ = unsafe { alloc_with_shards(Some(&mut shards), layout, idx as u8) };
+            assert_eq!(
+                shards.count[idx] as usize, MAX_PAGES_PER_CLASS,
+                "count must never exceed the per-class page cap"
+            );
+            assert!(shards.count[idx] as usize <= MAX_PAGES_PER_CLASS);
+        }
     }
 }

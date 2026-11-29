@@ -144,7 +144,52 @@ pub fn reset_stats() {
 #[cfg(test)]
 pub(crate) static TEST_STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Strictly parse the `value unit` part of a `/proc/self/status` line.
+///
+/// Accepted shape: optional spaces/tabs, one or more ASCII digits, optional
+/// spaces/tabs, the exact case-sensitive unit `kB`, optional spaces/tabs, then
+/// end of line. A missing/truncated/mistyped unit (`k`, `kb`, `MB`) or trailing
+/// junk is rejected. The digit fold and the final `* 1024` use checked
+/// arithmetic, so an absurd value is unparseable rather than saturated.
+fn parse_kb_value(rest: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < rest.len() && (rest[i] == b' ' || rest[i] == b'\t') {
+        i += 1;
+    }
+    let digits_start = i;
+    let mut value: usize = 0;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        value = value
+            .checked_mul(10)?
+            .checked_add((rest[i] - b'0') as usize)?;
+        i += 1;
+    }
+    if i == digits_start {
+        return None; // at least one digit is required
+    }
+    while i < rest.len() && (rest[i] == b' ' || rest[i] == b'\t') {
+        i += 1;
+    }
+    if rest.get(i) != Some(&b'k') || rest.get(i + 1) != Some(&b'B') {
+        return None;
+    }
+    i += 2;
+    while i < rest.len() && (rest[i] == b' ' || rest[i] == b'\t') {
+        i += 1;
+    }
+    if i != rest.len() {
+        return None; // trailing junk such as "kB extra"
+    }
+    value.checked_mul(1024)
+}
+
 /// Parse "VmRSS:" and "VmHWM:" lines (values are kB) from /proc/self/status.
+///
+/// Lines whose value does not have the strict `digits kB` shape are ignored
+/// (so `Name:`, `VmPeak:` and malformed fields never contribute). If the same
+/// key appears more than once (synthetic input only; Linux emits each key
+/// exactly once), the **last** occurrence wins, even when that occurrence is
+/// malformed and leaves the field `None`.
 fn parse_status(buf: &[u8]) -> (Option<usize>, Option<usize>) {
     let mut rss = None;
     let mut hwm = None;
@@ -153,43 +198,59 @@ fn parse_status(buf: &[u8]) -> (Option<usize>, Option<usize>) {
             Some(i) => (&line[..i], &line[i + 1..]),
             None => continue,
         };
-        let value = rest
-            .iter()
-            .skip_while(|&&b| b == b' ' || b == b'\t')
-            .take_while(|&&b| b.is_ascii_digit())
-            .fold(0usize, |acc, &b| {
-                acc.saturating_mul(10).saturating_add((b - b'0') as usize)
-            });
-        let mut rest_iter = rest.iter().skip_while(|&&b| b == b' ' || b == b'\t');
-        if rest_iter.next().map_or(true, |&b| !b.is_ascii_digit()) {
-            continue;
-        }
-        if key == b"VmRSS" {
-            rss = Some(value.saturating_mul(1024));
-        } else if key == b"VmHWM" {
-            hwm = Some(value.saturating_mul(1024));
-        }
+        let slot = match key {
+            b"VmRSS" => &mut rss,
+            b"VmHWM" => &mut hwm,
+            _ => continue,
+        };
+        *slot = parse_kb_value(rest);
     }
     (rss, hwm)
 }
 
-fn status_bytes() -> Option<[u8; 8192]> {
+/// Read `/proc/self/status` into a fixed buffer, returning `(bytes_filled, buf)`.
+///
+/// Loops on `read` until EOF or the buffer is full, retrying `Interrupted`, so a
+/// short read never silently truncates. `[u8; 8192]` (not `Vec`) keeps this
+/// diagnostic path allocation-free. On Linux `VmRSS`/`VmHWM` live in the first
+/// ~1 KiB of the file, so exhausting 8 KiB without EOF is harmless: parsing the
+/// filled prefix still sees both fields. Returns `None` on open failure, an
+/// error before any byte was read, or an empty file; a read error after some
+/// bytes keeps the partial snapshot.
+fn status_bytes() -> Option<(usize, [u8; 8192])> {
     use std::io::Read;
     let mut file = std::fs::File::open("/proc/self/status").ok()?;
     let mut buf = [0u8; 8192];
-    let n = file.read(&mut buf).ok()?;
-    if n == 0 {
-        return None;
+    let mut off = 0;
+    loop {
+        if off == buf.len() {
+            break; // buffer full: VmRSS/VmHWM are in the first ~1 KiB anyway
+        }
+        match file.read(&mut buf[off..]) {
+            Ok(0) => break, // EOF
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if off == 0 {
+                    return None;
+                }
+                break;
+            }
+        }
     }
-    Some(buf)
+    if off == 0 {
+        None
+    } else {
+        Some((off, buf))
+    }
 }
 
 /// Current resident set size in bytes, from `/proc/self/status` VmRSS.
 ///
 /// Available in every feature configuration (never called per allocation).
 pub fn current_rss_bytes() -> Option<usize> {
-    let buf = status_bytes()?;
-    parse_status(&buf).0
+    let (n, buf) = status_bytes()?;
+    parse_status(&buf[..n]).0
 }
 
 /// Peak resident set size in bytes, from `/proc/self/status` VmHWM.
@@ -197,7 +258,7 @@ pub fn current_rss_bytes() -> Option<usize> {
 /// Available in every feature configuration (never called per allocation).
 pub fn peak_rss_bytes() -> usize {
     match status_bytes() {
-        Some(buf) => parse_status(&buf).1.unwrap_or(0),
+        Some((n, buf)) => parse_status(&buf[..n]).1.unwrap_or(0),
         None => 0,
     }
 }
@@ -219,10 +280,52 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn real_status_smoke() {
-        let buf = status_bytes().expect("/proc/self/status readable");
-        let (rss, hwm) = parse_status(&buf);
+        let (n, buf) = status_bytes().expect("/proc/self/status readable");
+        assert!(n > 0);
+        let (rss, hwm) = parse_status(&buf[..n]);
         assert!(rss.unwrap_or(0) > 0);
         assert!(hwm.unwrap_or(0) >= rss.unwrap_or(0));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn status_bytes_returns_consistent_snapshot() {
+        // Both helpers read /proc/self/status separately, so this is not one
+        // atomic snapshot; VmHWM is a monotone high-water mark, hence reading
+        // it after VmRSS must still yield peak >= current.
+        let current = current_rss_bytes();
+        let peak = peak_rss_bytes();
+        assert!(current.is_some(), "current_rss_bytes must be Some on Linux");
+        assert!(peak > 0, "peak_rss_bytes must be > 0 on Linux");
+        if let Some(c) = current {
+            assert!(peak >= c, "peak {peak} < current {c}");
+        }
+    }
+
+    #[test]
+    fn parse_status_rejects_bad_units_and_truncation() {
+        // (input, expected (rss, hwm))
+        let cases: &[(&[u8], (Option<usize>, Option<usize>))] = &[
+            (
+                b"VmRSS:\t 1234 kB\nVmHWM: 5678 kB\n",
+                (Some(1234 * 1024), Some(5678 * 1024)),
+            ),
+            (b"VmRSS: 1234 MB\n", (None, None)),
+            (b"VmRSS: 1234\n", (None, None)),
+            (b"VmRSS: 12 k", (None, None)),
+            (b"VmRSS: 12 kB", (Some(12 * 1024), None)),
+            (b"VmRSS: 999999999999999999999999 kB\n", (None, None)),
+            (b"VmRSS: 5 kB extra\n", (None, None)),
+            (b"Name:\ttest\n", (None, None)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                parse_status(input),
+                *expected,
+                "input: {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 
     #[test]

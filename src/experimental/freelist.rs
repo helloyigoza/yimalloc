@@ -121,8 +121,16 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
         return p;
     }
 
-    // Steal an entire chain from a neighbouring shard in O(1) (up to 8 attempts).
-    for step in 1..=8 {
+    // Steal an entire chain from another shard in O(1). The scan covers every
+    // peer (`1..SHARD_COUNT`): a bounded 8-peer window can strand free blocks
+    // when every nearby shard is empty while a far shard holds a chain, which
+    // surfaces as an unnecessary `new_page` (or a null fallback) on a
+    // non-empty heap.
+    //
+    // Worst-case cost: up to `SHARD_COUNT - 1 = 63` uncontended mutex
+    // acquisitions on this cold path (no chain found anywhere), each a single
+    // short critical section. The hot path (own shard non-empty) is unchanged.
+    for step in 1..SHARD_COUNT {
         let victim = (my + step) & (SHARD_COUNT - 1);
         if let Some((head, tail, stolen_len)) = take_chain(c, victim) {
             // Return the first block directly to caller; splice any remainder
@@ -422,5 +430,46 @@ mod tests {
         let after = crate::heap_stats();
         assert_eq!(after.live_bytes, before.live_bytes, "live_bytes leaked");
         assert_eq!(after.live_allocations, before.live_allocations);
+    }
+
+    /// A chain parked on a FAR shard (9 hops away, outside the old 8-peer
+    /// window) must still be stolen: the scan covers all peers.
+    #[test]
+    fn chain_on_far_shard_is_stolen() {
+        let _g = crate::stats::TEST_STATS_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let idx = 3usize; // 64 B class
+        let layout = Layout::from_size_align(class_size(idx), 16).unwrap();
+        // Cache the shard id: it is stable for this thread, but reading it once
+        // makes the intent explicit and keeps all victim math consistent.
+        let my = tid();
+        let far = (my + 9) % SHARD_COUNT;
+        // Deterministic setup: clear every shard of this class so the steal has
+        // exactly one possible source (the chain installed below). Stale
+        // leftover blocks are deliberately leaked; they contain no user data.
+        for shard in 0..SHARD_COUNT {
+            let mut s = lock(&shards()[idx][shard]);
+            s.head = 0;
+            s.tail = 0;
+            s.len = 0;
+        }
+        // SAFETY: private constructor for a class page; it returns block 0 and
+        // splices the rest onto `far`.
+        let page = unsafe { new_page(idx, far) }.expect("far-shard page allocation failed");
+        assert!(!page.is_null());
+        assert_ne!(lock(&shards()[idx][far]).head, 0, "far shard not populated");
+        // SAFETY: valid layout and class; must steal from `far`, not allocate.
+        let p = unsafe { super::alloc(layout, idx as u8) };
+        assert!(!p.is_null(), "alloc did not find the far chain");
+        // `new_page` returns `base + data_off`, not the page base, so compare
+        // masked page bases.
+        assert_eq!(
+            (p as usize) & !PAGE_MASK,
+            page as usize & !PAGE_MASK,
+            "alloc returned a block from a different page"
+        );
+        // SAFETY: `p` is live and matches the layout.
+        unsafe { super::dealloc(p, layout) };
     }
 }

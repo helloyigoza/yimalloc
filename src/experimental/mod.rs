@@ -1,4 +1,11 @@
 //! Feature-gated experimental allocators. Routing and precedence live in the crate root.
+//!
+//! Fork-safety contract: every module here (`x-freelist`'s `SHARDS`, `x-slab`'s
+//! `REMOTE`/`CURRENT`, `x-arena`'s `ARENA`/`FREE`, and `x-bitmap`'s
+//! `ABANDONED_LOCK`) uses `std::sync::Mutex` and is deliberately absent from
+//! `atfork_prepare`: a forked child must not allocate through these routes
+//! while another thread held one of those locks at `fork()` time. The classical
+//! and OS layers are the fork-safe paths.
 
 #![allow(dead_code)]
 

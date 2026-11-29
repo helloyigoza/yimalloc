@@ -29,8 +29,13 @@ struct SlabHdr {
     slot: u32,
     data_off: u32,
     nslots: u32,
+    // Monotonic "ever handed out" bitmap: `claim_from_slab` sets a bit, and
+    // `dealloc` deliberately does NOT clear it. Freed blocks are returned to
+    // the per-class `REMOTE` queue, which is the free list. Clearing the bit
+    // here would let both REMOTE and the bitmap hand out the same block
+    // (double allocation), so the bitmap is not a free map and must never be
+    // used as one.
     free_map: [AtomicU64; MAP_WORDS],
-    nfree: AtomicU32,
 }
 
 #[derive(Clone, Copy)]
@@ -148,7 +153,6 @@ fn claim_from_slab(base: usize, c: usize) -> Option<*mut u8> {
                 .compare_exchange_weak(word, word | mask, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                hdr.nfree.fetch_sub(1, Ordering::Relaxed);
                 return Some((base + data_off + idx * slot) as *mut u8);
             }
         }
@@ -179,6 +183,12 @@ fn new_slab(c: usize) -> Option<*mut u8> {
     // Lock `current()[c]` before reserving so concurrent callers don't each
     // carve a fresh slab and overwrite/strand each other's unused slots.
     let mut cur = lock(&current()[c]);
+    // Re-check under the lock: another thread may have installed a slab whose
+    // bitmap still has untouched slots. Returning one of those avoids burning
+    // a slab slot. If this returns None, the current slab has no HANDED-OUT
+    // bit left to set; every slot is either handed out or waiting in REMOTE
+    // (the free list), so replacing `cur.base` below cannot drop free slots:
+    // any freed slot is reachable through REMOTE, not through `free_map`.
     if let Some(p) = claim_from_slab(cur.base, c) {
         return Some(p);
     }
@@ -220,13 +230,13 @@ fn new_slab(c: usize) -> Option<*mut u8> {
                 data_off: data_off as u32,
                 nslots: nslots as u32,
                 free_map: map,
-                nfree: AtomicU32::new(nslots as u32),
             },
         );
     }
     let hdr = unsafe { &*(base as *const SlabHdr) };
     hdr.free_map[0].store(1, Ordering::Relaxed);
-    hdr.nfree.store((nslots - 1) as u32, Ordering::Relaxed);
+    // Block 0 (returned just below) is marked handed out; `free_map` is
+    // monotonic, so this is its permanent "ever handed out" state.
     cur.base = base;
     Some((base + data_off) as *mut u8)
 }
@@ -411,5 +421,74 @@ mod tests {
         assert!(!q.is_null(), "classical route broken after forwarded free");
         unsafe { std::ptr::write_bytes(q, 0x5A, 64) };
         unsafe { crate::classical::dealloc(q, layout) };
+    }
+
+    /// `free_map` is monotonic ("ever handed out") and REMOTE is the free
+    /// list, so a freed block must come back from REMOTE exactly once and the
+    /// bitmap must never hand out an already-handed-out slot.
+    #[test]
+    fn remote_reuse_is_exact_and_no_double_handout() {
+        let _g = crate::stats::TEST_STATS_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 64-byte class: 64 blocks fit comfortably in one slab.
+        let idx = crate::class::size_class(64).unwrap() as usize;
+        let layout = Layout::from_size_align(crate::class::class_size(idx), 16).unwrap();
+        // Empty the class queue first so the assertion below is about our 32.
+        {
+            let mut q = lock(&remote()[idx]);
+            q.head = 0;
+            q.len = 0;
+        }
+        let mut all = Vec::new();
+        for _ in 0..64 {
+            let p = unsafe { super::alloc(layout, idx as u8) };
+            assert!(!p.is_null());
+            all.push(p as usize);
+        }
+        assert_eq!(
+            all.iter().collect::<HashSet<_>>().len(),
+            64,
+            "duplicate handout"
+        );
+        // Free exactly the first 32: they go to REMOTE in LIFO order.
+        let freed: HashSet<usize> = all[..32].iter().copied().collect();
+        for &addr in &all[..32] {
+            unsafe { super::dealloc(addr as *mut u8, layout) };
+        }
+        assert_eq!(lock(&remote()[idx]).len, 32);
+        // The next 32 allocations must come from REMOTE, i.e. be exactly the
+        // freed addresses, with no duplicate and no overlap.
+        let mut reused = Vec::new();
+        for _ in 0..32 {
+            let p = unsafe { super::alloc(layout, idx as u8) };
+            assert!(!p.is_null());
+            reused.push(p as usize);
+        }
+        let reused_set: HashSet<usize> = reused.iter().copied().collect();
+        assert_eq!(reused_set.len(), 32, "REMOTE handed out a duplicate");
+        assert_eq!(
+            reused_set, freed,
+            "REMOTE reuse did not return freed blocks"
+        );
+        assert_eq!(lock(&remote()[idx]).len, 0);
+        // Free the 32 reused blocks plus the 32 never-freed ones, then verify
+        // 64 distinct handouts: no slot double-handed-out, bitmap and REMOTE
+        // never disagree.
+        for p in reused {
+            unsafe { super::dealloc(p as *mut u8, layout) };
+        }
+        for &addr in &all[32..] {
+            unsafe { super::dealloc(addr as *mut u8, layout) };
+        }
+        let mut again = HashSet::new();
+        for _ in 0..64 {
+            let p = unsafe { super::alloc(layout, idx as u8) };
+            assert!(!p.is_null(), "allocator exhausted after full free");
+            assert!(again.insert(p as usize), "block handed out twice: {p:?}");
+        }
+        for addr in again {
+            unsafe { super::dealloc(addr as *mut u8, layout) };
+        }
     }
 }
