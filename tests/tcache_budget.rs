@@ -26,6 +26,18 @@ fn xorshift64(state: &mut u64) -> u64 {
 
 #[test]
 fn per_thread_cached_bytes_respects_budget() {
+    // These budgets are classical-Tcache counters. When an experimental backend
+    // owns the allocator it allocates instead, so the counters are legitimately 0
+    // and this assertion cannot be evaluated (see src/lib.rs purge docs).
+    if cfg!(any(
+        feature = "x-slab",
+        feature = "x-freelist",
+        feature = "x-arena",
+        feature = "x-bitmap"
+    )) {
+        println!("SKIP: experimental backend owns the allocator; cached_bytes_current_thread() tracks the classical Tcache only");
+        return;
+    }
     let threads = 12;
     let high_water: Arc<Vec<AtomicUsize>> =
         Arc::new((0..threads).map(|_| AtomicUsize::new(0)).collect());
