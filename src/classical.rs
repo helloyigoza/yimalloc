@@ -1233,8 +1233,10 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
         }
     }
     let t = tcache();
-    // SAFETY: see `alloc_small`.
-    let bin = unsafe { (*t).bins.get_unchecked_mut(c) };
+    // SAFETY: see `alloc_small`. One `&mut Tcache` for both the bin update and
+    // the byte accounting: no second TLS load / alias on the free fast path.
+    let tc = unsafe { &mut *t };
+    let bin = tc.bins.get_unchecked_mut(c);
     // Debug-only best-effort double-free detection: without `hardening` the
     // second free silently corrupts the free list (`in_use` underflows and the
     // page can be reclaimed while still in use). Walking at most one cache's
@@ -1261,15 +1263,16 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
     bin.head = ptr as usize;
     let (next_space, underflow) = bin.space.overflowing_sub(1);
     bin.space = next_space;
-    let tc = unsafe { &mut *t };
     cache_add(tc, c, 1);
     stats::note_dealloc(size);
     if underflow {
         unsafe { flush_slow(t, c) };
-    }
-    // Slow-path-only budget enforcement: never on the fast hit path above.
-    if unsafe { (*t).cached_bytes } > TCACHE_BIN_BUDGET {
-        unsafe { flush_coldest(t, c) };
+        // Budget enforcement lives only on this already-cold branch: a full bin
+        // is the natural point to shed retained bytes, so the plain
+        // push-and-return path never loads `cached_bytes`.
+        if unsafe { (*t).cached_bytes } > TCACHE_BIN_BUDGET {
+            unsafe { flush_coldest(t, c) };
+        }
     }
 }
 
