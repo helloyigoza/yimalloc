@@ -1,0 +1,10 @@
+bench	variant	wall_s
+alloc_churn	glibc	69
+multithread	glibc	213
+procon	glibc	157
+mixed	glibc	143
+realloc	glibc	179
+latency	glibc	33
+rss	glibc	60
+large	glibc	2000
+micro	glibc	29

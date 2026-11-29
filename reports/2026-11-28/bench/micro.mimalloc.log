@@ -1,0 +1,61 @@
+### bench=micro variant=mimalloc
+### date_utc=2026-11-29T02:05:23Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.3 YIMALLOC_BENCH_OPS=20000 taskset -c 0-7 cargo bench --offline --bench micro
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/micro.rs (target/release/build/yimalloc/68afe76e97bfad90/out/micro-68afe76e97bfad90)
+# suite=micro alloc=classical stats_enabled=false iters=20000 rounds=3
+# method: non-inlined black-boxed alloc+dealloc pair (align=16 standard); A/B alternating
+BENCH|suite=micro|alloc=classical|size=16|align=16|metric=ns_per_op|value=5.242|round=1|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=16|align=16|metric=ns_per_op|value=7.303|round=1|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=16|align=16|metric=ns_per_op|value=5.194|round=2|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=16|align=16|metric=ns_per_op|value=9.371|round=2|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=16|align=16|metric=ns_per_op|value=5.175|round=3|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=16|align=16|metric=ns_per_op|value=7.144|round=3|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=16|align=16|metric=ns_per_op|value=5.194|stat=median|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=16|align=16|metric=ns_per_op|value=7.303|stat=median|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=64|align=16|metric=ns_per_op|value=5.254|round=1|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=64|align=16|metric=ns_per_op|value=7.810|round=1|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=64|align=16|metric=ns_per_op|value=4.292|round=2|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=64|align=16|metric=ns_per_op|value=8.723|round=2|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=64|align=16|metric=ns_per_op|value=4.314|round=3|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=64|align=16|metric=ns_per_op|value=7.251|round=3|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=64|align=16|metric=ns_per_op|value=4.314|stat=median|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=64|align=16|metric=ns_per_op|value=7.810|stat=median|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=1024|align=16|metric=ns_per_op|value=4.824|round=1|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=1024|align=16|metric=ns_per_op|value=15.097|round=1|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=1024|align=16|metric=ns_per_op|value=5.022|round=2|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=1024|align=16|metric=ns_per_op|value=8.311|round=2|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=1024|align=16|metric=ns_per_op|value=3.166|round=3|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=1024|align=16|metric=ns_per_op|value=6.261|round=3|impl=system|stats_enabled=false
+BENCH|suite=micro|alloc=classical|size=1024|align=16|metric=ns_per_op|value=4.824|stat=median|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro|alloc=system|size=1024|align=16|metric=ns_per_op|value=8.311|stat=median|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=64|align=64|metric=ns_per_op|value=4.843|round=1|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=64|align=64|metric=ns_per_op|value=7.932|round=1|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=64|align=64|metric=ns_per_op|value=3.173|round=2|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=64|align=64|metric=ns_per_op|value=7.045|round=2|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=64|align=64|metric=ns_per_op|value=4.516|round=3|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=64|align=64|metric=ns_per_op|value=7.767|round=3|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=64|align=64|metric=ns_per_op|value=4.516|stat=median|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=64|align=64|metric=ns_per_op|value=7.767|stat=median|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=1024|align=1024|metric=ns_per_op|value=3.142|round=1|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=1024|align=1024|metric=ns_per_op|value=10.087|round=1|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=1024|align=1024|metric=ns_per_op|value=4.068|round=2|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=1024|align=1024|metric=ns_per_op|value=9.136|round=2|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=1024|align=1024|metric=ns_per_op|value=3.149|round=3|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=1024|align=1024|metric=ns_per_op|value=14.016|round=3|impl=system|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=classical|size=1024|align=1024|metric=ns_per_op|value=3.149|stat=median|impl=yimalloc|stats_enabled=false
+BENCH|suite=micro_aligned|alloc=system|size=1024|align=1024|metric=ns_per_op|value=10.087|stat=median|impl=system|stats_enabled=false
+
+# standard align=16 ns/op per alloc+free pair (lower is better)
+size/align | yi_r1 | yi_r2 | yi_r3 | yi_med | sys_r1 | sys_r2 | sys_r3 | sys_med
+-----------+-------+-------+-------+--------+--------+--------+--------+--------
+16/16      | 5.242 | 5.194 | 5.175 | 5.194  | 7.303  | 9.371  | 7.144  | 7.303  
+64/16      | 5.254 | 4.292 | 4.314 | 4.314  | 7.810  | 8.723  | 7.251  | 7.810  
+1024/16    | 4.824 | 5.022 | 3.166 | 4.824  | 15.097 | 8.311  | 6.261  | 8.311  
+
+# over-aligned ns/op per alloc+free pair (System routes via posix_memalign)
+size/align | yi_r1 | yi_r2 | yi_r3 | yi_med | sys_r1 | sys_r2 | sys_r3 | sys_med
+-----------+-------+-------+-------+--------+--------+--------+--------+--------
+64/64      | 4.843 | 3.173 | 4.516 | 4.516  | 7.932  | 7.045  | 7.767  | 7.767  
+1024/1024  | 3.142 | 4.068 | 3.149 | 3.149  | 10.087 | 9.136  | 14.016 | 10.087 
+### exit=0

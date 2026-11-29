@@ -1,0 +1,28 @@
+--- variant=glibc
+calloc -> /usr/lib/x86_64-linux-gnu/libc.so.6
+free -> /usr/lib/x86_64-linux-gnu/libc.so.6
+malloc -> /usr/lib/x86_64-linux-gnu/libc.so.6
+realloc -> /usr/lib/x86_64-linux-gnu/libc.so.6
+  providers:
+/usr/lib/x86_64-linux-gnu/libc.so.6
+--- variant=yimalloc
+calloc -> /root/yimalloc/preload/target/release/libyimalloc_preload.so
+free -> /root/yimalloc/preload/target/release/libyimalloc_preload.so
+malloc -> /root/yimalloc/preload/target/release/libyimalloc_preload.so
+realloc -> /root/yimalloc/preload/target/release/libyimalloc_preload.so
+  providers:
+/root/yimalloc/preload/target/release/libyimalloc_preload.so
+--- variant=mimalloc
+calloc -> /usr/lib/x86_64-linux-gnu/libmimalloc.so.3
+free -> /usr/lib/x86_64-linux-gnu/libmimalloc.so.3
+malloc -> /usr/lib/x86_64-linux-gnu/libmimalloc.so.3
+realloc -> /usr/lib/x86_64-linux-gnu/libmimalloc.so.3
+  providers:
+/usr/lib/x86_64-linux-gnu/libmimalloc.so.3
+--- variant=jemalloc
+calloc -> /usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+free -> /usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+malloc -> /usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+realloc -> /usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+  providers:
+/usr/lib/x86_64-linux-gnu/libjemalloc.so.2

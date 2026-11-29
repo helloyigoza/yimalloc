@@ -1,0 +1,4 @@
+  ops=20000 wall_ms=63
+  ops=50000 wall_ms=120
+  ops=100000 wall_ms=177
+  ops=200000 wall_ms=298

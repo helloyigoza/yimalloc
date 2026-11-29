@@ -1,0 +1,88 @@
+### bench=alloc_churn variant=jemalloc rep=3 pin=0 ops=100000
+### date_utc=2026-11-29T02:23:40Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 YIMALLOC_BENCH_OPS=100000 taskset -c 0 timeout 120 cargo bench --offline --bench alloc_churn
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/alloc_churn.rs (target/release/build/yimalloc/15807dac42df0e6f/out/alloc_churn-15807dac42df0e6f)
+# suite=alloc_churn alloc=classical ops=100000 rounds=3 live_slots=256
+# method: 256 live slots cycled; A/B rounds interleaved; median of 3 rounds; warmup 10%
+BENCH|suite=alloc_churn|alloc=classical|size=16|align=16|round=1|impl=yimalloc|metric=ns_per_op|value=3.643
+BENCH|suite=alloc_churn|alloc=system|size=16|align=16|round=1|impl=system|metric=ns_per_op|value=6.992
+BENCH|suite=alloc_churn|alloc=classical|size=16|align=16|round=2|impl=yimalloc|metric=ns_per_op|value=3.910
+BENCH|suite=alloc_churn|alloc=system|size=16|align=16|round=2|impl=system|metric=ns_per_op|value=6.734
+BENCH|suite=alloc_churn|alloc=classical|size=16|align=16|round=3|impl=yimalloc|metric=ns_per_op|value=4.530
+BENCH|suite=alloc_churn|alloc=system|size=16|align=16|round=3|impl=system|metric=ns_per_op|value=6.476
+BENCH|suite=alloc_churn|alloc=classical|size=16|align=16|metric=ns_per_op|value=3.910|mops=255.758|stat=median
+BENCH|suite=alloc_churn|alloc=system|size=16|align=16|metric=ns_per_op|value=6.734|mops=148.492|stat=median
+BENCH|suite=alloc_churn|alloc=classical|size=32|align=16|round=1|impl=yimalloc|metric=ns_per_op|value=3.710
+BENCH|suite=alloc_churn|alloc=system|size=32|align=16|round=1|impl=system|metric=ns_per_op|value=6.782
+BENCH|suite=alloc_churn|alloc=classical|size=32|align=16|round=2|impl=yimalloc|metric=ns_per_op|value=3.781
+BENCH|suite=alloc_churn|alloc=system|size=32|align=16|round=2|impl=system|metric=ns_per_op|value=7.968
+BENCH|suite=alloc_churn|alloc=classical|size=32|align=16|round=3|impl=yimalloc|metric=ns_per_op|value=5.007
+BENCH|suite=alloc_churn|alloc=system|size=32|align=16|round=3|impl=system|metric=ns_per_op|value=7.204
+BENCH|suite=alloc_churn|alloc=classical|size=32|align=16|metric=ns_per_op|value=3.781|mops=264.498|stat=median
+BENCH|suite=alloc_churn|alloc=system|size=32|align=16|metric=ns_per_op|value=7.204|mops=138.814|stat=median
+BENCH|suite=alloc_churn|alloc=classical|size=64|align=16|round=1|impl=yimalloc|metric=ns_per_op|value=4.379
+BENCH|suite=alloc_churn|alloc=system|size=64|align=16|round=1|impl=system|metric=ns_per_op|value=8.634
+BENCH|suite=alloc_churn|alloc=classical|size=64|align=16|round=2|impl=yimalloc|metric=ns_per_op|value=4.304
+BENCH|suite=alloc_churn|alloc=system|size=64|align=16|round=2|impl=system|metric=ns_per_op|value=7.487
+BENCH|suite=alloc_churn|alloc=classical|size=64|align=16|round=3|impl=yimalloc|metric=ns_per_op|value=3.946
+BENCH|suite=alloc_churn|alloc=system|size=64|align=16|round=3|impl=system|metric=ns_per_op|value=7.307
+BENCH|suite=alloc_churn|alloc=classical|size=64|align=16|metric=ns_per_op|value=4.304|mops=232.329|stat=median
+BENCH|suite=alloc_churn|alloc=system|size=64|align=16|metric=ns_per_op|value=7.487|mops=133.562|stat=median
+BENCH|suite=alloc_churn|alloc=classical|size=128|align=16|round=1|impl=yimalloc|metric=ns_per_op|value=5.245
+BENCH|suite=alloc_churn|alloc=system|size=128|align=16|round=1|impl=system|metric=ns_per_op|value=7.036
+BENCH|suite=alloc_churn|alloc=classical|size=128|align=16|round=2|impl=yimalloc|metric=ns_per_op|value=3.768
+BENCH|suite=alloc_churn|alloc=system|size=128|align=16|round=2|impl=system|metric=ns_per_op|value=7.120
+BENCH|suite=alloc_churn|alloc=classical|size=128|align=16|round=3|impl=yimalloc|metric=ns_per_op|value=4.710
+BENCH|suite=alloc_churn|alloc=system|size=128|align=16|round=3|impl=system|metric=ns_per_op|value=7.991
+BENCH|suite=alloc_churn|alloc=classical|size=128|align=16|metric=ns_per_op|value=4.710|mops=212.316|stat=median
+BENCH|suite=alloc_churn|alloc=system|size=128|align=16|metric=ns_per_op|value=7.120|mops=140.450|stat=median
+BENCH|suite=alloc_churn|alloc=classical|size=256|align=16|round=1|impl=yimalloc|metric=ns_per_op|value=4.237
+BENCH|suite=alloc_churn|alloc=system|size=256|align=16|round=1|impl=system|metric=ns_per_op|value=7.290
+BENCH|suite=alloc_churn|alloc=classical|size=256|align=16|round=2|impl=yimalloc|metric=ns_per_op|value=4.668
+BENCH|suite=alloc_churn|alloc=system|size=256|align=16|round=2|impl=system|metric=ns_per_op|value=8.325
+BENCH|suite=alloc_churn|alloc=classical|size=256|align=16|round=3|impl=yimalloc|metric=ns_per_op|value=4.149
+BENCH|suite=alloc_churn|alloc=system|size=256|align=16|round=3|impl=system|metric=ns_per_op|value=7.107
+BENCH|suite=alloc_churn|alloc=classical|size=256|align=16|metric=ns_per_op|value=4.237|mops=236.019|stat=median
+BENCH|suite=alloc_churn|alloc=system|size=256|align=16|metric=ns_per_op|value=7.290|mops=137.165|stat=median
+BENCH|suite=alloc_churn|alloc=classical|size=512|align=16|round=1|impl=yimalloc|metric=ns_per_op|value=4.300
+BENCH|suite=alloc_churn|alloc=system|size=512|align=16|round=1|impl=system|metric=ns_per_op|value=7.632
+BENCH|suite=alloc_churn|alloc=classical|size=512|align=16|round=2|impl=yimalloc|metric=ns_per_op|value=4.163
+BENCH|suite=alloc_churn|alloc=system|size=512|align=16|round=2|impl=system|metric=ns_per_op|value=8.830
+BENCH|suite=alloc_churn|alloc=classical|size=512|align=16|round=3|impl=yimalloc|metric=ns_per_op|value=4.357
+BENCH|suite=alloc_churn|alloc=system|size=512|align=16|round=3|impl=system|metric=ns_per_op|value=7.731
+BENCH|suite=alloc_churn|alloc=classical|size=512|align=16|metric=ns_per_op|value=4.300|mops=232.545|stat=median
+BENCH|suite=alloc_churn|alloc=system|size=512|align=16|metric=ns_per_op|value=7.731|mops=129.350|stat=median
+BENCH|suite=alloc_churn|alloc=classical|size=1024|align=16|round=1|impl=yimalloc|metric=ns_per_op|value=4.973
+BENCH|suite=alloc_churn|alloc=system|size=1024|align=16|round=1|impl=system|metric=ns_per_op|value=8.953
+BENCH|suite=alloc_churn|alloc=classical|size=1024|align=16|round=2|impl=yimalloc|metric=ns_per_op|value=4.851
+BENCH|suite=alloc_churn|alloc=system|size=1024|align=16|round=2|impl=system|metric=ns_per_op|value=8.182
+BENCH|suite=alloc_churn|alloc=classical|size=1024|align=16|round=3|impl=yimalloc|metric=ns_per_op|value=4.231
+BENCH|suite=alloc_churn|alloc=system|size=1024|align=16|round=3|impl=system|metric=ns_per_op|value=9.038
+BENCH|suite=alloc_churn|alloc=classical|size=1024|align=16|metric=ns_per_op|value=4.851|mops=206.162|stat=median
+BENCH|suite=alloc_churn|alloc=system|size=1024|align=16|metric=ns_per_op|value=8.953|mops=111.698|stat=median
+
+# standard alignment (align = 16 B) ns/op (lower is better); ratio = yimalloc/system
+size | yi_r1 | sys_r1 | yi_r2 | sys_r2 | yi_r3 | sys_r3 | yi_med_ns | sys_med_ns | ratio
+-----+-------+--------+-------+--------+-------+--------+-----------+------------+------
+16   | 3.643 | 6.992  | 3.910 | 6.734  | 4.530 | 6.476  | 3.910     | 6.734      | 0.581
+32   | 3.710 | 6.782  | 3.781 | 7.968  | 5.007 | 7.204  | 3.781     | 7.204      | 0.525
+64   | 4.379 | 8.634  | 4.304 | 7.487  | 3.946 | 7.307  | 4.304     | 7.487      | 0.575
+128  | 5.245 | 7.036  | 3.768 | 7.120  | 4.710 | 7.991  | 4.710     | 7.120      | 0.662
+256  | 4.237 | 7.290  | 4.668 | 8.325  | 4.149 | 7.107  | 4.237     | 7.290      | 0.581
+512  | 4.300 | 7.632  | 4.163 | 8.830  | 4.357 | 7.731  | 4.300     | 7.731      | 0.556
+1024 | 4.973 | 8.953  | 4.851 | 8.182  | 4.231 | 9.038  | 4.851     | 8.953      | 0.542
+
+BENCH|suite=alloc_churn_aligned|alloc=classical|size=64|align=64|metric=ns_per_op|value=4.464|mops=224.002|stat=median
+BENCH|suite=alloc_churn_aligned|alloc=system|size=64|align=64|metric=ns_per_op|value=11.776|mops=84.921|stat=median
+BENCH|suite=alloc_churn_aligned|alloc=classical|size=256|align=256|metric=ns_per_op|value=4.425|mops=225.981|stat=median
+BENCH|suite=alloc_churn_aligned|alloc=system|size=256|align=256|metric=ns_per_op|value=12.598|mops=79.377|stat=median
+BENCH|suite=alloc_churn_aligned|alloc=classical|size=1024|align=1024|metric=ns_per_op|value=4.403|mops=227.136|stat=median
+BENCH|suite=alloc_churn_aligned|alloc=system|size=1024|align=1024|metric=ns_per_op|value=13.219|mops=75.651|stat=median
+# over-aligned churn (align = size, System routes via posix_memalign)
+size | align | yi_ns/op | yi_Mops/s | sys_ns/op | sys_Mops/s
+-----+-------+----------+-----------+-----------+-----------
+64   | 64    | 4.464    | 224.002   | 11.776    | 84.921    
+256  | 256   | 4.425    | 225.981   | 12.598    | 79.377    
+1024 | 1024  | 4.403    | 227.136   | 13.219    | 75.651    
+### exit=0

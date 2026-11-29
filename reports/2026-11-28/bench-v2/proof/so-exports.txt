@@ -1,0 +1,15 @@
+--- /root/yimalloc/preload/target/release/libyimalloc_preload.so
+0000000000052360 T calloc
+0000000000051ca0 T free
+0000000000052790 T malloc
+00000000000533e0 T realloc
+--- /usr/lib/x86_64-linux-gnu/libmimalloc.so.3
+000000000000c9e0 T calloc
+0000000000010cd0 T free
+000000000000c9c0 T malloc
+0000000000011120 T realloc
+--- /usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+0000000000026ea0 T calloc
+00000000000282c0 T free
+0000000000025360 T malloc
+000000000002c340 T realloc

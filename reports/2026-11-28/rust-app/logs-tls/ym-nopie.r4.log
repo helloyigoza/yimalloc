@@ -1,0 +1,15 @@
+### variant=ym-nopie rep=4 mode=single cmd=YVA_SCALE=7 taskset -c 0 yvapp single utc=2026-11-29T03:23:04Z
+allocator=yimalloc-current scale=7 mode=single nopie=true
+app=0 ns=956847669 ops=2625000 checksum=5964733080474577392
+app=1 ns=201938064 ops=1440000 checksum=1439395742
+app=2 ns=47922625 ops=420000 checksum=8662895285466084889
+app=3 ns=317920239 ops=1400000 checksum=9444948235808143928
+app=4 ns=134867245 ops=560000 checksum=12695964712598457984
+app=6 ns=69114661 ops=1404096 checksum=2884335921
+total_ns=1728610503
+### exit=0
+### variant=ym-nopie rep=4 mode=threads cmd=YVA_SCALE=7 taskset -c 0-7 yvapp threads utc=2026-11-29T03:23:05Z
+allocator=yimalloc-current scale=7 mode=threads nopie=true
+app=5 ns=9477316 ops=8000000 checksum=224043272249
+total_ns=9477316
+### exit=0

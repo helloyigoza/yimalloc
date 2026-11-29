@@ -1,0 +1,57 @@
+### bench=large variant=yimalloc rep=1 pin=0 ops=100000
+### date_utc=2026-11-29T02:25:11Z
+### cmd=LD_PRELOAD=/root/yimalloc/preload/target/release/libyimalloc_preload.so YIMALLOC_BENCH_OPS=100000 taskset -c 0 timeout 120 cargo bench --offline --bench large
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/large.rs (target/release/build/yimalloc/08427390b2cd6ce1/out/large-08427390b2cd6ce1)
+# suite=large alloc=classical ops=100000 rounds=3
+# method: touch first byte of every block; interleaved A/B rounds, median of 3
+BENCH|suite=large|alloc=classical|size=65536|round=1|metric=ns_per_op|value=9.884
+BENCH|suite=large|alloc=system|size=65536|round=1|metric=ns_per_op|value=28.838
+BENCH|suite=large|alloc=classical|size=65536|round=2|metric=ns_per_op|value=8.811
+BENCH|suite=large|alloc=system|size=65536|round=2|metric=ns_per_op|value=29.255
+BENCH|suite=large|alloc=classical|size=65536|round=3|metric=ns_per_op|value=8.885
+BENCH|suite=large|alloc=system|size=65536|round=3|metric=ns_per_op|value=29.759
+BENCH|suite=large|alloc=classical|size=65536|metric=ns_per_op|value=8.885|mops=112.547|stat=median
+BENCH|suite=large|alloc=system|size=65536|metric=ns_per_op|value=29.255|mops=34.183|stat=median
+BENCH|suite=large|alloc=classical|size=262144|round=1|metric=ns_per_op|value=11.760
+BENCH|suite=large|alloc=system|size=262144|round=1|metric=ns_per_op|value=31.904
+BENCH|suite=large|alloc=classical|size=262144|round=2|metric=ns_per_op|value=9.445
+BENCH|suite=large|alloc=system|size=262144|round=2|metric=ns_per_op|value=30.078
+BENCH|suite=large|alloc=classical|size=262144|round=3|metric=ns_per_op|value=9.241
+BENCH|suite=large|alloc=system|size=262144|round=3|metric=ns_per_op|value=30.491
+BENCH|suite=large|alloc=classical|size=262144|metric=ns_per_op|value=9.445|mops=105.877|stat=median
+BENCH|suite=large|alloc=system|size=262144|metric=ns_per_op|value=30.491|mops=32.797|stat=median
+BENCH|suite=large|alloc=classical|size=1048576|round=1|metric=ns_per_op|value=9.324
+BENCH|suite=large|alloc=system|size=1048576|round=1|metric=ns_per_op|value=30.524
+BENCH|suite=large|alloc=classical|size=1048576|round=2|metric=ns_per_op|value=9.320
+BENCH|suite=large|alloc=system|size=1048576|round=2|metric=ns_per_op|value=37.372
+BENCH|suite=large|alloc=classical|size=1048576|round=3|metric=ns_per_op|value=16.635
+BENCH|suite=large|alloc=system|size=1048576|round=3|metric=ns_per_op|value=32.538
+BENCH|suite=large|alloc=classical|size=1048576|metric=ns_per_op|value=9.324|mops=107.249|stat=median
+BENCH|suite=large|alloc=system|size=1048576|metric=ns_per_op|value=32.538|mops=30.733|stat=median
+BENCH|suite=large|alloc=classical|size=8388608|round=1|metric=ns_per_op|value=10005.051
+BENCH|suite=large|alloc=system|size=8388608|round=1|metric=ns_per_op|value=9804.368
+BENCH|suite=large|alloc=classical|size=8388608|round=2|metric=ns_per_op|value=9885.855
+BENCH|suite=large|alloc=system|size=8388608|round=2|metric=ns_per_op|value=9425.114
+BENCH|suite=large|alloc=classical|size=8388608|round=3|metric=ns_per_op|value=9392.024
+BENCH|suite=large|alloc=system|size=8388608|round=3|metric=ns_per_op|value=9967.156
+BENCH|suite=large|alloc=classical|size=8388608|metric=ns_per_op|value=9885.855|mops=0.101|stat=median
+BENCH|suite=large|alloc=system|size=8388608|metric=ns_per_op|value=9804.368|mops=0.102|stat=median
+BENCH|suite=large|alloc=classical|pattern=mixed_live_32|round=1|metric=ns_per_op|value=3206.682
+BENCH|suite=large|alloc=system|pattern=mixed_live_32|round=1|metric=ns_per_op|value=3403.936
+BENCH|suite=large|alloc=classical|pattern=mixed_live_32|round=2|metric=ns_per_op|value=3255.800
+BENCH|suite=large|alloc=system|pattern=mixed_live_32|round=2|metric=ns_per_op|value=3553.258
+BENCH|suite=large|alloc=classical|pattern=mixed_live_32|round=3|metric=ns_per_op|value=3224.464
+BENCH|suite=large|alloc=system|pattern=mixed_live_32|round=3|metric=ns_per_op|value=3138.571
+BENCH|suite=large|alloc=classical|pattern=mixed_live_32|metric=ns_per_op|value=3224.464|mops=0.310|stat=median
+BENCH|suite=large|alloc=system|pattern=mixed_live_32|metric=ns_per_op|value=3403.936|mops=0.294|stat=median
+
+# ns/op (lower is better); ratio = yimalloc/system
+size_B        | yi_ns/op | ratio | sys_ns/op
+--------------+----------+-------+----------
+65536         | 8.885    | 0.304 | 29.255   
+262144        | 9.445    | 0.310 | 30.491   
+1048576       | 9.324    | 0.287 | 32.538   
+8388608       | 9885.855 | 1.008 | 9804.368 
+mixed_live_32 | 3224.464 | 0.947 | 3403.936 
+### exit=0

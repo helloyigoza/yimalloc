@@ -1,0 +1,141 @@
+bench	variant	alloc_route	metric	value	unit	runs	source_log	status
+alloc_churn	glibc	system	ns_per_op size=16	10.005	ns	3	alloc_churn.glibc.log	VALID
+alloc_churn	glibc	yimalloc-classical	ns_per_op size=16	6.044	ns	3	alloc_churn.glibc.log	VALID
+alloc_churn	glibc	system	ns_per_op size=64	10.835	ns	3	alloc_churn.glibc.log	VALID
+alloc_churn	glibc	yimalloc-classical	ns_per_op size=64	6.260	ns	3	alloc_churn.glibc.log	VALID
+alloc_churn	glibc	system	ns_per_op size=256	11.662	ns	3	alloc_churn.glibc.log	VALID
+alloc_churn	glibc	yimalloc-classical	ns_per_op size=256	6.857	ns	3	alloc_churn.glibc.log	VALID
+alloc_churn	glibc	system	ns_per_op size=1024	10.961	ns	3	alloc_churn.glibc.log	VALID
+alloc_churn	glibc	yimalloc-classical	ns_per_op size=1024	6.201	ns	3	alloc_churn.glibc.log	VALID
+large	glibc	system	ns_per_op size=65536	12.779	ns	3	large.glibc.log	VALID
+large	glibc	yimalloc-classical	ns_per_op size=65536	8.621	ns	3	large.glibc.log	VALID
+micro	glibc	system	ns_per_op size=16	5.056	ns	3	micro.glibc.log	VALID
+micro	glibc	yimalloc-classical	ns_per_op size=16	4.852	ns	3	micro.glibc.log	VALID
+mixed	glibc	system	ns_per_op mode=short	5.636	ns	3	mixed.glibc.log	VALID
+mixed	glibc	yimalloc-classical	ns_per_op mode=short	12.680	ns	3	mixed.glibc.log	VALID
+mixed	glibc	system	ns_per_op mode=long	57.581	ns	3	mixed.glibc.log	VALID
+mixed	glibc	yimalloc-classical	ns_per_op mode=long	44.826	ns	3	mixed.glibc.log	VALID
+multithread	glibc	system	ops_per_s threads=1 scratch	40150443.713	ops/s	3	multithread.glibc.log	VALID
+multithread	glibc	yimalloc-classical	ops_per_s threads=1 scratch	208975531.741	ops/s	3	multithread.glibc.log	VALID
+multithread	glibc	system	ops_per_s threads=4 scratch	117973317.938	ops/s	3	multithread.glibc.log	VALID
+multithread	glibc	yimalloc-classical	ops_per_s threads=4 scratch	412177925.618	ops/s	3	multithread.glibc.log	VALID
+multithread	glibc	system	ops_per_s threads=8 scratch	153229130.342	ops/s	3	multithread.glibc.log	VALID
+multithread	glibc	yimalloc-classical	ops_per_s threads=8 scratch	395634910.577	ops/s	3	multithread.glibc.log	VALID
+realloc	glibc	system	ns_per_op pattern=grow_shrink	0.001	ns	3	realloc.glibc.log	INVALID_SUB_NS
+realloc	glibc	yimalloc-classical	ns_per_op pattern=grow_shrink	1116.868	ns	3	realloc.glibc.log	VALID
+realloc	glibc	system	ns_per_op pattern=fragmented_rotate	233.991	ns	3	realloc.glibc.log	VALID
+realloc	glibc	yimalloc-classical	ns_per_op pattern=fragmented_rotate	212.898	ns	3	realloc.glibc.log	VALID
+procon	glibc	system	mops scenario=procon threads=8	13.233	Mops/s	3	procon.glibc.log	VALID
+procon	glibc	yimalloc-classical	mops scenario=procon threads=8	87.074	Mops/s	3	procon.glibc.log	VALID
+procon	glibc	system	mops scenario=larson threads=8	58.009	Mops/s	3	procon.glibc.log	VALID
+procon	glibc	yimalloc-classical	mops scenario=larson threads=8	63.162	Mops/s	3	procon.glibc.log	VALID
+latency	glibc	system	p50 hot size=64	30	ns	1	latency.glibc.log	VALID_SINGLE_SAMPLE
+latency	glibc	yimalloc-classical	p50 hot size=64	20	ns	1	latency.glibc.log	VALID_SINGLE_SAMPLE
+latency	glibc	system	p99 hot size=64	40	ns	1	latency.glibc.log	VALID_SINGLE_SAMPLE
+latency	glibc	yimalloc-classical	p99 hot size=64	30	ns	1	latency.glibc.log	VALID_SINGLE_SAMPLE
+rss	glibc	yimalloc-classical	rss_bytes after free_all (1 thread)	49803264	bytes	1	rss.glibc.log	VALID_SINGLE_SAMPLE
+alloc_churn	yimalloc-preload	system	ns_per_op size=16	13.904	ns	3	alloc_churn.yimalloc-preload.log	VALID
+alloc_churn	yimalloc-preload	yimalloc-classical	ns_per_op size=16	5.578	ns	3	alloc_churn.yimalloc-preload.log	VALID
+alloc_churn	yimalloc-preload	system	ns_per_op size=64	11.408	ns	3	alloc_churn.yimalloc-preload.log	VALID
+alloc_churn	yimalloc-preload	yimalloc-classical	ns_per_op size=64	3.875	ns	3	alloc_churn.yimalloc-preload.log	VALID
+alloc_churn	yimalloc-preload	system	ns_per_op size=256	13.149	ns	3	alloc_churn.yimalloc-preload.log	VALID
+alloc_churn	yimalloc-preload	yimalloc-classical	ns_per_op size=256	6.617	ns	3	alloc_churn.yimalloc-preload.log	VALID
+alloc_churn	yimalloc-preload	system	ns_per_op size=1024	9.843	ns	3	alloc_churn.yimalloc-preload.log	VALID
+alloc_churn	yimalloc-preload	yimalloc-classical	ns_per_op size=1024	4.294	ns	3	alloc_churn.yimalloc-preload.log	VALID
+large	yimalloc-preload	system	ns_per_op size=65536	34.513	ns	3	large.yimalloc-preload.log	VALID
+large	yimalloc-preload	yimalloc-classical	ns_per_op size=65536	12.851	ns	3	large.yimalloc-preload.log	VALID
+micro	yimalloc-preload	system	ns_per_op size=16	8.511	ns	3	micro.yimalloc-preload.log	VALID
+micro	yimalloc-preload	yimalloc-classical	ns_per_op size=16	3.637	ns	3	micro.yimalloc-preload.log	VALID
+mixed	yimalloc-preload	system	ns_per_op mode=short	6.526	ns	3	mixed.yimalloc-preload.log	VALID
+mixed	yimalloc-preload	yimalloc-classical	ns_per_op mode=short	12.265	ns	3	mixed.yimalloc-preload.log	VALID
+mixed	yimalloc-preload	system	ns_per_op mode=long	45.810	ns	3	mixed.yimalloc-preload.log	VALID
+mixed	yimalloc-preload	yimalloc-classical	ns_per_op mode=long	36.997	ns	3	mixed.yimalloc-preload.log	VALID
+multithread	yimalloc-preload	system	ops_per_s threads=1 scratch	93092913.127	ops/s	3	multithread.yimalloc-preload.log	VALID
+multithread	yimalloc-preload	yimalloc-classical	ops_per_s threads=1 scratch	132991323.979	ops/s	3	multithread.yimalloc-preload.log	VALID
+multithread	yimalloc-preload	system	ops_per_s threads=4 scratch	251049947.760	ops/s	3	multithread.yimalloc-preload.log	VALID
+multithread	yimalloc-preload	yimalloc-classical	ops_per_s threads=4 scratch	563334411.591	ops/s	3	multithread.yimalloc-preload.log	VALID
+multithread	yimalloc-preload	system	ops_per_s threads=8 scratch	327217351.314	ops/s	3	multithread.yimalloc-preload.log	VALID
+multithread	yimalloc-preload	yimalloc-classical	ops_per_s threads=8 scratch	437411983.653	ops/s	3	multithread.yimalloc-preload.log	VALID
+realloc	yimalloc-preload	system	ns_per_op pattern=grow_shrink	0.001	ns	3	realloc.yimalloc-preload.log	INVALID_SUB_NS
+realloc	yimalloc-preload	yimalloc-classical	ns_per_op pattern=grow_shrink	1097.197	ns	3	realloc.yimalloc-preload.log	VALID
+realloc	yimalloc-preload	system	ns_per_op pattern=fragmented_rotate	176.690	ns	3	realloc.yimalloc-preload.log	VALID
+realloc	yimalloc-preload	yimalloc-classical	ns_per_op pattern=fragmented_rotate	220.414	ns	3	realloc.yimalloc-preload.log	VALID
+procon	yimalloc-preload	system	mops scenario=procon threads=8	108.426	Mops/s	3	procon.yimalloc-preload.log	VALID
+procon	yimalloc-preload	yimalloc-classical	mops scenario=procon threads=8	17.527	Mops/s	3	procon.yimalloc-preload.log	VALID
+procon	yimalloc-preload	system	mops scenario=larson threads=8	70.871	Mops/s	3	procon.yimalloc-preload.log	VALID
+procon	yimalloc-preload	yimalloc-classical	mops scenario=larson threads=8	65.359	Mops/s	3	procon.yimalloc-preload.log	VALID
+latency	yimalloc-preload	system	p50 hot size=64	30	ns	1	latency.yimalloc-preload.log	VALID_SINGLE_SAMPLE
+latency	yimalloc-preload	yimalloc-classical	p50 hot size=64	20	ns	1	latency.yimalloc-preload.log	VALID_SINGLE_SAMPLE
+latency	yimalloc-preload	system	p99 hot size=64	40	ns	1	latency.yimalloc-preload.log	VALID_SINGLE_SAMPLE
+latency	yimalloc-preload	yimalloc-classical	p99 hot size=64	30	ns	1	latency.yimalloc-preload.log	VALID_SINGLE_SAMPLE
+rss	yimalloc-preload	yimalloc-classical	rss_bytes after free_all (1 thread)	50356224	bytes	1	rss.yimalloc-preload.log	VALID_SINGLE_SAMPLE
+alloc_churn	mimalloc	system	ns_per_op size=16	5.189	ns	3	alloc_churn.mimalloc.log	VALID
+alloc_churn	mimalloc	yimalloc-classical	ns_per_op size=16	3.649	ns	3	alloc_churn.mimalloc.log	VALID
+alloc_churn	mimalloc	system	ns_per_op size=64	5.431	ns	3	alloc_churn.mimalloc.log	VALID
+alloc_churn	mimalloc	yimalloc-classical	ns_per_op size=64	3.584	ns	3	alloc_churn.mimalloc.log	VALID
+alloc_churn	mimalloc	system	ns_per_op size=256	6.521	ns	3	alloc_churn.mimalloc.log	VALID
+alloc_churn	mimalloc	yimalloc-classical	ns_per_op size=256	3.859	ns	3	alloc_churn.mimalloc.log	VALID
+alloc_churn	mimalloc	system	ns_per_op size=1024	7.807	ns	3	alloc_churn.mimalloc.log	VALID
+alloc_churn	mimalloc	yimalloc-classical	ns_per_op size=1024	4.041	ns	3	alloc_churn.mimalloc.log	VALID
+large	mimalloc	system	ns_per_op size=65536	20.539	ns	3	large.mimalloc.log	VALID
+large	mimalloc	yimalloc-classical	ns_per_op size=65536	15.312	ns	3	large.mimalloc.log	VALID
+micro	mimalloc	system	ns_per_op size=16	7.303	ns	3	micro.mimalloc.log	VALID
+micro	mimalloc	yimalloc-classical	ns_per_op size=16	5.242	ns	3	micro.mimalloc.log	VALID
+mixed	mimalloc	system	ns_per_op mode=short	6.122	ns	3	mixed.mimalloc.log	VALID
+mixed	mimalloc	yimalloc-classical	ns_per_op mode=short	16.106	ns	3	mixed.mimalloc.log	VALID
+mixed	mimalloc	system	ns_per_op mode=long	45.039	ns	3	mixed.mimalloc.log	VALID
+mixed	mimalloc	yimalloc-classical	ns_per_op mode=long	47.949	ns	3	mixed.mimalloc.log	VALID
+multithread	mimalloc	system	ops_per_s threads=1 scratch	154233535.841	ops/s	3	multithread.mimalloc.log	VALID
+multithread	mimalloc	yimalloc-classical	ops_per_s threads=1 scratch	208099323.206	ops/s	3	multithread.mimalloc.log	VALID
+multithread	mimalloc	system	ops_per_s threads=4 scratch	294157593.552	ops/s	3	multithread.mimalloc.log	VALID
+multithread	mimalloc	yimalloc-classical	ops_per_s threads=4 scratch	430446995.665	ops/s	3	multithread.mimalloc.log	VALID
+multithread	mimalloc	system	ops_per_s threads=8 scratch	426054142.827	ops/s	3	multithread.mimalloc.log	VALID
+multithread	mimalloc	yimalloc-classical	ops_per_s threads=8 scratch	625325792.295	ops/s	3	multithread.mimalloc.log	VALID
+realloc	mimalloc	system	ns_per_op pattern=grow_shrink	0.002	ns	3	realloc.mimalloc.log	INVALID_SUB_NS
+realloc	mimalloc	yimalloc-classical	ns_per_op pattern=grow_shrink	1151.010	ns	3	realloc.mimalloc.log	VALID
+realloc	mimalloc	system	ns_per_op pattern=fragmented_rotate	175.362	ns	3	realloc.mimalloc.log	VALID
+realloc	mimalloc	yimalloc-classical	ns_per_op pattern=fragmented_rotate	227.587	ns	3	realloc.mimalloc.log	VALID
+procon	mimalloc	system	mops scenario=procon threads=8	64.524	Mops/s	3	procon.mimalloc.log	VALID
+procon	mimalloc	yimalloc-classical	mops scenario=procon threads=8	124.876	Mops/s	3	procon.mimalloc.log	VALID
+procon	mimalloc	system	mops scenario=larson threads=8	41.685	Mops/s	3	procon.mimalloc.log	VALID
+procon	mimalloc	yimalloc-classical	mops scenario=larson threads=8	72.769	Mops/s	3	procon.mimalloc.log	VALID
+latency	mimalloc	system	p50 hot size=64	30	ns	1	latency.mimalloc.log	VALID_SINGLE_SAMPLE
+latency	mimalloc	yimalloc-classical	p50 hot size=64	20	ns	1	latency.mimalloc.log	VALID_SINGLE_SAMPLE
+latency	mimalloc	system	p99 hot size=64	50	ns	1	latency.mimalloc.log	VALID_SINGLE_SAMPLE
+latency	mimalloc	yimalloc-classical	p99 hot size=64	30	ns	1	latency.mimalloc.log	VALID_SINGLE_SAMPLE
+rss	mimalloc	yimalloc-classical	rss_bytes after free_all (1 thread)	50286592	bytes	1	rss.mimalloc.log	VALID_SINGLE_SAMPLE
+alloc_churn	jemalloc	system	ns_per_op size=16	6.976	ns	3	alloc_churn.jemalloc.log	VALID
+alloc_churn	jemalloc	yimalloc-classical	ns_per_op size=16	3.689	ns	3	alloc_churn.jemalloc.log	VALID
+alloc_churn	jemalloc	system	ns_per_op size=64	11.562	ns	3	alloc_churn.jemalloc.log	VALID
+alloc_churn	jemalloc	yimalloc-classical	ns_per_op size=64	6.442	ns	3	alloc_churn.jemalloc.log	VALID
+alloc_churn	jemalloc	system	ns_per_op size=256	12.001	ns	3	alloc_churn.jemalloc.log	VALID
+alloc_churn	jemalloc	yimalloc-classical	ns_per_op size=256	5.533	ns	3	alloc_churn.jemalloc.log	VALID
+alloc_churn	jemalloc	system	ns_per_op size=1024	8.258	ns	3	alloc_churn.jemalloc.log	VALID
+alloc_churn	jemalloc	yimalloc-classical	ns_per_op size=1024	3.901	ns	3	alloc_churn.jemalloc.log	VALID
+large	jemalloc	system	ns_per_op size=65536	140.643	ns	3	large.jemalloc.log	VALID
+large	jemalloc	yimalloc-classical	ns_per_op size=65536	12.719	ns	3	large.jemalloc.log	VALID
+micro	jemalloc	system	ns_per_op size=16	8.782	ns	3	micro.jemalloc.log	VALID
+micro	jemalloc	yimalloc-classical	ns_per_op size=16	4.897	ns	3	micro.jemalloc.log	VALID
+mixed	jemalloc	system	ns_per_op mode=short	5.420	ns	3	mixed.jemalloc.log	VALID
+mixed	jemalloc	yimalloc-classical	ns_per_op mode=short	16.337	ns	3	mixed.jemalloc.log	VALID
+mixed	jemalloc	system	ns_per_op mode=long	35.263	ns	3	mixed.jemalloc.log	VALID
+mixed	jemalloc	yimalloc-classical	ns_per_op mode=long	33.969	ns	3	mixed.jemalloc.log	VALID
+multithread	jemalloc	system	ops_per_s threads=1 scratch	143089343.645	ops/s	3	multithread.jemalloc.log	VALID
+multithread	jemalloc	yimalloc-classical	ops_per_s threads=1 scratch	224826699.014	ops/s	3	multithread.jemalloc.log	VALID
+multithread	jemalloc	system	ops_per_s threads=4 scratch	366282651.738	ops/s	3	multithread.jemalloc.log	VALID
+multithread	jemalloc	yimalloc-classical	ops_per_s threads=4 scratch	796243720.250	ops/s	3	multithread.jemalloc.log	VALID
+multithread	jemalloc	system	ops_per_s threads=8 scratch	423729655.183	ops/s	3	multithread.jemalloc.log	VALID
+multithread	jemalloc	yimalloc-classical	ops_per_s threads=8 scratch	537339648.194	ops/s	3	multithread.jemalloc.log	VALID
+realloc	jemalloc	system	ns_per_op pattern=grow_shrink	0.001	ns	3	realloc.jemalloc.log	INVALID_SUB_NS
+realloc	jemalloc	yimalloc-classical	ns_per_op pattern=grow_shrink	1045.169	ns	3	realloc.jemalloc.log	VALID
+realloc	jemalloc	system	ns_per_op pattern=fragmented_rotate	245.651	ns	3	realloc.jemalloc.log	VALID
+realloc	jemalloc	yimalloc-classical	ns_per_op pattern=fragmented_rotate	219.624	ns	3	realloc.jemalloc.log	VALID
+procon	jemalloc	system	mops scenario=procon threads=8	63.452	Mops/s	3	procon.jemalloc.log	VALID
+procon	jemalloc	yimalloc-classical	mops scenario=procon threads=8	99.858	Mops/s	3	procon.jemalloc.log	VALID
+procon	jemalloc	system	mops scenario=larson threads=8	45.852	Mops/s	3	procon.jemalloc.log	VALID
+procon	jemalloc	yimalloc-classical	mops scenario=larson threads=8	68.140	Mops/s	3	procon.jemalloc.log	VALID
+latency	jemalloc	system	p50 hot size=64	30	ns	1	latency.jemalloc.log	VALID_SINGLE_SAMPLE
+latency	jemalloc	yimalloc-classical	p50 hot size=64	20	ns	1	latency.jemalloc.log	VALID_SINGLE_SAMPLE
+latency	jemalloc	system	p99 hot size=64	40	ns	1	latency.jemalloc.log	VALID_SINGLE_SAMPLE
+latency	jemalloc	yimalloc-classical	p99 hot size=64	30	ns	1	latency.jemalloc.log	VALID_SINGLE_SAMPLE
+rss	jemalloc	yimalloc-classical	rss_bytes after free_all (1 thread)	52613120	bytes	1	rss.jemalloc.log	VALID_SINGLE_SAMPLE

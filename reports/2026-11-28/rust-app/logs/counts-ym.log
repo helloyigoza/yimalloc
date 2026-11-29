@@ -1,0 +1,24 @@
+### cmd=YVA_SCALE=7 taskset -c 0 yvapp single (features ym,count) utc=2026-11-29T03:21:09Z
+allocator=yimalloc-current(counting) scale=7 mode=single nopie=false
+app=0 ns=997022439 ops=2625000 checksum=5964733080474577392
+counts app=0 allocs=2625011 reallocs=2625000 deallocs=2625011 bytes=201344624
+app=1 ns=194918024 ops=1440000 checksum=1439395742
+counts app=1 allocs=1440001 reallocs=0 deallocs=1440001 bytes=1481498752
+app=2 ns=59767777 ops=420000 checksum=8662895285466084889
+counts app=2 allocs=1050002 reallocs=0 deallocs=1050002 bytes=31906004
+app=3 ns=319719556 ops=1400000 checksum=9444948235808143928
+counts app=3 allocs=797817 reallocs=700000 deallocs=797817 bytes=45498064
+app=4 ns=161005476 ops=560000 checksum=12695964712598457984
+counts app=4 allocs=560001 reallocs=560139 deallocs=560001 bytes=25761134
+app=6 ns=66509782 ops=1404096 checksum=2884335921
+counts app=6 allocs=1404097 reallocs=0 deallocs=1404097 bytes=2887026233
+total_ns=1798943054
+counts allocs=7876936 reallocs=3885139 deallocs=7876932 bytes=4673036475
+### exit=0
+### cmd=YVA_SCALE=7 taskset -c 0-7 yvapp threads (features ym,count) utc=2026-11-29T03:21:10Z
+allocator=yimalloc-current(counting) scale=7 mode=threads nopie=false
+app=5 ns=39098905 ops=8000000 checksum=224043272249
+counts app=5 allocs=1600345 reallocs=0 deallocs=1600345 bytes=524644576
+total_ns=39098905
+counts allocs=1600352 reallocs=0 deallocs=1600348 bytes=524646241
+### exit=0

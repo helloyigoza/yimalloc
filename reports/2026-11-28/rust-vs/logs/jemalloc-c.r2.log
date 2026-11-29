@@ -1,0 +1,11 @@
+### variant=jemalloc-c rep=2 ops=200000
+### date_utc=2026-11-29T02:54:58Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 YVB_OPS=200000 taskset -c 0-7 timeout 120 /tmp/yvbench-sys
+allocator=system route=rust ops_env=200000
+bench=churn_fixed metric=ns_per_op value=6.9653 unit=ns/op ops=15945 checksum=2630925 route=rust
+bench=churn_mixed metric=ns_per_op value=15.3175 unit=ns/op ops=200000 checksum=18023040 route=rust
+bench=realloc_ladder metric=ns_per_op value=996.1656 unit=ns/op ops=50000 checksum=3400000 route=rust
+bench=large_objects metric=ns_per_op value=0.1808 unit=ns/op ops=2600 checksum=10130664 route=rust
+bench=live_set metric=ns_per_op value=18.3206 unit=ns/op ops=100000 checksum=416384 route=rust
+bench=mt_churn_8t metric=ns_per_op value=23721.2692 unit=ns/op ops=200000 checksum=1800000 route=rust
+### exit=0

@@ -1,0 +1,43 @@
+### bench=procon variant=yimalloc rep=4 pin=0-7 ops=100000
+### date_utc=2026-11-29T02:24:27Z
+### cmd=LD_PRELOAD=/root/yimalloc/preload/target/release/libyimalloc_preload.so YIMALLOC_BENCH_OPS=100000 taskset -c 0-7 timeout 120 cargo bench --offline --bench procon
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/procon.rs (target/release/build/yimalloc/7615981d1d8d0939/out/procon-7615981d1d8d0939)
+# suite=procon alloc=classical total_ops=100000 pairs=4 workers=8 warmup=1 rounds=3
+# method: lock-free SPSC rings for procon (100% cross-thread free), atomic slot table for larson, geometric grow for vec_grow;
+#         1 discarded warmup round(s) + 3 measured rounds per scenario; median is the headline; every round printed
+# ops: YIMALLOC_BENCH_OPS overrides the 200000 default identically for yimalloc and System; achieved_ops/target_ops printed per row
+BENCH|suite=procon|alloc=classical|scenario=procon|threads=8|round=1|target_ops=100000|achieved_ops=99968|elapsed_ns=4570792|mops=21.871|median_mops=41.742
+BENCH|suite=procon|alloc=classical|scenario=procon|threads=8|round=2|target_ops=100000|achieved_ops=99968|elapsed_ns=2394927|mops=41.742|median_mops=41.742
+BENCH|suite=procon|alloc=classical|scenario=procon|threads=8|round=3|target_ops=100000|achieved_ops=99968|elapsed_ns=1124643|mops=88.889|median_mops=41.742
+BENCH|suite=procon|alloc=classical|scenario=procon|threads=8|target_ops=100000|achieved_ops=99968|elapsed_ns=2394927|mops=41.742|median_mops=41.742|stat=median
+BENCH|suite=procon|alloc=classical|scenario=larson|threads=8|round=1|target_ops=100000|achieved_ops=100000|elapsed_ns=848320|mops=117.880|median_mops=113.340
+BENCH|suite=procon|alloc=classical|scenario=larson|threads=8|round=2|target_ops=100000|achieved_ops=100000|elapsed_ns=882300|mops=113.340|median_mops=113.340
+BENCH|suite=procon|alloc=classical|scenario=larson|threads=8|round=3|target_ops=100000|achieved_ops=100000|elapsed_ns=984121|mops=101.614|median_mops=113.340
+BENCH|suite=procon|alloc=classical|scenario=larson|threads=8|target_ops=100000|achieved_ops=100000|elapsed_ns=882300|mops=113.340|median_mops=113.340|stat=median
+BENCH|suite=procon|alloc=classical|scenario=vec_grow|threads=8|round=1|target_ops=25000|achieved_ops=250000|elapsed_ns=2171065|mops=115.151|median_mops=152.330
+BENCH|suite=procon|alloc=classical|scenario=vec_grow|threads=8|round=2|target_ops=25000|achieved_ops=250000|elapsed_ns=1641178|mops=152.330|median_mops=152.330
+BENCH|suite=procon|alloc=classical|scenario=vec_grow|threads=8|round=3|target_ops=25000|achieved_ops=250000|elapsed_ns=1627169|mops=153.641|median_mops=152.330
+BENCH|suite=procon|alloc=classical|scenario=vec_grow|threads=8|target_ops=25000|achieved_ops=250000|elapsed_ns=1641178|mops=152.330|median_mops=152.330|stat=median
+BENCH|suite=procon|alloc=system|scenario=procon|threads=8|round=1|target_ops=100000|achieved_ops=99968|elapsed_ns=815599|mops=122.570|median_mops=65.692
+BENCH|suite=procon|alloc=system|scenario=procon|threads=8|round=2|target_ops=100000|achieved_ops=99968|elapsed_ns=1521768|mops=65.692|median_mops=65.692
+BENCH|suite=procon|alloc=system|scenario=procon|threads=8|round=3|target_ops=100000|achieved_ops=99968|elapsed_ns=1712190|mops=58.386|median_mops=65.692
+BENCH|suite=procon|alloc=system|scenario=procon|threads=8|target_ops=100000|achieved_ops=99968|elapsed_ns=1521768|mops=65.692|median_mops=65.692|stat=median
+BENCH|suite=procon|alloc=system|scenario=larson|threads=8|round=1|target_ops=100000|achieved_ops=100000|elapsed_ns=987411|mops=101.275|median_mops=90.230
+BENCH|suite=procon|alloc=system|scenario=larson|threads=8|round=2|target_ops=100000|achieved_ops=100000|elapsed_ns=1108273|mops=90.230|median_mops=90.230
+BENCH|suite=procon|alloc=system|scenario=larson|threads=8|round=3|target_ops=100000|achieved_ops=100000|elapsed_ns=1204874|mops=82.996|median_mops=90.230
+BENCH|suite=procon|alloc=system|scenario=larson|threads=8|target_ops=100000|achieved_ops=100000|elapsed_ns=1108273|mops=90.230|median_mops=90.230|stat=median
+BENCH|suite=procon|alloc=system|scenario=vec_grow|threads=8|round=1|target_ops=25000|achieved_ops=250000|elapsed_ns=1397116|mops=178.940|median_mops=178.940
+BENCH|suite=procon|alloc=system|scenario=vec_grow|threads=8|round=2|target_ops=25000|achieved_ops=250000|elapsed_ns=1418156|mops=176.285|median_mops=178.940
+BENCH|suite=procon|alloc=system|scenario=vec_grow|threads=8|round=3|target_ops=25000|achieved_ops=250000|elapsed_ns=1129683|mops=221.301|median_mops=178.940
+BENCH|suite=procon|alloc=system|scenario=vec_grow|threads=8|target_ops=25000|achieved_ops=250000|elapsed_ns=1397116|mops=178.940|median_mops=178.940|stat=median
+
+scenario | alloc     | threads | achieved_ops | median Mops/s
+---------+-----------+---------+--------------+--------------
+procon   | classical | 8       | 99968        | 41.742       
+larson   | classical | 8       | 100000       | 113.340      
+vec_grow | classical | 8       | 250000       | 152.330      
+procon   | system    | 8       | 99968        | 65.692       
+larson   | system    | 8       | 100000       | 90.230       
+vec_grow | system    | 8       | 250000       | 178.940      
+### exit=0

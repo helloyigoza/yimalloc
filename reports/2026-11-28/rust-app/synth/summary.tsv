@@ -1,0 +1,5 @@
+bench	yim	ra	mi	sys	ym/ra	ym/mi	ym/sys	verdict_ra	verdict_mi	verdict_sys
+churn_fixed	4.0935	6.3319	8.0227	8.1544	1.5468	1.9599	1.9920	WIN	TIE	WIN
+churn_mixed	13.5289	14.6067	16.7904	16.1640	1.0797	1.2411	1.1948	TIE	WIN	WIN
+realloc_ladder	515.2909	682.8495	1294.4380	368.5901	1.3252	2.5121	0.7153	WIN	WIN	LOSE
+live_set	14.0042	16.3105	19.4659	21.6228	1.1647	1.3900	1.5440	TIE	WIN	WIN

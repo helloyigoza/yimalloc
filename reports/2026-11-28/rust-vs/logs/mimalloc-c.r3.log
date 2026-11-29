@@ -1,0 +1,11 @@
+### variant=mimalloc-c rep=3 ops=200000
+### date_utc=2026-11-29T02:55:49Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.3 YVB_OPS=200000 taskset -c 0-7 timeout 120 /tmp/yvbench-sys
+allocator=system route=rust ops_env=200000
+bench=churn_fixed metric=ns_per_op value=8.2522 unit=ns/op ops=15945 checksum=2630925 route=rust
+bench=churn_mixed metric=ns_per_op value=16.2868 unit=ns/op ops=200000 checksum=18023040 route=rust
+bench=realloc_ladder metric=ns_per_op value=796.8562 unit=ns/op ops=50000 checksum=3400000 route=rust
+bench=large_objects metric=ns_per_op value=0.2077 unit=ns/op ops=2600 checksum=10130664 route=rust
+bench=live_set metric=ns_per_op value=24.2735 unit=ns/op ops=100000 checksum=416384 route=rust
+bench=mt_churn_8t metric=ns_per_op value=1228.5958 unit=ns/op ops=200000 checksum=1800000 route=rust
+### exit=0

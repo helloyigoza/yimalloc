@@ -1,0 +1,15 @@
+### variant=mi rep=5 mode=single cmd=YVA_SCALE=7 taskset -c 0 yvapp single utc=2026-11-29T03:25:00Z
+allocator=mimalloc-0.1.52(libmimalloc-sys-0.1.49,C-core) scale=7 mode=single nopie=false
+app=0 ns=808718424 ops=2625000 checksum=5964733080474577392
+app=1 ns=284927357 ops=1440000 checksum=1439395742
+app=2 ns=35496120 ops=420000 checksum=8662895285466084889
+app=3 ns=364548110 ops=1400000 checksum=9444948235808143928
+app=4 ns=116845584 ops=560000 checksum=12695964712598457984
+app=6 ns=84284660 ops=1404096 checksum=2884335921
+total_ns=1694820255
+### exit=0
+### variant=mi rep=5 mode=threads cmd=YVA_SCALE=7 taskset -c 0-7 yvapp threads utc=2026-11-29T03:25:01Z
+allocator=mimalloc-0.1.52(libmimalloc-sys-0.1.49,C-core) scale=7 mode=threads nopie=false
+app=5 ns=12087646 ops=8000000 checksum=224043272249
+total_ns=12087646
+### exit=0

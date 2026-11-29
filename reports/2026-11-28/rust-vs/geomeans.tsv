@@ -1,0 +1,7 @@
+framing	rival	geomean	win	tie	lose	n
+rust-rust	ra-rust	1.1420	0	4	0	4
+rust-rust	sys-glibc	1.2156	1	2	1	4
+rust-c	sys-glibc	0.8773	0	3	1	4
+rust-c	mimalloc-c	1.0399	1	3	0	4
+rust-c	jemalloc-c	1.0514	1	2	1	4
+abi	ym-cabi	1.3856	2	2	0	4

@@ -1,0 +1,1 @@
+median CV 9.08% over 35 (app,variant) cells; max 36.1%

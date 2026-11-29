@@ -14,24 +14,24 @@ Drop it into Rust as `#[global_allocator]` or link [`preload/`](preload/) into C
 
 2. **Fast lock-free local cache on both standard & over-aligned allocations**
    - `const`-initialized thread-local `UnsafeCell<Tcache>` handles small classes (`16 B ..= 16 KiB`) with zero locks, zero atomics, zero division, and zero page-header loads on the fast path.
-   - Because small buckets align blocks naturally up to `16 KiB` (`data_off = align_up(PageFull, class_align(c))`), over-aligned allocations (`align = 64..1024 B`) take the **exact same TLS fast path** as regular `16 B` allocations (`3.74–6.52 ns/op` vs `8.88–14.15 ns/op` in `glibc`, `mimalloc`, and `jemalloc`).
+   - Because small buckets align blocks naturally up to `16 KiB` (`data_off = align_up(size_of::<PageFull>(), class_align(c))`; `PageFull` is 64 B — `PageHdr` 16 B + `PageMeta` 48 B — or 576 B with `hardening`'s 64 × 8 B `alloc_bits`), over-aligned allocations (`align = 64..1024 B`) take the **exact same TLS fast path** as regular `16 B` allocations (`3.74–6.52 ns/op` vs `8.88–14.15 ns/op` in `glibc`, `mimalloc`, and `jemalloc`).
 
 3. **Built for multithreaded scaling & cross-thread producer-consumer workloads**
    - `TRANSFER[c]` uses 4 cache-line-isolated lock-free Vyukov bounded MPMC rings (`TRANSFER_RING_CAP = 16`) with nibble-swapped slot indexing (`ring_slot_idx`) to prevent adjacent-slot false sharing.
    - On AMD Ryzen 9 9950X (`taskset -c 0-7`), `yimalloc` reaches **924.4 Mops/s** at 8 threads (`scratch`, vs `mimalloc v3.7.1` `550.5`, `mimalloc v3.2.8` `569.7`, `jemalloc` `450.2`, `glibc` `221.3`), **204.5 Mops/s** on Rust producer-consumer (`procon`, **4.3x faster** than `mimalloc v3.7.1`, **11.7x** than `glibc`), and leads every tested allocator on cross-thread C `c_xmalloc` (**129.1 Mops/s** static / **112.4 Mops/s** `LD_PRELOAD` vs `90.3 / 85.6 Mops/s` on `mimalloc v3.7.1`).
 
 4. **Automatic memory reclamation without purge-delay tuning**
-   - Empty 64 KiB pages, 2 MiB `SmallSegmentPool` slices, and 4 KiB-granule `LargeSegmentPool` runs eagerly decommit via `MADV_DONTNEED` and `munmap`.
-   - Under the 200k-block (`392.2 MiB` live peak) `rss` benchmark, `yimalloc` drops from `440.7 MiB` peak to **`22.5 MiB`** on `free_all` with **zero environment flags**—while default `glibc` (`397.6 MiB`), `mimalloc v3.2.8` (`441.0 MiB`), `mimalloc v3.7.1` (`448.9 MiB`), and `jemalloc` (`350.7 MiB`) keep memory mapped until tuned with `MIMALLOC_PURGE_DELAY=0` or `dirty_decay_ms:0`.
+   - Empty 64 KiB pages, whole 2 MiB `SmallSegmentPool` segments (32 × 64 KiB slices each), and 4 KiB-granule `LargeSegmentPool` runs eagerly decommit via `MADV_DONTNEED` and `munmap`; `yimalloc::purge()` additionally drains the warm OS-level pools on demand.
+   - Under the 200k-block (`392.2 MiB` live peak) `rss` benchmark, `yimalloc` drops from `440.7 MiB` peak to **`22.5 MiB`** on `free_all` with **zero environment flags**—while default `glibc` (`397.6 MiB`), `mimalloc v3.2.8` (`441.0 MiB`), `mimalloc v3.7.1` (`448.9 MiB`), and `jemalloc` (`350.7 MiB`) keep memory mapped until tuned with `MIMALLOC_PURGE_DELAY=0` or `dirty_decay_ms:0`. That `22.5 MiB` is a *measured* post-`free_all` RSS, not the sum of the caches: the four bounded small-object caches account for ≈`15.2 MiB` statically (arithmetic in [`docs/internals.md`](docs/internals.md)), and the difference is mostly the 16 MiB (`MAX_WARM_LARGE_GRANULES` × 4 KiB) dirty reservoir plus page-table/allocator overhead.
 
 5. **Fork-safe, sanitizer-verified, and opt-in hardened**
    - Custom futex-backed `ForkMutex` + `pthread_atfork` hooks keep C/C++ `fork()` safe under concurrent threads, preserving `EINVAL`/`ENOMEM` `errno` semantics.
-   - Verified clean under **Miri** (`46` tests, `0` failures including `hardening + c-abi`), **AddressSanitizer**, and **ThreadSanitizer** (`-Z build-std`).
-   - `--features hardening` enables an atomic per-page `alloc_bits` bitmap (catching immediate, `A->B->A` non-consecutive, `16 B`, and cross-thread double frees), XOR-encoded freelist/chain pointers, `0xDF` poisoning, and `PROT_NONE` guard pages.
+   - Verified clean under **Miri**, **AddressSanitizer**, and **ThreadSanitizer** (`-Z build-std`) in the runs recorded in [`TEST_RESULTS.md`](TEST_RESULTS.md) §3. Those runs are **pre-change**: they predate the current uncommitted `src/` edits and are not claimed to cover the current tree.
+   - `--features hardening` enables an atomic per-page `alloc_bits` bitmap (catching immediate, `A->B->A` non-consecutive, `16 B`, and cross-thread double frees), XOR-encoded freelist/chain pointers, `0xDF` poisoning of the freed payload (bytes `16..bsize` only, and never for the `16 B` class), and `PROT_NONE` guard pages around standalone `mmap` regions.
 
 ### Honest Trade-Offs (When Another Allocator Fits Better)
 
-- **Large uncached churn (`> 4 MiB`):** To keep per-thread memory hoarding strictly bounded, `Tcache.large` caches at most `8` slots / `4 MiB` (`LargeBins` pools up to `8 MiB`). Workloads pinning `> 4 MiB` of varying-size buffers (`8 MiB` blocks or randomized `mixed_live_32`) fall back to `LargeBins` / kernel `mmap` + `MADV_DONTNEED` (`3.3–10.1 us/op` vs `0.66–0.91 us/op` in `mimalloc v3.7.1`).
+- **Large uncached churn (`> 4 MiB`):** To keep per-thread memory hoarding strictly bounded, `Tcache.large` caches at most `8` slots / `4 MiB`; the shared 12-bin `LargeBins` cache covers `(16 KiB ..= 1 MiB]` objects (`LARGE_POOL_MAX = 1 MiB`) with a `LARGE_BIN_MAX_BYTES = 8 MiB` total byte cap. Workloads pinning `> 4 MiB` of varying-size buffers (`8 MiB` blocks or randomized `mixed_live_32`) fall back to standalone kernel `mmap` + `MADV_DONTNEED` (anything above `1 MiB` is never pooled) (`3.3–10.1 us/op` vs `0.66–0.91 us/op` in `mimalloc v3.7.1`).
 - **C `LD_PRELOAD` raw throughput vs `mimalloc v3.7.1`:** On C-ABI-heavy `c_threadtest` (`1621–1939` vs `1212–1289 Mops/s`), `c_larson` (`1104` vs `563`), and `c_mixed_cabi` (`156` vs `86`), `mimalloc v3.7.1` leads due to headerless-vs-C-ABI dispatch (`SEG_BITMAP` + `LARGE_MAP`) when invoked via `malloc`/`free` rather than Rust `GlobalAlloc`.
 
 ---
@@ -69,13 +69,13 @@ Full tables across all 9 Rust suites, ISA targets (`baseline` / `x86-64-v3` / `n
          |    thread cache (`UnsafeCell<Tcache>`, const-init TLS, 0 locks / 0 div)
          |       | miss / over cap
          |       v
-         |    TRANSFER[c] (4-shard lock-free Vyukov MPMC rings, nibble-swapped slots)
+         |    TRANSFER[c] (4 shards, Vyukov MPMC rings, 16 x 16 B slots each)
          |       | full / empty
          |       v
          |    CENTRAL[c] (ForkMutex: O(1) chain stack, max 2 chains + page reclaim)
          |       | empty 64 KiB slices
          |       v
-         |    os::SmallSegmentPool (2 MiB segments, MADV_DONTNEED + unmap) / System fallback
+         |    os::SmallSegmentPool (2 MiB segments = 32 x 64 KiB, MADV_DONTNEED + unmap) / System fallback
          |
          +--> None : rounded size > 16384 (big-object path)
                  |
@@ -83,7 +83,7 @@ Full tables across all 9 Rust suites, ISA targets (`baseline` / `x86-64-v3` / `n
               Tcache.large (up to 8 slots / 4 MiB, disabled under `hardening`)
                  | miss / > 4 MiB
                  v
-              os::LargeBins (12 buckets <= 1 MiB, max 8 MiB pooled, LargeSegmentPool)
+              os::LargeBins (12 buckets, LARGE_POOL_MAX = 1 MiB served, 8 MiB total cap)
                  -> standalone mmap / mremap (+ PROT_NONE guards if `hardening`)
 ```
 
@@ -132,24 +132,27 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 | Feature | Default? | Effect |
 |---|---|---|
 | `stats` | no | Enables global atomic counters (`heap_stats()`, `reset_stats()`). |
-| `hardening` | no | Per-page atomic `alloc_bits` double-free bitmap (`A->B->A` & cross-thread), XOR freelist masking, `0xDF` poisoning, disabled `Tcache.large`, `PROT_NONE` guard pages. |
+| `hardening` | no | Per-page atomic `alloc_bits` double-free bitmap (`A->B->A` & cross-thread), XOR freelist/chain masking, `0xDF` poisoning of bytes `16..bsize`, disabled `Tcache.large`, `PROT_NONE` guard pages on standalone mappings. |
 | `c-abi` | no | Pure-Rust `yi_c_*` C allocator symbols via 48-bit VA `SEG_BITMAP` + `LARGE_MAP`. |
-| `system-backing` | no | Routes VM backing through `std::alloc::System` + `LargeCache` instead of Linux syscalls. |
-| `x-freelist` / `x-slab` / `x-arena` / `x-bitmap` / `x-transfer` | no | Experimental small-allocator routes kept behind feature gates (`x-bitmap` includes thread-exit page abandon/reclaim). |
-| `nightly` / `no-global` | no | Reserved / legacy no-op. |
+| `system-backing` | no | Routes every VM operation straight to `std::alloc::System` (there is no separate large cache on this path). |
+| `x-freelist` / `x-slab` / `x-arena` / `x-bitmap` / `x-transfer` | no | Experimental small-allocator routes kept behind feature gates (`x-bitmap` includes thread-exit page abandon/reclaim; `x-transfer` is a 22-line alias that forwards to `classical`). |
 
 ## API & Further Reading
 
-- `Yimalloc` / `Yimalloc::new()` — `const`-constructible `GlobalAlloc`.
+- `Yimalloc` / `Yimalloc::new()` — `const`-constructible `GlobalAlloc`. The library never installs itself as the process global allocator; only `examples/global_smoke.rs` and `tests/global_alloc.rs` opt in with `#[global_allocator]`.
 - `with_allocator(f)` — thin passthrough kept for API compatibility (the allocator is a stateless ZST; internals are process-global).
-- `install_fork_handlers()` / `fork_handlers_installed()` — idempotent `pthread_atfork` registration and its status. On Linux the crate registers handlers automatically from a process constructor and lazily on allocator slow paths, so `#[global_allocator]` users need no setup; this API covers static links where the constructor object is dropped.
+- `purge() -> usize` — drains the warm OS-level pools (`SmallSegmentPool` dirty slices, `LargeSegmentPool` dirty granules, and `classical` central chains) and returns the bytes released. It does **not** drain the `TRANSFER` rings, per-thread `Tcache` bins/spares, `Tcache.large`, or any experimental module's state, so one call may return less than the process's total cached bytes; a second call normally returns 0.
+- **Documentation of the 2026-11 audit and fixes:** [`docs/audit-verification.md`](docs/audit-verification.md) (claim-by-claim verdicts against `c961951`) and [`docs/remediation-report.md`](docs/remediation-report.md) (what changed, gates, residual risks). Measured results: `BENCHMARKS.md` §"Measured 2026-11-28".
+- `install_fork_handlers()` / `fork_handlers_installed()` — idempotent `pthread_atfork` registration and its status. On Linux the crate registers handlers automatically from a `.init_array` process constructor and lazily from `classical::try_arm`, `big_alloc`, and `big_alloc_zeroed`, so `#[global_allocator]` users need no setup; this API covers static links where the constructor object is dropped. A re-entrant (same-thread) call from inside `pthread_atfork` returns `false` immediately; a competing thread waits (bounded spin, then `yield_now`) until installation completes rather than running unregistered.
 - `benchmark_alloc(size, align)` / `unsafe benchmark_dealloc(p, size, align)` / `unsafe benchmark_realloc(p, old, align, new)` — direct allocator entry points.
-- `cabi::yi_c_*` (`--features c-abi`) — unsized C-ABI primitives powering [`preload/`](preload/).
+- `cabi::yi_c_*` (`--features c-abi`) — unsized C-ABI primitives powering [`preload/`](preload/); includes `yi_c_malloc_trim`.
+- [`preload/`](preload/) also exports `malloc_trim(pad)` (returns 1 when `purge()` released memory, 0 otherwise), C23 `free_sized`/`free_aligned_sized`, and sized C++ `operator delete`.
 - `heap_stats()` / `reset_stats()` — global operation/byte counters (active under `--features stats` or `cfg(test)`).
 - `current_rss_bytes()` / `peak_rss_bytes()` — parses `VmRSS` / `VmHWM` from `/proc/self/status` on Linux.
-- [`BENCHMARKS.md`](BENCHMARKS.md) — complete Rust + C + RSS benchmark suite results.
+- [`BENCHMARKS.md`](BENCHMARKS.md) — complete Rust + C + RSS benchmark suite results, plus methodology caveats.
 - [`TEST_RESULTS.md`](TEST_RESULTS.md) — lint, unit/integration matrix, C smoke tests, and (pre-change, clearly labelled) Miri/ASan/TSan runs.
 - [`docs/internals.md`](docs/internals.md) — internal page/segment/locking invariants and feature precedence.
+- [`docs/limitations.md`](docs/limitations.md) — known limitations and threat model.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — fmt, clippy `-D warnings`, 12-configuration test matrix, release/hardening, MSRV 1.80, `preload` build + C smoke test, `cargo package`.
 
 ## License

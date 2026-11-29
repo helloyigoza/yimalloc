@@ -1,0 +1,22 @@
+# Rigorous benchmark campaign v2 — protocol
+date_utc: 2026-11-29T02:22:34Z
+git_head: c961951
+git_dirty_paths: 40
+uname: Linux 153-56-168-85 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:38:04 UTC 2026 x86_64 GNU/Linux
+nproc: 8
+cpu_model: AMD Ryzen 9 9950X 16-Core Processor
+cpu_max_quota: unreadable
+governor: unreadable
+governors_all: unreadable
+turbo_no_turbo: n/a-amd
+thp: always [madvise] never
+libc: ldd (Ubuntu GLIBC 2.43-2ubuntu2.7) 2.43
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+taskset: /usr/bin/taskset
+mimalloc: /usr/lib/x86_64-linux-gnu/libmimalloc.so.3.2
+jemalloc: /usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+yimalloc_so: /root/yimalloc/preload/target/release/libyimalloc_preload.so
+
+# Pinning policy: single-thread benches -> taskset -c 0 ; multithread/procon -> taskset -c 0-7
+# Reps: 3 process-level reps minimum, interleaved variants (rotated order), noise floor decides >=4
+# Env for every run: YIMALLOC_BENCH_OPS / YIMALLOC_MICRO_ITERS identical across variants

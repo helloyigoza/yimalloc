@@ -1,6 +1,6 @@
 # Test & Sanitizer Results
 
-All lints, cross-target checks, Rust test profiles, package validation, and `global_smoke` below ran cleanly after all implementation and documentation updates. Miri, ASan, TSan, and C `fork()`/`errno` checks ran against the final `src/` and `preload/` code.
+All lints, cross-target checks, Rust test profiles, package validation, and `global_smoke` below ran cleanly as recorded. Miri, ASan, TSan, and the C `fork()`/`errno` checks are **pre-change** runs: they were recorded before the current uncommitted `src/`/`preload/` edits and are not claimed to cover the current tree.
 
 ## 1. Lint, Cross-Target, Preload & Package Checks
 
@@ -9,11 +9,11 @@ All lints, cross-target checks, Rust test profiles, package validation, and `glo
 - `cargo clippy --manifest-path preload/Cargo.toml -- -D warnings`: **pass** (0 warnings)
 - `cargo check --target x86_64-pc-windows-gnu --all-features`: **pass** (0 errors)
 - `cargo build --manifest-path preload/Cargo.toml --release` (`cdylib` + `staticlib`): **pass**
-- `cargo package`: **pass** (packages 47 files cleanly; excludes local targets, lock/config files, and `research.md`)
+- `cargo package`: **pass** (the authoritative packaged-file count comes from `cargo package --list`; the manifest excludes local `target/` trees, `preload/Cargo.lock`, and `.cargo/config.toml`)
 
 ## 2. Unit, Integration & Feature Matrix (`cargo test`)
 
-Integration suites cover 12 binaries: `alignment` (3), `alloc_failure` (3, Linux non-Miri), `basic` (5), `concurrency_model` (3), `deep_stress` (5), `fork_safety` (3, Linux non-Miri), `global_alloc` (4), `hardening_cabi` (0 without features; 7 under `c-abi`; 7 under `hardening`; 14 under `c-abi hardening stats`; 14 under `--all-features`), `large_objects` (6), `regressions` (4), `stats` (3), and `stress` (1).
+12 integration binaries live in `tests/` and cover: `alignment` (3), `alloc_failure` (3, Linux non-Miri), `basic` (5), `concurrency_model` (3), `deep_stress` (5), `fork_safety` (3, Linux non-Miri), `global_alloc` (4), `hardening_cabi` (0 without features; 7 under `c-abi`; 7 under `hardening`; 14 under `c-abi hardening stats`; 14 under `--all-features`), `large_objects` (6), `regressions` (4), `stats` (3), and `stress` (1).
 
 `fork_safety` and `large_objects` were added during the production-readiness pass. The former covers registration idempotency and 8 fork cycles under 4 churning threads. The latter is the first coverage of the `> 1 MiB` standalone `mmap`/`mremap` path, the `LargeBins` bucket range, multi-segment page pressure, and large `alloc_zeroed`.
 
@@ -72,9 +72,9 @@ they were themselves run under Miri:
 | `cargo test --doc` | 1 | **0** | pass |
 | `cargo run --release --example global_smoke` | — | 1 example | pass (RSS 28.1 MB, peak 47.5 MB) |
 
-*(Each "suite" row is one `test result:` line: 13 integration binaries + the lib target. Under `--features system-backing` and `--all-features` the 2 direct-syscall `os::tests` are `#[cfg]`-skipped. Difference between rows comes from feature-gated tests: `hardening_cabi` contributes 0/7/7/14 and `x-bitmap` adds 10 lib tests.)*
+*(Each "suite" row is one `test result:` line: 12 integration binaries + the lib target + the doc-test target = 14. Under `--features system-backing` and `--all-features` the 2 direct-syscall `os::tests` are `#[cfg]`-skipped. Difference between rows comes from feature-gated tests: `hardening_cabi` contributes 0/7/7/14 and `x-bitmap` adds 10 lib tests.)*
 
-| `cargo package --allow-dirty` | — | — | 50 files (`496.8 KiB`) | pass |
+| `cargo package --allow-dirty` | — | — | see §1 (authoritative count: `cargo package --list`) | pass |
 
 *(Under `--features system-backing` and `--all-features`, the 2 direct-syscall `os::tests` are `#[cfg]`-skipped because `system-backing` routes VM calls through `std::alloc::System`.)*
 
@@ -117,12 +117,12 @@ The spread (T1 85–165, T4 149–514) is far larger than any expected allocator
 
 ### Re-run in this pass vs. not re-run
 
-- **Re-run and passing:** every row of the table above, `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo doc`, `cargo bench --no-run`, `cargo build --manifest-path preload/Cargo.toml --release`, both C smoke variants, and the Miri / ASan / TSan runs in §3.
+- **Re-run and passing:** every row of the table above, `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo doc`, `cargo bench --no-run`, `cargo build --manifest-path preload/Cargo.toml --release`, both C smoke variants, and the (pre-change) Miri / ASan / TSan runs in §3.
 - **Not re-run in this pass:** the C benchmark comparisons in `BENCHMARKS.md`. Those numbers predate the current tree and are kept for reference only; they are **not** claimed as covering it.
 
 ## 3. Dynamic Verification & Concurrency Model Checking (Nightly Miri, ASan, TSan)
 
-All three were **re-run against the current tree** during the production-readiness pass.
+These are **pre-change** runs: they were recorded before the current uncommitted `src/` edits and are not claimed to cover the current tree.
 
 ### Miri (`MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks"`, 48 passed / 0 failed)
 - `cargo +nightly miri test --lib --no-default-features`: **22 passed, 0 failed** (168.84s) *(the two direct Linux inline-`asm!` `os::tests` are excluded under `cfg(not(miri))`)*
@@ -157,3 +157,39 @@ The sanitizer **benchmark** invocations (`mixed`, `procon` under ASan/TSan) and 
   - `realloc(malloc(4096), 64)` -> shrinks usable size cleanly `< 4096`
   - 16 concurrent `fork()` cycles under 4 active churn threads (child executes `malloc`, `calloc`, `realloc`, `free`, and exits 0 cleanly without `ForkMutex` deadlock)
 - 8-thread C benchmark suite (`c_threadtest`, `c_xmalloc`, `c_larson`, `c_mixed_cabi`) verified across both `.a` static linking and `.so` `LD_PRELOAD` against `mimalloc v3.7.1`, `mimalloc v3.2.8`, `jemalloc`, and `glibc`.
+
+---
+
+## Post-remediation gates (2026-11-28)
+
+All of the following were executed on the working tree (uncommitted changes on top of
+`c961951`). Raw logs: `reports/2026-11-28/tests/`.
+
+| Gate | Result | Log |
+|---|---|---|
+| `cargo test --offline` (default) | 87 pass / 0 fail | `matrix-11configs.log` |
+| `--features c-abi` | 98 / 0 | `matrix-11configs.log` |
+| `--features hardening` | 98 / 0 | `matrix-11configs.log` |
+| `--features stats` | 87 / 0 | `matrix-11configs.log` |
+| `--features system-backing` | 80 / 0 | `matrix-11configs.log` |
+| `--features x-slab` | 92 / 0 | `matrix-11configs.log` |
+| `--features x-freelist` | 91 / 0 | `matrix-11configs.log` |
+| `--features x-arena` | 92 / 0 | `matrix-11configs.log` |
+| `--features x-bitmap` | 102 / 0 | `matrix-11configs.log` |
+| `--features c-abi,hardening` | 109 / 0 | `matrix-11configs.log` |
+| `--features c-abi,stats` | 99 / 0 | `matrix-11configs.log` |
+| `cargo check --offline` | PASS, 0 errors / 0 warnings | `check-default.log` |
+| `cargo check --offline --benches` | PASS (9 targets) | ticket output |
+| `cargo build --release --manifest-path preload/Cargo.toml` | PASS (`cdylib`+`staticlib`) | ticket output |
+| `rustfmt --check` on changed sources | clean | ticket output |
+| `cargo package --list --allow-dirty` | **59 files** | ticket output |
+| `tests/stress.rs` × 8 consecutive | 8/8 pass | `stress-8runs.log` |
+
+Measured benchmark results and their caveats live in `BENCHMARKS.md` (section
+"Measured 2026-11-28 (post-remediation)"), with logs under `reports/2026-11-28/bench/`.
+
+**aarch64 / qemu was NOT executed.** No cross-compilation and no emulation was run in this
+cycle, so 16 KiB/64 KiB-page kernel behaviour is reasoned from code and tested only on a
+4 KiB-page x86_64 host. The Miri/ASan/TSan results recorded earlier in this file remain
+**pre-change** and are not claimed to cover the current tree.
+

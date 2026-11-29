@@ -1,0 +1,3 @@
+# nm -D on target/release/build/yimalloc/15807dac42df0e6f/out/alloc_churn-15807dac42df0e6f
+# 'T'/'W' malloc|free|calloc|realloc definitions would mean the binary supplies its own allocator
+NONE (good: binary defines no allocator symbols; it imports them)

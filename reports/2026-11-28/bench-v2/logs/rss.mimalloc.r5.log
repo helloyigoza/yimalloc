@@ -1,0 +1,31 @@
+### bench=rss variant=mimalloc rep=5 pin=0 ops=100000
+### date_utc=2026-11-29T02:24:51Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.3 YIMALLOC_BENCH_OPS=100000 taskset -c 0 timeout 120 cargo bench --offline --bench rss
+    Finished `bench` profile [optimized] target(s) in 0.01s
+     Running benches/rss.rs (target/release/build/yimalloc/f678b97185764a95/out/rss-f678b97185764a95)
+# suite=rss alloc=classical blocks=100000 mt_threads=4 rss_start=6299648 hwm_start=6299648
+# method: VmRSS/VmHWM from /proc/self/status; LCG random sizes 16..4096; bookkeeping Vecs pre-faulted before phase 1; mt phase uses 4 allocating threads
+BENCH|suite=rss|alloc=classical|phase=allocate|threads=1|live_bytes=205611264|rss_bytes=234188800|fragmentation_ratio=1.139|peak_rss_bytes=234188800
+BENCH|suite=rss|alloc=classical|phase=free_every_other|threads=1|live_bytes=102396416|rss_bytes=234205184|fragmentation_ratio=2.287|peak_rss_bytes=234205184
+BENCH|suite=rss|alloc=classical|phase=refill_holes|threads=1|live_bytes=205185664|rss_bytes=236613632|fragmentation_ratio=1.153|peak_rss_bytes=236613632
+BENCH|suite=rss|alloc=classical|phase=free_all|threads=1|live_bytes=0|rss_bytes=25128960|fragmentation_ratio=NaN|peak_rss_bytes=236535808
+BENCH|suite=rss|alloc=classical|phase=small_live_churn|threads=1|live_bytes=2097152|rss_bytes=25427968|fragmentation_ratio=12.125|peak_rss_bytes=236535808
+BENCH|suite=rss|alloc=classical|phase=small_churn_done|threads=1|live_bytes=0|rss_bytes=25427968|fragmentation_ratio=NaN|peak_rss_bytes=236535808
+BENCH|suite=rss|alloc=classical|phase=mt_allocate|threads=4|live_bytes=102797568|rss_bytes=127598592|fragmentation_ratio=1.241|peak_rss_bytes=236535808
+BENCH|suite=rss|alloc=classical|phase=mt_free|threads=4|live_bytes=0|rss_bytes=27480064|fragmentation_ratio=NaN|peak_rss_bytes=236535808
+# stats_start live_bytes=0 live_allocs=0
+# stats_end   live_bytes=0 live_allocs=0
+
+# fragmentation ratio = rss_bytes / live_bytes (>1 means retained memory);
+# hwm_delta is VmHWM growth from the start of this binary (includes other test phases).
+phase            | threads | live_B    | rss_B     | rss/live | VmHWM_B   | hwm_delta
+-----------------+---------+-----------+-----------+----------+-----------+----------
+allocate         | 1       | 205611264 | 234188800 | 1.139    | 234188800 | 227889152
+free_every_other | 1       | 102396416 | 234205184 | 2.287    | 234205184 | 227905536
+refill_holes     | 1       | 205185664 | 236613632 | 1.153    | 236613632 | 230313984
+free_all         | 1       | 0         | 25128960  | NaN      | 236535808 | 230236160
+small_live_churn | 1       | 2097152   | 25427968  | 12.125   | 236535808 | 230236160
+small_churn_done | 1       | 0         | 25427968  | NaN      | 236535808 | 230236160
+mt_allocate      | 4       | 102797568 | 127598592 | 1.241    | 236535808 | 230236160
+mt_free          | 4       | 0         | 27480064  | NaN      | 236535808 | 230236160
+### exit=0

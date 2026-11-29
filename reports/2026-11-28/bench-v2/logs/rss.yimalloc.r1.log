@@ -1,0 +1,31 @@
+### bench=rss variant=yimalloc rep=1 pin=0 ops=100000
+### date_utc=2026-11-29T02:24:48Z
+### cmd=LD_PRELOAD=/root/yimalloc/preload/target/release/libyimalloc_preload.so YIMALLOC_BENCH_OPS=100000 taskset -c 0 timeout 120 cargo bench --offline --bench rss
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/rss.rs (target/release/build/yimalloc/f678b97185764a95/out/rss-f678b97185764a95)
+# suite=rss alloc=classical blocks=100000 mt_threads=4 rss_start=6246400 hwm_start=6246400
+# method: VmRSS/VmHWM from /proc/self/status; LCG random sizes 16..4096; bookkeeping Vecs pre-faulted before phase 1; mt phase uses 4 allocating threads
+BENCH|suite=rss|alloc=classical|phase=allocate|threads=1|live_bytes=205611264|rss_bytes=234151936|fragmentation_ratio=1.139|peak_rss_bytes=234151936
+BENCH|suite=rss|alloc=classical|phase=free_every_other|threads=1|live_bytes=102396416|rss_bytes=234168320|fragmentation_ratio=2.287|peak_rss_bytes=234168320
+BENCH|suite=rss|alloc=classical|phase=refill_holes|threads=1|live_bytes=205185664|rss_bytes=236576768|fragmentation_ratio=1.153|peak_rss_bytes=236576768
+BENCH|suite=rss|alloc=classical|phase=free_all|threads=1|live_bytes=0|rss_bytes=25092096|fragmentation_ratio=NaN|peak_rss_bytes=236670976
+BENCH|suite=rss|alloc=classical|phase=small_live_churn|threads=1|live_bytes=2097152|rss_bytes=25395200|fragmentation_ratio=12.109|peak_rss_bytes=236670976
+BENCH|suite=rss|alloc=classical|phase=small_churn_done|threads=1|live_bytes=0|rss_bytes=25403392|fragmentation_ratio=NaN|peak_rss_bytes=236670976
+BENCH|suite=rss|alloc=classical|phase=mt_allocate|threads=4|live_bytes=102797568|rss_bytes=127651840|fragmentation_ratio=1.242|peak_rss_bytes=236670976
+BENCH|suite=rss|alloc=classical|phase=mt_free|threads=4|live_bytes=0|rss_bytes=25931776|fragmentation_ratio=NaN|peak_rss_bytes=236670976
+# stats_start live_bytes=0 live_allocs=0
+# stats_end   live_bytes=0 live_allocs=0
+
+# fragmentation ratio = rss_bytes / live_bytes (>1 means retained memory);
+# hwm_delta is VmHWM growth from the start of this binary (includes other test phases).
+phase            | threads | live_B    | rss_B     | rss/live | VmHWM_B   | hwm_delta
+-----------------+---------+-----------+-----------+----------+-----------+----------
+allocate         | 1       | 205611264 | 234151936 | 1.139    | 234151936 | 227905536
+free_every_other | 1       | 102396416 | 234168320 | 2.287    | 234168320 | 227921920
+refill_holes     | 1       | 205185664 | 236576768 | 1.153    | 236576768 | 230330368
+free_all         | 1       | 0         | 25092096  | NaN      | 236670976 | 230424576
+small_live_churn | 1       | 2097152   | 25395200  | 12.109   | 236670976 | 230424576
+small_churn_done | 1       | 0         | 25403392  | NaN      | 236670976 | 230424576
+mt_allocate      | 4       | 102797568 | 127651840 | 1.242    | 236670976 | 230424576
+mt_free          | 4       | 0         | 25931776  | NaN      | 236670976 | 230424576
+### exit=0

@@ -1,0 +1,31 @@
+### bench=rss variant=glibc
+### date_utc=2026-11-29T02:05:11Z
+### cmd=YIMALLOC_BENCH_OPS=20000 taskset -c 0-7 cargo bench --offline --bench rss
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/rss.rs (target/release/build/yimalloc/f678b97185764a95/out/rss-f678b97185764a95)
+# suite=rss alloc=classical blocks=20000 mt_threads=4 rss_start=3284992 hwm_start=3284992
+# method: VmRSS/VmHWM from /proc/self/status; LCG random sizes 16..4096; bookkeeping Vecs pre-faulted before phase 1; mt phase uses 4 allocating threads
+BENCH|suite=rss|alloc=classical|phase=allocate|threads=1|live_bytes=41127168|rss_bytes=49205248|fragmentation_ratio=1.196|peak_rss_bytes=49205248
+BENCH|suite=rss|alloc=classical|phase=free_every_other|threads=1|live_bytes=20478464|rss_bytes=49205248|fragmentation_ratio=2.403|peak_rss_bytes=49205248
+BENCH|suite=rss|alloc=classical|phase=refill_holes|threads=1|live_bytes=41037952|rss_bytes=49852416|fragmentation_ratio=1.215|peak_rss_bytes=49852416
+BENCH|suite=rss|alloc=classical|phase=free_all|threads=1|live_bytes=0|rss_bytes=12832768|fragmentation_ratio=NaN|peak_rss_bytes=49803264
+BENCH|suite=rss|alloc=classical|phase=small_live_churn|threads=1|live_bytes=2097152|rss_bytes=13148160|fragmentation_ratio=6.270|peak_rss_bytes=49803264
+BENCH|suite=rss|alloc=classical|phase=small_churn_done|threads=1|live_bytes=0|rss_bytes=13148160|fragmentation_ratio=NaN|peak_rss_bytes=49803264
+BENCH|suite=rss|alloc=classical|phase=mt_allocate|threads=4|live_bytes=20526336|rss_bytes=29249536|fragmentation_ratio=1.425|peak_rss_bytes=49803264
+BENCH|suite=rss|alloc=classical|phase=mt_free|threads=4|live_bytes=0|rss_bytes=14897152|fragmentation_ratio=NaN|peak_rss_bytes=49803264
+# stats_start live_bytes=0 live_allocs=0
+# stats_end   live_bytes=0 live_allocs=0
+
+# fragmentation ratio = rss_bytes / live_bytes (>1 means retained memory);
+# hwm_delta is VmHWM growth from the start of this binary (includes other test phases).
+phase            | threads | live_B   | rss_B    | rss/live | VmHWM_B  | hwm_delta
+-----------------+---------+----------+----------+----------+----------+----------
+allocate         | 1       | 41127168 | 49205248 | 1.196    | 49205248 | 45920256 
+free_every_other | 1       | 20478464 | 49205248 | 2.403    | 49205248 | 45920256 
+refill_holes     | 1       | 41037952 | 49852416 | 1.215    | 49852416 | 46567424 
+free_all         | 1       | 0        | 12832768 | NaN      | 49803264 | 46518272 
+small_live_churn | 1       | 2097152  | 13148160 | 6.270    | 49803264 | 46518272 
+small_churn_done | 1       | 0        | 13148160 | NaN      | 49803264 | 46518272 
+mt_allocate      | 4       | 20526336 | 29249536 | 1.425    | 49803264 | 46518272 
+mt_free          | 4       | 0        | 14897152 | NaN      | 49803264 | 46518272 
+### exit=0

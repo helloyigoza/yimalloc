@@ -1,0 +1,4 @@
+# Noise floor: 5 separate processes, glibc, alloc_churn size=16, 100000 ops, taskset -c 0
+# route	n	median	mean	sd	CV%	min	max	spread%
+system_ns16	5	6.2810	6.7530	0.9799	14.51	5.9010	8.2100	36.76%
+yimalloc_ns16	5	4.1850	4.1628	0.2262	5.43	3.8350	4.4280	14.17%

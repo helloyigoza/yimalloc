@@ -1,0 +1,8 @@
+--- variant=glibc debugfile=lddebug-glibc.942988
+--- variant=yimalloc debugfile=lddebug-yimalloc.943007
+--- variant=mimalloc debugfile=lddebug-mimalloc.943026
+--- variant=jemalloc debugfile=lddebug-jemalloc.943045
+glibc: non-libc malloc provider = NONE; libc fallback = NONE
+yimalloc: non-libc malloc provider = NONE; libc fallback = NONE
+mimalloc: non-libc malloc provider = NONE; libc fallback = NONE
+jemalloc: non-libc malloc provider = NONE; libc fallback = NONE

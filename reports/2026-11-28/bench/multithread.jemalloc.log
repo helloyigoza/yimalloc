@@ -1,0 +1,73 @@
+### bench=multithread variant=jemalloc
+### date_utc=2026-11-29T02:04:43Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 YIMALLOC_BENCH_OPS=20000 taskset -c 0-7 cargo bench --offline --bench multithread
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/multithread.rs (target/release/build/yimalloc/1486aa26ee224f2b/out/multithread-1486aa26ee224f2b)
+# suite=multithread alloc=classical block_size=64 set_size=64 total_cycles=20000 budget_s=60 warmup=1 rounds=3
+# method: constant total work; one timed window per round after 1 discarded warmup round(s); median of 3 measured rounds; achieved_ops/elapsed_ns printed with every row; superlinear self-check enabled
+# ops: YIMALLOC_BENCH_OPS overrides the 200000 default identically for yimalloc and System
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=1|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=7203591|ops_per_s=177689155.312|median_ops_per_s=224826699.014|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=1|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=5693274|ops_per_s=224826699.014|median_ops_per_s=224826699.014|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=1|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=5274338|ops_per_s=242684484.764|median_ops_per_s=224826699.014|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=1|impl=yimalloc|achieved_ops=1280000|elapsed_ns=5693274|ops_per_s=224826699.014|median_ops_per_s=224826699.014|truncated=false|stat=median
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=1|impl=system|round=1|achieved_ops=1280000|elapsed_ns=8945460|ops_per_s=143089343.645|median_ops_per_s=143089343.645|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=1|impl=system|round=2|achieved_ops=1280000|elapsed_ns=8566926|ops_per_s=149411819.362|median_ops_per_s=143089343.645|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=1|impl=system|round=3|achieved_ops=1280000|elapsed_ns=9297054|ops_per_s=137678021.446|median_ops_per_s=143089343.645|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=1|impl=system|achieved_ops=1280000|elapsed_ns=8945460|ops_per_s=143089343.645|median_ops_per_s=143089343.645|truncated=false|stat=median
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=1|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=6862377|ops_per_s=186524290.344|median_ops_per_s=177803460.500|truncated=false|handoff_spins=0
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=1|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=7198960|ops_per_s=177803460.500|median_ops_per_s=177803460.500|truncated=false|handoff_spins=0
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=1|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=8350833|ops_per_s=153278122.075|median_ops_per_s=177803460.500|truncated=false|handoff_spins=0
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=1|impl=yimalloc|achieved_ops=1280000|elapsed_ns=7198960|ops_per_s=177803460.500|median_ops_per_s=177803460.500|truncated=false|handoff_spins=0|handoff=spsc_ring_no_global_lock|stat=median
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=2|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=4375259|ops_per_s=292554109.368|median_ops_per_s=292554109.368|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=2|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=3622270|ops_per_s=353369572.119|median_ops_per_s=292554109.368|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=2|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=5060476|ops_per_s=252940632.462|median_ops_per_s=292554109.368|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=2|impl=yimalloc|achieved_ops=1280000|elapsed_ns=4375259|ops_per_s=292554109.368|median_ops_per_s=292554109.368|truncated=false|stat=median
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=2|impl=system|round=1|achieved_ops=1280000|elapsed_ns=8086110|ops_per_s=158296139.924|median_ops_per_s=246861722.142|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=2|impl=system|round=2|achieved_ops=1280000|elapsed_ns=5185089|ops_per_s=246861722.142|median_ops_per_s=246861722.142|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=2|impl=system|round=3|achieved_ops=1280000|elapsed_ns=4916975|ops_per_s=260322657.732|median_ops_per_s=246861722.142|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=2|impl=system|achieved_ops=1280000|elapsed_ns=5185089|ops_per_s=246861722.142|median_ops_per_s=246861722.142|truncated=false|stat=median
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=2|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=27056802|ops_per_s=47307882.136|median_ops_per_s=50383933.445|truncated=false|handoff_spins=57748
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=2|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=24958110|ops_per_s=51285934.712|median_ops_per_s=50383933.445|truncated=false|handoff_spins=38353
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=2|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=25404924|ops_per_s=50383933.445|median_ops_per_s=50383933.445|truncated=false|handoff_spins=41616
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=2|impl=yimalloc|achieved_ops=1280000|elapsed_ns=25404924|ops_per_s=50383933.445|median_ops_per_s=50383933.445|truncated=false|handoff_spins=41616|handoff=spsc_ring_no_global_lock|stat=median
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=4|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=1607548|ops_per_s=796243720.250|median_ops_per_s=796243720.250|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=4|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=1597048|ops_per_s=801478728.254|median_ops_per_s=796243720.250|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=4|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=2533058|ops_per_s=505318077.991|median_ops_per_s=796243720.250|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=4|impl=yimalloc|achieved_ops=1280000|elapsed_ns=1607548|ops_per_s=796243720.250|median_ops_per_s=796243720.250|truncated=false|stat=median
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=4|impl=system|round=1|achieved_ops=1280000|elapsed_ns=2627819|ops_per_s=487095952.956|median_ops_per_s=366282651.738|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=4|impl=system|round=2|achieved_ops=1280000|elapsed_ns=3945464|ops_per_s=324423185.714|median_ops_per_s=366282651.738|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=4|impl=system|round=3|achieved_ops=1280000|elapsed_ns=3494569|ops_per_s=366282651.738|median_ops_per_s=366282651.738|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=4|impl=system|achieved_ops=1280000|elapsed_ns=3494569|ops_per_s=366282651.738|median_ops_per_s=366282651.738|truncated=false|stat=median
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=4|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=16071190|ops_per_s=79645626.740|median_ops_per_s=79645626.740|truncated=false|handoff_spins=39202
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=4|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=16285383|ops_per_s=78598090.079|median_ops_per_s=79645626.740|truncated=false|handoff_spins=45574
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=4|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=14959467|ops_per_s=85564545.849|median_ops_per_s=79645626.740|truncated=false|handoff_spins=53778
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=4|impl=yimalloc|achieved_ops=1280000|elapsed_ns=16071190|ops_per_s=79645626.740|median_ops_per_s=79645626.740|truncated=false|handoff_spins=39202|handoff=spsc_ring_no_global_lock|stat=median
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=8|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=2382106|ops_per_s=537339648.194|median_ops_per_s=537339648.194|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=8|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=1671079|ops_per_s=765972165.290|median_ops_per_s=537339648.194|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=8|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=2673800|ops_per_s=478719425.537|median_ops_per_s=537339648.194|truncated=false
+BENCH|suite=multithread|alloc=classical|scenario=scratch|threads=8|impl=yimalloc|achieved_ops=1280000|elapsed_ns=2382106|ops_per_s=537339648.194|median_ops_per_s=537339648.194|truncated=false|stat=median
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=8|impl=system|round=1|achieved_ops=1280000|elapsed_ns=3020794|ops_per_s=423729655.183|median_ops_per_s=423729655.183|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=8|impl=system|round=2|achieved_ops=1280000|elapsed_ns=2883052|ops_per_s=443973955.378|median_ops_per_s=423729655.183|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=8|impl=system|round=3|achieved_ops=1280000|elapsed_ns=3255497|ops_per_s=393181133.326|median_ops_per_s=423729655.183|truncated=false
+BENCH|suite=multithread|alloc=system|scenario=scratch|threads=8|impl=system|achieved_ops=1280000|elapsed_ns=3020794|ops_per_s=423729655.183|median_ops_per_s=423729655.183|truncated=false|stat=median
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=8|impl=yimalloc|round=1|achieved_ops=1280000|elapsed_ns=15404242|ops_per_s=83093994.498|median_ops_per_s=83093994.498|truncated=false|handoff_spins=487244
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=8|impl=yimalloc|round=2|achieved_ops=1280000|elapsed_ns=11477608|ops_per_s=111521494.723|median_ops_per_s=83093994.498|truncated=false|handoff_spins=294421
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=8|impl=yimalloc|round=3|achieved_ops=1280000|elapsed_ns=16108900|ops_per_s=79459180.950|median_ops_per_s=83093994.498|truncated=false|handoff_spins=420393
+BENCH|suite=multithread|alloc=classical|scenario=cross_thread_free|threads=8|impl=yimalloc|achieved_ops=1280000|elapsed_ns=15404242|ops_per_s=83093994.498|median_ops_per_s=83093994.498|truncated=false|handoff_spins=487244|handoff=spsc_ring_no_global_lock|stat=median
+
+# scratch: achieved allocation pairs vs 1-thread rate (ideal scaling = threads); median of 3 rounds
+threads | achieved_ops | elapsed_ns | yi_ops/s      | sys_ops/s     | speedup | trunc
+--------+--------------+------------+---------------+---------------+---------+------
+1       | 1280000      | 5693274    | 224826699.014 | 143089343.645 | 1.000   | false
+2       | 1280000      | 4375259    | 292554109.368 | 246861722.142 | 1.301   | false
+4       | 1280000      | 1607548    | 796243720.250 | 366282651.738 | 3.542   | false
+8       | 1280000      | 2382106    | 537339648.194 | 423729655.183 | 2.390   | false
+
+# cross-thread free: achieved allocations with cross-thread deallocation, lock-free SPSC handoff; median of 3 rounds
+threads | achieved_ops | elapsed_ns | yi_ops/s      | trunc
+--------+--------------+------------+---------------+------
+1       | 1280000      | 7198960    | 177803460.500 | false
+2       | 1280000      | 25404924   | 50383933.445  | false
+4       | 1280000      | 16071190   | 79645626.740  | false
+8       | 1280000      | 15404242   | 83093994.498  | false
+### exit=0

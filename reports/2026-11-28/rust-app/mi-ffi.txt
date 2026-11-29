@@ -1,0 +1,57 @@
+# mimalloc crate: is the Rust->C call inlined? (2026-11-29)
+
+## crate versions (from Cargo.lock)
+name = "mimalloc"
+version = "0.1.52"
+name = "libmimalloc-sys"
+version = "0.1.49"
+
+## MiMalloc's GlobalAlloc impl body (verbatim from the crate)
+unsafe impl GlobalAlloc for MiMalloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        mi_malloc_aligned(layout.size(), layout.align()) as *mut u8
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        mi_zalloc_aligned(layout.size(), layout.align()) as *mut u8
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        mi_free(ptr as *mut c_void);
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        mi_realloc_aligned(ptr as *mut c_void, new_size, layout.align()) as *mut u8
+    }
+}
+
+## does the mi binary contain a call to mi_malloc_aligned?
+call sites to mi_malloc_aligned: 23
+call sites to mi_free:          88
+call sites to mi_realloc_aligned: 1
+
+## are those symbols dynamically imported or statically linked?
+(none dynamically imported => statically linked from libmimalloc-sys)
+
+## enclosing function of a mi_malloc_aligned call site (shows the call is not inlined away)
+  in <_RINvMs6_NtCskswUxNc5YmO_9hashbrown3rawINtB6_8RawTableTNtNtCs3BN1jqgSbDf_5alloc6string6StringyEE14reserve_rehashNCINvNtB8_3map11make_hasherBQ_yNtNtNtCsh0g7Hz38UNf_3std4hash6random11RandomStateE0ECs8KJeUVG1lIN_5yvapp>: 67bb7:	ff 15 3b 85 02 00    	call   *0x2853b(%rip)        # 900f8 <mi_malloc_aligned$got>
+  in <_RINvNtNtCsh0g7Hz38UNf_3std3sys9backtrace28___rust_begin_short_backtraceNCNCNvCs8KJeUVG1lIN_5yvapp11app_threads00yEB1d_>: 69177:	ff 15 7b 6f 02 00    	call   *0x26f7b(%rip)        # 900f8 <mi_malloc_aligned$got>
+  in <_RINvNtNtCsh0g7Hz38UNf_3std3sys9backtrace28___rust_begin_short_backtraceNCNCNvCs8KJeUVG1lIN_5yvapp11app_threads00yEB1d_>: 693b6:	ff 15 3c 6d 02 00    	call   *0x26d3c(%rip)        # 900f8 <mi_malloc_aligned$got>
+=> the call is emitted at every alloc site: cross-language inlining is impossible because
+   libmimalloc-sys compiles C via the cc crate to ordinary object files (no LLVM bitcode),
+   so even 'lto=thin' cannot inline across that boundary.
+
+## LTO setting used for all variants (identical)
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 1
+
+## yimalloc for contrast: Rust->Rust, and its GlobalAlloc impl can inline
+180
+  (call sites to yimalloc symbols; the hot path is partly inlined into std's boxed/vec code)

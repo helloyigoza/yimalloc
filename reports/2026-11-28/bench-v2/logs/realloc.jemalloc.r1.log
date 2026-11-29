@@ -1,0 +1,58 @@
+### bench=realloc variant=jemalloc rep=1 pin=0 ops=100000
+### date_utc=2026-11-29T02:24:34Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 YIMALLOC_BENCH_OPS=100000 taskset -c 0 timeout 120 cargo bench --offline --bench realloc
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/realloc.rs (target/release/build/yimalloc/11f917ad3f155177/out/realloc-11f917ad3f155177)
+# suite=realloc alloc=classical ops=100000 warmup=1 rounds=3 ladder=64..65536 hold=32
+# method: interleaved A/B rounds; every step writes all min(old,new) bytes (full write <= 65536 B);
+#         System uses std::alloc::realloc; yimalloc uses benchmark_realloc; median of 3 measured rounds
+#         YIMALLOC_BENCH_OPS overrides the 50000 default identically for both allocators
+BENCH|suite=realloc|alloc=classical|pattern=grow_shrink|round=1|ops=100000|metric=ns_per_op|value=1026.500|elapsed_ns=102649985|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=system|pattern=grow_shrink|round=1|ops=100000|metric=ns_per_op|value=0.000|elapsed_ns=20|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=classical|pattern=grow_shrink|round=2|ops=100000|metric=ns_per_op|value=1317.403|elapsed_ns=131740319|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=system|pattern=grow_shrink|round=2|ops=100000|metric=ns_per_op|value=0.000|elapsed_ns=20|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=classical|pattern=grow_shrink|round=3|ops=100000|metric=ns_per_op|value=1209.079|elapsed_ns=120907885|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=system|pattern=grow_shrink|round=3|ops=100000|metric=ns_per_op|value=0.000|elapsed_ns=20|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=classical|pattern=grow_shrink|ops=100000|metric=ns_per_op|value=1209.079|median_ns_per_op=1209.079|write_policy=full_min_old_new_bytes|verified=true|stat=median
+BENCH|suite=realloc|alloc=system|pattern=grow_shrink|ops=100000|metric=ns_per_op|value=0.000|median_ns_per_op=0.000|write_policy=full_min_old_new_bytes|verified=true|stat=median
+BENCH|suite=realloc|alloc=classical|pattern=fragmented_rotate|round=1|ops=25000|metric=ns_per_op|value=211.990|elapsed_ns=5299740|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=system|pattern=fragmented_rotate|round=1|ops=25000|metric=ns_per_op|value=255.213|elapsed_ns=6380323|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=classical|pattern=fragmented_rotate|round=2|ops=25000|metric=ns_per_op|value=209.851|elapsed_ns=5246280|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=system|pattern=fragmented_rotate|round=2|ops=25000|metric=ns_per_op|value=273.943|elapsed_ns=6848568|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=classical|pattern=fragmented_rotate|round=3|ops=25000|metric=ns_per_op|value=202.358|elapsed_ns=5058947|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=system|pattern=fragmented_rotate|round=3|ops=25000|metric=ns_per_op|value=272.482|elapsed_ns=6812038|write_policy=full_min_old_new_bytes|verified=true
+BENCH|suite=realloc|alloc=classical|pattern=fragmented_rotate|ops=25000|metric=ns_per_op|value=209.851|median_ns_per_op=209.851|write_policy=full_min_old_new_bytes|verified=true|stat=median
+BENCH|suite=realloc|alloc=system|pattern=fragmented_rotate|ops=25000|metric=ns_per_op|value=272.482|median_ns_per_op=272.482|write_policy=full_min_old_new_bytes|verified=true|stat=median
+
+# ns/op, median of 3 rounds (lower is better); per-round values are in the BENCH| lines
+pattern           | yi_ns/op | sys_ns/op | ratio       | verified
+------------------+----------+-----------+-------------+---------
+grow_shrink       | 1209.079 | 0.000     | 6045394.250 | true    
+fragmented_rotate | 209.851  | 272.482   | 0.770       | true    
+
+# System std::alloc::realloc step cost (reference; full min old/new byte writes)
+BENCH|suite=realloc|alloc=system|size=64|stage=grow_step|metric=ns_per_op|value=24.253|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=128|stage=grow_step|metric=ns_per_op|value=28.190|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=256|stage=grow_step|metric=ns_per_op|value=30.519|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=512|stage=grow_step|metric=ns_per_op|value=36.586|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=1024|stage=grow_step|metric=ns_per_op|value=43.270|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=2048|stage=grow_step|metric=ns_per_op|value=52.364|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=4096|stage=grow_step|metric=ns_per_op|value=84.291|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=8192|stage=grow_step|metric=ns_per_op|value=137.542|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=16384|stage=grow_step|metric=ns_per_op|value=490.566|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=32768|stage=grow_step|metric=ns_per_op|value=901.457|write_policy=full_min_old_new_bytes
+BENCH|suite=realloc|alloc=system|size=65536|stage=grow_step|metric=ns_per_op|value=1086.727|write_policy=full_min_old_new_bytes
+from_B | to_B   | ns/op   
+-------+--------+---------
+64     | 128    | 24.253  
+128    | 256    | 28.190  
+256    | 512    | 30.519  
+512    | 1024   | 36.586  
+1024   | 2048   | 43.270  
+2048   | 4096   | 52.364  
+4096   | 8192   | 84.291  
+8192   | 16384  | 137.542 
+16384  | 32768  | 490.566 
+32768  | 65536  | 901.457 
+65536  | 131072 | 1086.727
+### exit=0

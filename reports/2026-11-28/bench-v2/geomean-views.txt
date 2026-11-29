@@ -1,0 +1,39 @@
+# Impact of excluding confounded / architectural-gap rows
+
+## ALL valid metrics  (n=51 metrics)
+  vs glibc: 0.864x
+  vs mimalloc: 0.800x
+  vs jemalloc: 1.118x
+    alloc_churn  glibc=0.925 mimalloc=0.738 jemalloc=0.902 (n=10)
+    large        glibc=0.088 mimalloc=0.316 jemalloc=1.731 (n=5)
+    latency      glibc=0.830 mimalloc=1.120 jemalloc=1.090 (n=20)
+    micro        glibc=0.773 mimalloc=0.818 jemalloc=1.117 (n=5)
+    mixed        glibc=1.009 mimalloc=0.860 jemalloc=0.925 (n=3)
+    multithread  glibc=2.212 mimalloc=0.667 jemalloc=0.754 (n=4)
+    procon       glibc=2.639 mimalloc=1.563 jemalloc=1.369 (n=3)
+    realloc      glibc=1.010 mimalloc=0.878 jemalloc=1.347 (n=1)
+
+## excluding large 8MiB (glibc dynamic mmap threshold)  (n=50 metrics)
+  vs glibc: 0.973x
+  vs mimalloc: 0.861x
+  vs jemalloc: 1.156x
+    alloc_churn  glibc=0.925 mimalloc=0.738 jemalloc=0.902 (n=10)
+    large        glibc=0.227 mimalloc=0.570 jemalloc=2.255 (n=4)
+    latency      glibc=0.830 mimalloc=1.120 jemalloc=1.090 (n=20)
+    micro        glibc=0.773 mimalloc=0.818 jemalloc=1.117 (n=5)
+    mixed        glibc=1.009 mimalloc=0.860 jemalloc=0.925 (n=3)
+    multithread  glibc=2.212 mimalloc=0.667 jemalloc=0.754 (n=4)
+    procon       glibc=2.639 mimalloc=1.563 jemalloc=1.369 (n=3)
+    realloc      glibc=1.010 mimalloc=0.878 jemalloc=1.347 (n=1)
+
+## excluding all of large  (n=46 metrics)
+  vs glibc: 1.197x
+  vs mimalloc: 0.914x
+  vs jemalloc: 1.051x
+    alloc_churn  glibc=0.925 mimalloc=0.738 jemalloc=0.902 (n=10)
+    latency      glibc=0.830 mimalloc=1.120 jemalloc=1.090 (n=20)
+    micro        glibc=0.773 mimalloc=0.818 jemalloc=1.117 (n=5)
+    mixed        glibc=1.009 mimalloc=0.860 jemalloc=0.925 (n=3)
+    multithread  glibc=2.212 mimalloc=0.667 jemalloc=0.754 (n=4)
+    procon       glibc=2.639 mimalloc=1.563 jemalloc=1.369 (n=3)
+    realloc      glibc=1.010 mimalloc=0.878 jemalloc=1.347 (n=1)

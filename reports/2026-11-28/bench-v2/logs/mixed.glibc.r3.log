@@ -1,0 +1,44 @@
+### bench=mixed variant=glibc rep=3 pin=0 ops=100000
+### date_utc=2026-11-29T02:24:30Z
+### cmd=YIMALLOC_BENCH_OPS=100000 taskset -c 0 timeout 120 cargo bench --offline --bench mixed
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/mixed.rs (target/release/build/yimalloc/613f4a60e00ef6a7/out/mixed-613f4a60e00ef6a7)
+# suite=mixed alloc=classical ops=100000 rss_before=2551808 hwm_before=2551808
+# distribution: 70% <=256B, 20% 272B..7712B, 10% 16KiB..1MiB; interleaved A/B rounds (warmup=1, measured=3, median reported)
+# ops: YIMALLOC_BENCH_OPS overrides the 200000 default identically for every variant; actual ops printed per row
+BENCH|suite=mixed|alloc=classical|mode=short|metric=ns_per_op|value=12.735|mops=78.526|round=1|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=13.523|median_mops=73.946|elapsed_ns=1273464
+BENCH|suite=mixed|alloc=classical|mode=short|metric=ns_per_op|value=13.523|mops=73.946|round=2|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=13.523|median_mops=73.946|elapsed_ns=1352345
+BENCH|suite=mixed|alloc=classical|mode=short|metric=ns_per_op|value=14.296|mops=69.951|round=3|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=13.523|median_mops=73.946|elapsed_ns=1429576
+BENCH|suite=mixed|alloc=classical|mode=short|metric=ns_per_op|value=13.523|mops=73.946|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=13.523|median_mops=73.946|stat=median
+BENCH|suite=mixed|alloc=system|mode=short|metric=ns_per_op|value=5.656|mops=176.798|round=1|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=5.656|median_mops=176.798|elapsed_ns=565616
+BENCH|suite=mixed|alloc=system|mode=short|metric=ns_per_op|value=5.628|mops=177.675|round=2|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=5.656|median_mops=176.798|elapsed_ns=562826
+BENCH|suite=mixed|alloc=system|mode=short|metric=ns_per_op|value=5.774|mops=173.194|round=3|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=5.656|median_mops=176.798|elapsed_ns=577386
+BENCH|suite=mixed|alloc=system|mode=short|metric=ns_per_op|value=5.656|mops=176.798|ops=100000|live_limit=0|victim=immediate_free|peak_rss_delta_bytes=0|median_ns_per_op=5.656|median_mops=176.798|stat=median
+BENCH|suite=mixed|alloc=classical|mode=long|metric=ns_per_op|value=13.558|mops=73.758|round=1|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=2994176|median_ns_per_op=13.584|median_mops=73.618|elapsed_ns=1355785
+BENCH|suite=mixed|alloc=classical|mode=long|metric=ns_per_op|value=14.717|mops=67.949|round=2|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=2994176|median_ns_per_op=13.584|median_mops=73.618|elapsed_ns=1471687
+BENCH|suite=mixed|alloc=classical|mode=long|metric=ns_per_op|value=13.584|mops=73.618|round=3|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=2994176|median_ns_per_op=13.584|median_mops=73.618|elapsed_ns=1358366
+BENCH|suite=mixed|alloc=classical|mode=long|metric=ns_per_op|value=13.584|mops=73.618|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=2994176|median_ns_per_op=13.584|median_mops=73.618|stat=median
+BENCH|suite=mixed|alloc=system|mode=long|metric=ns_per_op|value=27.141|mops=36.844|round=1|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=5066752|median_ns_per_op=27.141|median_mops=36.844|elapsed_ns=2714141
+BENCH|suite=mixed|alloc=system|mode=long|metric=ns_per_op|value=30.365|mops=32.932|round=2|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=5066752|median_ns_per_op=27.141|median_mops=36.844|elapsed_ns=3036535
+BENCH|suite=mixed|alloc=system|mode=long|metric=ns_per_op|value=25.403|mops=39.365|round=3|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=5066752|median_ns_per_op=27.141|median_mops=36.844|elapsed_ns=2540319
+BENCH|suite=mixed|alloc=system|mode=long|metric=ns_per_op|value=27.141|mops=36.844|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=5066752|median_ns_per_op=27.141|median_mops=36.844|stat=median
+BENCH|suite=mixed|alloc=classical|mode=mixed|metric=ns_per_op|value=82.650|mops=12.099|round=1|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=3244032|median_ns_per_op=82.650|median_mops=12.099|elapsed_ns=8264955
+BENCH|suite=mixed|alloc=classical|mode=mixed|metric=ns_per_op|value=85.642|mops=11.676|round=2|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=3244032|median_ns_per_op=82.650|median_mops=12.099|elapsed_ns=8564248
+BENCH|suite=mixed|alloc=classical|mode=mixed|metric=ns_per_op|value=81.337|mops=12.295|round=3|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=3244032|median_ns_per_op=82.650|median_mops=12.099|elapsed_ns=8133683
+BENCH|suite=mixed|alloc=classical|mode=mixed|metric=ns_per_op|value=82.650|mops=12.099|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=3244032|median_ns_per_op=82.650|median_mops=12.099|stat=median
+BENCH|suite=mixed|alloc=system|mode=mixed|metric=ns_per_op|value=75.752|mops=13.201|round=1|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=10420224|median_ns_per_op=68.209|median_mops=14.661|elapsed_ns=7575197
+BENCH|suite=mixed|alloc=system|mode=mixed|metric=ns_per_op|value=65.299|mops=15.314|round=2|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=10420224|median_ns_per_op=68.209|median_mops=14.661|elapsed_ns=6529864
+BENCH|suite=mixed|alloc=system|mode=mixed|metric=ns_per_op|value=68.209|mops=14.661|round=3|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=10420224|median_ns_per_op=68.209|median_mops=14.661|elapsed_ns=6820918
+BENCH|suite=mixed|alloc=system|mode=mixed|metric=ns_per_op|value=68.209|mops=14.661|ops=100000|live_limit=4096|victim=fifo_ring_3of4_or_rng_slot_1of4|peak_rss_delta_bytes=10420224|median_ns_per_op=68.209|median_mops=14.661|stat=median
+
+# median ns/op (lower is better); peak RSS delta vs start of scenario
+alloc    | mode  | ops    | live_limit | median_ns/op | median_Mops/s | peak_rss_delta_B
+---------+-------+--------+------------+--------------+---------------+-----------------
+yimalloc | short | 100000 | 0          | 13.523       | 73.946        | 0               
+system   | short | 100000 | 0          | 5.656        | 176.798       | 0               
+yimalloc | long  | 100000 | 4096       | 13.584       | 73.618        | 2994176         
+system   | long  | 100000 | 4096       | 27.141       | 36.844        | 5066752         
+yimalloc | mixed | 100000 | 4096       | 82.650       | 12.099        | 3244032         
+system   | mixed | 100000 | 4096       | 68.209       | 14.661        | 10420224        
+# final RSS=79196160 peak RSS=79196160
+### exit=0

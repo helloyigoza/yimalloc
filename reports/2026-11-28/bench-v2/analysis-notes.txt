@@ -1,0 +1,19 @@
+summary rows 51 valid 51 excluded 13
+('multithread', 'ops_per_s|scenario=cross_thread_free|threads=1', 'missing reps')
+('multithread', 'ops_per_s|scenario=cross_thread_free|threads=2', 'missing reps')
+('multithread', 'ops_per_s|scenario=cross_thread_free|threads=4', 'missing reps')
+('multithread', 'ops_per_s|scenario=cross_thread_free|threads=8', 'missing reps')
+('realloc', 'ns_per_op|pattern=grow_shrink', 'zero median -> division undefined')
+('rss', 'rss_bytes|phase=allocate|threads=1', 'missing reps')
+('rss', 'rss_bytes|phase=free_all|threads=1', 'missing reps')
+('rss', 'rss_bytes|phase=free_every_other|threads=1', 'missing reps')
+('rss', 'rss_bytes|phase=mt_allocate|threads=4', 'missing reps')
+('rss', 'rss_bytes|phase=mt_free|threads=4', 'missing reps')
+('rss', 'rss_bytes|phase=refill_holes|threads=1', 'missing reps')
+('rss', 'rss_bytes|phase=small_churn_done|threads=1', 'missing reps')
+('rss', 'rss_bytes|phase=small_live_churn|threads=1', 'missing reps')
+noise_control_median_cv=3.02%
+cv 47.7% multithread/ops_per_s|scenario=cross_thread_free|threads=8
+cv 37.7% latency/lat_max|mode=hot|size=64
+cv 35.2% procon/mops|scenario=procon|threads=8
+cv 25.8% latency/lat_max|mode=hot|size=1024

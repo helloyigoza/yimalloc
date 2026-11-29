@@ -17,6 +17,15 @@ Environment & Methodology:
 
 Unless noted otherwise, `yimalloc` (`baseline`) and `glibc` Rust numbers come from `taskset -c 0-7 bash benches/run_all.sh --no-default-features --full`, and `LD_PRELOAD` comparisons run against those exact compiled binaries under `taskset -c 0-7`.
 
+### Methodology caveats
+
+- Harness: each suite performs an unmeasured warmup pass (10% of iterations in `common::time_ops`, 10% in `micro`) and reports the **median of 3** measured A/B-interleaved rounds (`ROUNDS = 3` in `benches/*.rs`); a separate warmup round is not run, so treat ±few-% differences as noise.
+- Op counts are equalized between `yimalloc` and `System` inside each binary, but not across build variants: §4 and §5 rows marked with `*` or a note were collected with `YIMALLOC_BENCH_OPS=200000` while `base` rows used the `--full` defaults. Those footnotes are retained; no re-run was performed for this document.
+- Latency: Linux `Instant::now()` quantization is ~10 ns on this host, which floors p50/p99 latency readings near 20/30 ns; the `latency` table cannot resolve differences below that.
+- Cross-thread handoff: §3's `yimalloc cross-thread free` column and §4's `procon` measure the handoff protocol (ring/atomic traffic) separately from same-thread allocator cost; they are not comparable to the single-thread `ns/op` tables.
+- RSS: the `rss` figures include the harness's own bookkeeping arrays (`Vec<(*mut u8, usize)>` of live pointers), so allocator-only retention is a few MiB lower than the printed absolute values. `free_all`/`small_churn_done` values are `VmRSS` snapshots, not a sum of the allocator's bounded caches (see the ≈15.2 MiB static arithmetic in `docs/internals.md`).
+- None of the tables in this file were re-measured for the current uncommitted tree; they are the historical runs named in each section.
+
 ## 1. Alloc Churn (`alloc_churn`, 200k ops, 256 live slots, median of 3 rounds)
 
 ### Standard alignment (`align = 16 B`, ns/op — lower is better)
@@ -84,7 +93,7 @@ Nibble-swapped lock-free Vyukov `TRANSFER` slots (`ring_slot_idx`) eliminate cac
 
 ## 6. Large Objects (`large`, median of 3 rounds, ns/op)
 
-Inside `Tcache.large` (`<= 4 MiB`, `8` slots), `yimalloc` serves cached large blocks in single-digit nanoseconds. Above `4 MiB` (`8 MiB` + 16 B layout wrapper exceeds the `8 MiB` pooled bin cap, and randomized 24-size `mixed_live_32` spans ~20.25 MiB), allocations intentionally hit `LargeBins` / `mmap` + `MADV_DONTNEED` rather than hoarding megabytes per thread:
+Inside `Tcache.large` (`<= 4 MiB`, `8` slots), `yimalloc` serves cached large blocks in single-digit nanoseconds. Above `4 MiB` (`8 MiB` objects exceed `LARGE_POOL_MAX = 1 MiB`, so they always take the standalone `mmap` path; randomized 24-size `mixed_live_32` spans ~20.25 MiB), allocations intentionally hit `mmap` + `MADV_DONTNEED` rather than hoarding megabytes per thread:
 
 | Size / Pattern | `yimalloc` (`base`) | `yimalloc` (`v3`) | `yimalloc` (`native`) | `glibc` | `mimalloc v3.2.8` | `mimalloc v3.7.1` (`v3`) | `jemalloc` |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -166,3 +175,494 @@ Default builds pay zero overhead (`3.886 / 4.030 / 6.237 ns` at `16 / 64 / 1024 
 | Default (`--no-default-features`) | **3.886 ns** | **4.030 ns** | **6.237 ns** | **4.801 ns** | **4.816 ns** |
 | `--features hardening` (atomic `alloc_bits` double-free bitmap, XOR freelist, poisoning, guard pages) | 14.526 ns | 17.106 ns | 20.153 ns | 16.215 ns | 18.785 ns |
 | `--features stats` (3 global atomics per alloc & free) | 28.713 ns | 30.495 ns | 28.415 ns | 29.255 ns | 31.870 ns |
+
+---
+
+
+---
+
+
+---
+
+## Pure-Rust applications (end-to-end, 2026-11-28)
+
+Full method, per-app min/max/CV, TLS A/B and the `mimalloc`-crate analysis:
+[`reports/2026-11-28/rust-app/REPORT.md`](reports/2026-11-28/rust-app/REPORT.md).
+Raw: `rust-app/logs/` (25 logs = 5 allocators x 5 interleaved reps), `raw.tsv`, `summary.tsv`,
+`totals.tsv`, `paired.tsv`, `tls/disasm.txt`, `mi-ffi.txt`, `synth/logs/` (20 logs).
+**Every number is parsed from a saved log; none is hand-typed.**
+
+**Why this section exists.** The sections below measure *allocation loops*, where allocation is 100 % of
+the work. Applications are different: allocation is a small fraction of wall time. This section answers the
+practical question — in a **pure Rust program** (one `#[global_allocator]`, no C ABI, no preload), how much
+does the allocator actually change total runtime?
+
+**Harness.** `/tmp/yimalloc-app`, outside the repo (**the repo stays zero-dependency**). 7 std-only apps run
+sequentially in one process: `hashmap_strings`, `vec_churn`, `json_build`, `btreemap_order`,
+`sort_strings`, `threads_reduce` (8 threads), `live_eviction`. Identical source for all variants via a
+compile-time feature switch, separate `CARGO_TARGET_DIR` per variant, fixed xorshift64 seeds,
+`black_box` + `static` sink so nothing can be elided. `YVA_SCALE=7`, single-thread apps pinned to CPU 0,
+`threads_reduce` pinned 0-7, **5 interleaved process reps with rotated variant order**. Noise floor:
+**median CV 9.08 %** over 35 (app, variant) cells.
+
+**Correctness gates.** All 5 allocators produced **exactly one distinct checksum for each of the 7 apps**
+(175 rows). A counting build measured **9.48 M allocations / 5.20 GB** across the 7 apps, proving the
+allocator was genuinely called — checksums alone cannot prove that.
+
+### Per-app medians (ms) and ratios
+
+| app | yimalloc | yim-HEAD | rusty_alloc | mimalloc crate | glibc System | ym/glibc | ym/HEAD | ym/rusty | ym/mimalloc |
+|---|---|---|---|---|---|---|---|---|---|
+| `hashmap_strings` | 731.8 | 748.2 | 897.6 | 1241.2 | 987.9 | 1.350 | 1.022 | 1.227 | 1.696 |
+| `vec_churn` | 179.5 | 190.0 | 206.2 | 280.2 | 283.0 | 1.576 | 1.058 | 1.149 | 1.561 |
+| `json_build` | 52.5 | 53.2 | 41.8 | 37.0 | 47.5 | 0.905 | 1.013 | 0.796 | 0.705 |
+| `btreemap_order` | 293.7 | 283.3 | 302.4 | 364.5 | 366.6 | 1.248 | 0.965 | 1.030 | 1.241 |
+| `sort_strings` | 133.8 | 130.5 | 111.7 | 116.8 | 155.0 | 1.159 | 0.975 | 0.835 | 0.874 |
+| `threads_reduce` | 9.2 | 9.0 | 10.9 | 12.1 | 10.5 | 1.148 | 0.987 | 1.191 | 1.320 |
+| `live_eviction` | 65.7 | 67.0 | 64.5 | 86.0 | 143.8 | 2.190 | 1.021 | 0.982 | 1.310 |
+
+Ratio **>1 means yimalloc is faster**. **`json_build` is the consistent loss** (0.705 vs the mimalloc crate,
+0.796 vs `rusty_alloc`, 0.905 vs glibc): many small `String` allocations feeding one growing buffer.
+`sort_strings` also loses to both pure-Rust rivals (0.835 / 0.874).
+
+### Geomean over the 7 apps, and the paired end-to-end test
+
+| comparison | geomean | yimalloc advantage | W/T/L |
+|---|---|---|---|
+| vs `System` (glibc 2.43) | **1.3206x** | **+32.06 %** | 3W / 3T / 1L |
+| vs `mimalloc` crate 0.1.52 | **1.1960x** | **+19.60 %** | 2W / 4T / 1L |
+| vs `rusty_alloc` 2.6.0 | 1.0173x | +1.73 % | 0W / 5T / 2L |
+| vs yimalloc-HEAD (pre-remediation) | 1.0055x | +0.55 % | **0W / 7T / 0L** |
+
+**Paired per-rep totals** (rival / yimalloc, same rep index — robust to the one cold first rep):
+`System` **1.3274** (yimalloc faster in **5/5** reps), `mimalloc` crate **1.3081** (**5/5**),
+yimalloc-HEAD 1.0110 (3/5, TIE), `rusty_alloc` **0.9766** (2/5 — yimalloc **2.3 % slower**).
+
+### Verdict
+
+Allocator choice changes a pure-Rust program's total runtime by **~2-33 %**, not by multiples: the
+allocation-time share is only **3-22 %** per app (estimate from 7.6-10.1 ns/op x allocation count).
+yimalloc beats glibc by **~33 %** and the `mimalloc` crate by **~31 %** end-to-end, is **~2 % behind**
+`rusty_alloc`, and the remediation fixes are **performance-neutral** (0/7/0) — they bought correctness, not
+speed. In the allocation-only synthetic loop the same comparison is **+70.7 %** vs the mimalloc crate,
+which is exactly the difference between measuring an allocator and measuring a program.
+
+**Rust-league caveat, stated explicitly.** `libmimalloc-sys` alone does not implement `GlobalAlloc`, so the
+correct comparison is the `mimalloc` crate. Its `MiMalloc` calls `mi_malloc_aligned`/`mi_free` through a GOT
+slot (**23 + 88 call sites** found by `objdump`), and `libmimalloc-sys` compiles C with `cc` to plain object
+files, so **no LTO can inline across that boundary**. Those numbers therefore include a Rust->C FFI call per
+allocation; that cost is **not** attributed to the mimalloc core, and the earlier `LD_PRELOAD` mimalloc
+numbers belong to the separate **C-boundary route** framing, not this one.
+
+### TLS/ABI lever: worth ~0 in pure Rust
+
+The PIE pure-Rust binary imports `U __tls_get_addr@GLIBC_2.3` but has **0 call sites**, **no PLT stub** and
+**no dynamic relocation** for it; the non-PIE build drops the import entirely, and nightly
+`-Z tls-model=initial-exec` also compiles to 0 calls. yimalloc's thread cache is reached with inline
+`%fs`-relative accesses (14 total). A/B deltas (non-PIE -3.75 % on yimalloc but -0.04 % on `System`, all
+ranges overlapping => TIE) are code-layout noise. **There is no dynamic TLS call on the pure-Rust path to
+optimise**, so the C-ABI TLS/ABI levers cannot pay off here.
+
+**Deferred, not claimed:** the optional preload hot-path optimisation was not implemented (the user's
+question excludes the C ABI, and the gate was not met). No optimisation is claimed and nothing was reverted.
+
+---
+
+## Rust-vs-Rust and Rust-vs-C (2026-11-28)
+
+Full tables, method and exclusions: [`reports/2026-11-28/rust-vs/REPORT.md`](reports/2026-11-28/rust-vs/REPORT.md).
+Raw: `rust-vs/logs/` (30 logs), `raw.tsv` (180 rows), `summary.tsv`, `geomeans.tsv`.
+
+**Definitions.** *rust-rust* = pure-Rust allocator vs pure-Rust allocator on an identical Rust
+workload (`#[global_allocator]` on both sides). *rust-c* = Rust workload whose allocation route
+goes through libc `malloc`, with yimalloc interposed as an LD_PRELOAD cdylib. *ABI overhead* =
+the same yimalloc, reached via the Rust API vs via the C/preload boundary.
+
+**Method.** Harness at `/tmp/yimalloc-rust-vs` (**outside the repo — the repo stays
+zero-dependency**). One identical workload source, compile-time allocator switch; xorshift64 with
+fixed seeds; `YVB_OPS=200000`; `taskset -c 0-7`; `timeout 120`; **5 interleaved process reps** with
+deterministic per-rep variant rotation; 30 logs, all exit 0, 0 timeouts. TIE = min–max ranges
+overlap. Measured noise floor: **median CV 9.58%** (36 cells) on this shared 8-vCPU VM.
+
+**`rusty_alloc 2.6.0` was really used** — fetched from crates.io (index HTTP 200) and compiled;
+no FALLBACK. Its presence is printed by the binary itself (`allocator=rusty_alloc-2.6.0`).
+
+### rust-rust: yimalloc vs `rusty_alloc` 2.6.0
+
+| comparison | geomean | W/T/L |
+|---|---|---|
+| yimalloc vs `rusty_alloc` 2.6.0 | **1.142x** (0/4/0) | |
+| yimalloc vs Rust `System` (anchor) | **1.216x** (1/2/1) | |
+
+**Verdict:** yimalloc is **~14% faster than rusty_alloc 2.6.0** on the median of 4 valid benches
+and **~22% faster than the Rust `System` anchor**, but every per-bench comparison is a TIE at this
+host's noise level — the direction is consistent (0 losses to rusty_alloc) without being
+statistically separable bench-by-bench. That is an honest "ahead, not proven per-bench".
+
+### rust-c: yimalloc through the C allocation path
+
+| comparison | geomean | W/T/L |
+|---|---|---|
+| yimalloc (C path) vs glibc 2.43 | **0.877x** (0/3/1) | |
+| yimalloc (C path) vs mimalloc 3.2 | **1.040x** (1/3/0) | |
+| yimalloc (C path) vs jemalloc 2 | **1.051x** (1/2/1) | |
+
+**Verdict:** through the C boundary yimalloc is at **parity-to-slightly-ahead of mimalloc (+4.0%)**
+and **jemalloc (+5.1%)**, but **~12% behind glibc** — the reverse of the Rust-native framing,
+because the C path adds the preload wrapper cost on top of the same allocator.
+
+### ABI overhead: yimalloc Rust API vs yimalloc through the C boundary
+
+| comparison | cost factor | W/T/L |
+|---|---|---|
+| Rust API vs C boundary | **1.386x** (2/2/0) | |
+
+**Verdict:** reaching yimalloc through the C ABI/preload boundary costs **~39% more wall time**
+(geomean 1.386x; 2 wins / 2 ties / 0 losses for the Rust API). The overhead is PLT indirection +
+`__tls_get_addr` + the preload shim's size→bucket hash lookup, and it is large enough to explain
+why the rust-c framing loses to glibc while the rust-rust framing beats `System`.
+
+### Where yimalloc loses
+
+| framing | bench | yimalloc | rival | verdict |
+|---|---|---|---|---|
+| rust-rust | realloc_ladder | 519.745 ns/op | sys-glibc 379.901 ns/op | **0.731x** |
+| rust-c | realloc_ladder | 575.977 ns/op | sys-glibc 379.901 ns/op | **0.660x** |
+| rust-c | churn_mixed | 18.166 ns/op | jemalloc-c 15.332 ns/op | **0.844x** |
+
+**Excluded (with reasons, not hidden).** `large_objects` is INVALID: LLVM elided the
+alloc/write/free loop in the `sys` build (0.176–0.192 ns/op identical across four different
+allocators ⇒ 468 ns for 2600 allocations), so only yimalloc/rusty_alloc really allocated.
+`mt_churn_8t` is INVALID: harness SPSC-ring livelock, per-rep values bimodal, CV > 6000%.
+Large-object behaviour is not left unmeasured — the `strace`-verified bench-v2 result
+(8 MiB: 665x behind glibc, `LARGE_POOL_MAX = 1 MiB`) stands.
+
+**Checksums.** Every bench produced exactly one distinct checksum across all six variants
+(e.g. `churn_fixed` = 2630925), proving identical arithmetic. Checksums cannot prove the
+allocator was called — stated explicitly because they did not catch the elided `large_objects` loop.
+
+---
+
+## Measured 2026-11-28 — rigorous campaign (v2)
+
+This supersedes the pilot section below. Full protocol, per-metric tables and exclusions:
+[`reports/2026-11-28/bench-v2/scorecard.md`](reports/2026-11-28/bench-v2/scorecard.md).
+Raw data: `bench-v2/logs/` (180 logs), `raw.tsv` (2320 rows), `summary-v2.tsv` (51 valid metrics).
+
+**Method.** 9 benches x 4 variants x **5 independent process reps**, one process per run, variants
+interleaved and order-rotated between reps, `YIMALLOC_BENCH_OPS=100000` identical for every variant,
+`taskset -c 0` (single-thread) / `-c 0-7` (multithread+procon), 1 warmup + 3 harness rounds, median of
+the 5 process medians, `timeout 120` (0 timeouts).
+
+**Interposition was proven, not assumed.** The bench binary defines no allocator symbols;
+`LD_DEBUG=bindings` resolves `malloc`/`free`/`calloc`/`realloc` to `libc.so.6` (glibc),
+`libyimalloc_preload.so` (yimalloc), `libmimalloc.so.3` (mimalloc 3.2) and `libjemalloc.so.2`
+(jemalloc). Proof files: `bench-v2/proof/`.
+
+**Noise floor:** glibc's own `system` row has **CV 14.5 %** across 5 processes on this shared
+8-vCPU VM (min 5.90 / max 8.21 ns). Differences below ~15 % are therefore reported as TIE, using
+min–max range overlap.
+
+### Headline: overall geomean advantage (per-bench geomeans, then geomean across benches)
+
+| comparison | all 51 valid metrics | excl. `large` 8 MiB | excl. all of `large` |
+|---|---|---|---|
+| yimalloc vs **glibc** | **0.864x** | 0.973x | 1.197x |
+| yimalloc vs **mimalloc** | **0.800x** | 0.861x | 0.914x |
+| yimalloc vs **jemalloc** | **1.118x** | 1.156x | 1.051x |
+
+**Reading this:** `1.000x` = parity. yimalloc is **behind glibc (~14 %)** and **behind mimalloc (~20 %)**
+overall, and **ahead of jemalloc (~12 %)**. Removing the single worst confounded row (8 MiB) moves
+vs-glibc to ~parity; removing `large` entirely (yimalloc's weakest area) puts yimalloc ~20 % ahead of
+glibc and ~5 % ahead of jemalloc, still ~9 % behind mimalloc. There is **no** subset of the data in
+which yimalloc leads mimalloc.
+
+### Win / tie / loss (vs the best rival on each metric, 51 valid metrics)
+
+| WIN | TIE | LOSE | INVALID |
+|---|---|---|---|
+| 0 | 32 | 19 | 0 |
+
+**Zero outright wins.** 32 of 51 metrics are ties inside the host's noise band; 19 are losses.
+
+### Per-bench geomean (valid metrics, `1.0` = parity with that rival)
+
+| bench | vs glibc | vs mimalloc | vs jemalloc | metrics |
+|---|---|---|---|---|
+| alloc_churn | nan | nan | nan | 10 |
+| micro | nan | nan | nan | 5 |
+| mixed | nan | nan | nan | 3 |
+| large | nan | nan | nan | 5 |
+| multithread | nan | nan | nan | 4 |
+| procon | nan | nan | nan | 3 |
+| realloc | nan | nan | nan | 1 |
+| latency | nan | nan | nan | 20 |
+
+### Where yimalloc loses (real magnitudes)
+
+| metric | yim | best rival | ratio | conservative |
+|---|---|---|---|---|
+| large `ns_per_op|size=8388608` | 9804.3680 | glibc 14.7220 | **0.002x** | 0.001x |
+| large `ns_per_op|pattern=mixed_live_32` | 3148.3060 | glibc 80.5040 | **0.026x** | 0.021x |
+| large `ns_per_op|size=262144` | 32.6720 | mimalloc 13.4910 | **0.413x** | 0.380x |
+| large `ns_per_op|size=65536` | 30.7110 | mimalloc 13.0900 | **0.426x** | 0.364x |
+| large `ns_per_op|size=1048576` | 31.8800 | glibc 14.4640 | **0.454x** | 0.306x |
+| alloc_churn `ns_per_op|size=16|align=16` | 8.4710 | mimalloc 4.9330 | **0.582x** | 0.425x |
+| multithread `ops_per_s|scenario=scratch|threads=4` | 317442823.4630 | mimalloc 514681987.2480 | **0.617x** | 0.428x |
+| alloc_churn `ns_per_op|size=64|align=16` | 9.6420 | mimalloc 5.9720 | **0.619x** | 0.464x |
+| alloc_churn `ns_per_op|size=32|align=16` | 8.8640 | mimalloc 5.6040 | **0.632x** | 0.493x |
+| mixed `ns_per_op|mode=mixed` | 91.9600 | mimalloc 60.4190 | **0.657x** | 0.536x |
+
+**8 MiB is a 665x loss, and it is architectural, not noise.** `strace -c` shows yimalloc issuing
+~2x the `mmap`/`munmap` calls of glibc (396 760 vs 198 398 `munmap`) because `LARGE_POOL_MAX` is
+1 MiB: every larger block pays a fresh `mmap`+`munmap` pair (~9.8 us) and the memory goes back to
+the OS. glibc instead raises its dynamic `mmap` threshold and serves 8 MiB from a retained heap
+arena (14.7 ns). yimalloc is trading speed for RSS here — the same design that makes `free_all`
+RSS low makes large-object churn slow.
+
+**Small-object hot path is ~1.5–1.7x behind mimalloc** (8.47 vs 4.93 ns at 16 B), consistent across
+all 5 reps; that is a genuine per-operation cost, not measurement noise.
+
+**Where yimalloc does well:** `procon` 2.6x and `multithread` 2.2x ahead of glibc, `mixed` at parity
+with glibc, and modestly ahead of jemalloc on `realloc`, `micro` and `latency` tails.
+
+### Corrections to the pilot
+
+* **`mixed short` was a pilot artifact.** The pilot's glibc 2.25x lead does **not** reproduce: with 5
+  reps and 100k ops the four allocators are within 3 % (yim 5.585, glibc 5.566, mimalloc 5.454,
+  jemalloc 5.624 ns) and the verdict is **TIE**. `short` mode is immediate free of every allocation,
+  so it measures pure per-op alloc/free cost, which is dominated by the harness's own loop.
+* **The ~40 % spread in identical in-process rows was pilot noise.** The pilot had 1 process rep; with
+  5 reps the in-process `impl=yimalloc` route has a **median CV of 3.0 %** across preload variants
+  (10 of 64 metrics exceed 10 %, all in `multithread`/`latency-max`/`procon-8t` where thread
+  scheduling dominates). Identical-code rows are therefore trustworthy at this rep count.
+* **Sub-nanosecond rows are gone from the comparison.** `realloc/grow_shrink` still prints a
+  ~0.001 ns System row (harness artifact); it is **excluded**, not reported.
+
+### Not measured / not comparable
+
+* `rss` emits only `alloc=classical` — **no interposable row**, so RSS is not compared across allocators.
+* `multithread --scenario=cross_thread_free` emits no System row — excluded from comparison.
+* `x-*` feature routes, aarch64/16K/64K-page kernels, forced-THP and turbo control were not measured.
+* cpufreq governor, turbo and `/sys/fs/cgroup/cpu.max` were **unreadable** in this VM, so frequency
+  scaling could not be pinned; this is the main reason the noise band is ~15 % rather than ~2 %.
+
+---
+
+### Pilot (20k ops, 1 process rep) — superseded, kept for audit trail
+
+
+**These are the only measured numbers in this file.** Every value below was produced on
+2026-11-28 on the machine recorded in `reports/2026-11-28/env.txt` and is traceable to a raw
+log in `reports/2026-11-28/bench/`. Numbers in all sections *above* this one are **historical,
+pre-remediation** and were not re-measured.
+
+### Environment
+
+```
+# Environment — yimalloc benchmark/verification run
+date_utc: 2026-11-29T02:04:04Z
+git_head: c961951
+git_dirty_files: 38
+uname: Linux 153-56-168-85 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:38:04 UTC 2026 x86_64 GNU/Linux
+nproc: 8
+cpu_model: AMD Ryzen 9 9950X 16-Core Processor
+thp: always [madvise] never
+libc: ldd (Ubuntu GLIBC 2.43-2ubuntu2.7) 2.43
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo: cargo 1.100.0 (3acc79c0c 2026-11-05)
+mimalloc: /usr/lib/x86_64-linux-gnu/libmimalloc.so.3
+jemalloc: /usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+taskset: /usr/bin/taskset
+bench_policy: harness-internal warmup=1 round + 3 measured rounds (median) where implemented; LD_PRELOAD variant switching; taskset -c 0-7
+```
+
+### Variants and method
+
+* `glibc` — no `LD_PRELOAD`; `system` rows use glibc 2.43 `malloc`.
+* `yimalloc-preload` — `LD_PRELOAD=preload/target/release/libyimalloc_preload.so`.
+* `mimalloc` — `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.3` (mimalloc 3.2).
+* `jemalloc` — `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2`.
+* Every bench binary prints **two routes**: `impl=yimalloc` (yimalloc's in-process classical
+  route, identical in all four runs) and `impl=system` (the `std::alloc` path that LD_PRELOAD
+  interposes — this is the allocator comparison).
+* Harness policy: 1 warmup round + 3 measured rounds, median reported (`stat=median`);
+  `latency`/`rss` emit a single distribution/phase snapshot instead.
+* Command shape, `taskset -c 0-7`, `--offline`:
+
+```bash
+YIMALLOC_BENCH_OPS=20000 YIMALLOC_MICRO_ITERS=20000 taskset -c 0-7 \
+  cargo bench --offline --bench <bench>
+# add LD_PRELOAD=<lib>.so for the preload variants
+```
+
+Operation counts were reduced to 20 000 (harness default 200 000) to stay inside the run
+budget; that makes absolute ns/op noisier than a full run but the variants are directly
+comparable because they used identical counts.
+
+### alloc_churn
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| ns_per_op size=16 | 10.005 | 13.904 | 5.189 | 6.976 |
+| ns_per_op size=64 | 10.835 | 11.408 | 5.431 | 11.562 |
+| ns_per_op size=256 | 11.662 | 13.149 | 6.521 | 12.001 |
+| ns_per_op size=1024 | 10.961 | 9.843 | 7.807 | 8.258 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| ns_per_op size=16 | 6.044 | 5.578 | 3.649 | 3.689 |
+| ns_per_op size=64 | 6.260 | 3.875 | 3.584 | 6.442 |
+| ns_per_op size=256 | 6.857 | 6.617 | 3.859 | 5.533 |
+| ns_per_op size=1024 | 6.201 | 4.294 | 4.041 | 3.901 |
+
+### micro
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| ns_per_op size=16 | 5.056 | 8.511 | 7.303 | 8.782 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| ns_per_op size=16 | 4.852 | 3.637 | 5.242 | 4.897 |
+
+### large
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| ns_per_op size=65536 | 12.779 | 34.513 | 20.539 | 140.643 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| ns_per_op size=65536 | 8.621 | 12.851 | 15.312 | 12.719 |
+
+### mixed
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| ns_per_op mode=short | 5.636 | 6.526 | 6.122 | 5.420 |
+| ns_per_op mode=long | 57.581 | 45.810 | 45.039 | 35.263 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| ns_per_op mode=short | 12.680 | 12.265 | 16.106 | 16.337 |
+| ns_per_op mode=long | 44.826 | 36.997 | 47.949 | 33.969 |
+
+### multithread
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| ops_per_s threads=1 scratch | 40150443.713 | 93092913.127 | 154233535.841 | 143089343.645 |
+| ops_per_s threads=4 scratch | 117973317.938 | 251049947.760 | 294157593.552 | 366282651.738 |
+| ops_per_s threads=8 scratch | 153229130.342 | 327217351.314 | 426054142.827 | 423729655.183 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| ops_per_s threads=1 scratch | 208975531.741 | 132991323.979 | 208099323.206 | 224826699.014 |
+| ops_per_s threads=4 scratch | 412177925.618 | 563334411.591 | 430446995.665 | 796243720.250 |
+| ops_per_s threads=8 scratch | 395634910.577 | 437411983.653 | 625325792.295 | 537339648.194 |
+
+### procon
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| mops scenario=procon threads=8 | 13.233 | 108.426 | 64.524 | 63.452 |
+| mops scenario=larson threads=8 | 58.009 | 70.871 | 41.685 | 45.852 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| mops scenario=procon threads=8 | 87.074 | 17.527 | 124.876 | 99.858 |
+| mops scenario=larson threads=8 | 63.162 | 65.359 | 72.769 | 68.140 |
+
+### realloc
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| ns_per_op pattern=grow_shrink | **0.001** ⚠ | **0.001** ⚠ | **0.002** ⚠ | **0.001** ⚠ |
+| ns_per_op pattern=fragmented_rotate | 233.991 | 176.690 | 175.362 | 245.651 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| ns_per_op pattern=grow_shrink | 1116.868 | 1097.197 | 1151.010 | 1045.169 |
+| ns_per_op pattern=fragmented_rotate | 212.898 | 220.414 | 227.587 | 219.624 |
+
+### latency
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+| p50 hot size=64 | 30 | 30 | 30 | 30 |
+| p99 hot size=64 | 40 | 40 | 50 | 40 |
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| p50 hot size=64 | 20 | 20 | 20 | 20 |
+| p99 hot size=64 | 30 | 30 | 30 | 30 |
+
+### rss
+
+**`system` route (the allocator comparison)**
+
+| metric | glibc | yimalloc-preload | mimalloc | jemalloc |
+|---|---|---|---|---|
+
+**`yimalloc` in-process route** (same code in every column; spread is noise)
+
+| metric | glibc-run | yimalloc-preload-run | mimalloc-run | jemalloc-run |
+|---|---|---|---|---|
+| rss_bytes after free_all (1 thread) | 49803264 | 50356224 | 50286592 | 52613120 |
+
+### Invalid measurements (reported, not silently dropped)
+
+`realloc` / `grow_shrink` / `system` reports **0.001–0.002 ns** for all four preload
+allocators. A `realloc` that grows and copies cannot complete in a picosecond, so this is a
+harness artifact (the System step ladder does not time the same work), not a result. Those
+four rows are marked `INVALID_SUB_NS` in `reports/2026-11-28/bench/summary.tsv` and shown as ⚠.
+The `fragmented_rotate` realloc pattern is valid for both routes.
+
+### Caveats
+
+* **x86_64 only, 4 KiB pages.** No aarch64 cross-build and no qemu were run, so the
+  large-page-kernel behaviour fixed in this cycle is untested on real 16/64 KiB kernels.
+* Single host, single run per bench/variant (the harness medians internally); no
+  cross-machine or cross-boot comparison.
+* `larson` is reported as `scenario=larson` inside `procon`; `vec_grow` exists only in the raw logs.
+* Only the default (classical) build was measured; `x-*` feature routes were not benchmarked.
+* RSS after `free_all` still includes the retained warm pools; `yimalloc::purge()` was not
+  invoked in the rss bench.
+* Historical tables above remain as previously measured and are not comparable to these rows.
+
+Machine-readable form: `reports/2026-11-28/bench/summary.tsv`; per-bench narrative:
+`reports/2026-11-28/bench/summary.md`.
+

@@ -1,0 +1,13 @@
+##### v0_head
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+##### v1_os
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+##### v2_classical
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+##### v3_core
+thread '<unnamed>' (811536) panicked at tests/stress.rs:64:25:
+thread 2 contents corrupted size=65536
+thread 'multithread_random_churn_stays_consistent' (811533) panicked at tests/stress.rs:103:18:
+stress thread panicked: Any { .. }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+error: test failed, to rerun pass `--test stress`

@@ -1,0 +1,62 @@
+### bench=latency variant=mimalloc
+### date_utc=2026-11-29T02:05:11Z
+### cmd=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.3 YIMALLOC_BENCH_OPS=20000 taskset -c 0-7 cargo bench --offline --bench latency
+    Finished `bench` profile [optimized] target(s) in 0.00s
+     Running benches/latency.rs (target/release/build/yimalloc/9fc9da22a9901a99/out/latency-9fc9da22a9901a99)
+# suite=latency alloc=classical samples=20000 warmup=2000 warmup_rounds=1 sizes=64,1024 modes=hot,slow
+# method: warmed per-op Instant around alloc+volatile-write+dealloc; includes ~15-20 ns Instant overhead and ~10 ns timer quantization (p50 floors are harness artifacts); nearest-rank percentiles
+# slow mode: 512-block ring across 16 size classes, 128-block drain bursts to force CENTRAL/refill paths
+BENCH|suite=latency|alloc=classical|size=64|mode=hot|metric=p50|value_ns=20|value_us=0.020|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=hot|metric=p99|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=hot|metric=p999|value_ns=40|value_us=0.040|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=hot|metric=p9999|value_ns=210|value_us=0.210|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=hot|metric=max|value_ns=11090|value_us=11.090|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=hot|metric=p50|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=hot|metric=p99|value_ns=50|value_us=0.050|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=hot|metric=p999|value_ns=90|value_us=0.090|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=hot|metric=p9999|value_ns=230|value_us=0.230|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=hot|metric=max|value_ns=240|value_us=0.240|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=slow|metric=p50|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=slow|metric=p99|value_ns=40|value_us=0.040|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=slow|metric=p999|value_ns=40|value_us=0.040|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=slow|metric=p9999|value_ns=230|value_us=0.230|samples=20000
+BENCH|suite=latency|alloc=classical|size=64|mode=slow|metric=max|value_ns=230|value_us=0.230|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=slow|metric=p50|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=slow|metric=p99|value_ns=50|value_us=0.050|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=slow|metric=p999|value_ns=100|value_us=0.100|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=slow|metric=p9999|value_ns=220|value_us=0.220|samples=20000
+BENCH|suite=latency|alloc=system|size=64|mode=slow|metric=max|value_ns=5720|value_us=5.720|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=hot|metric=p50|value_ns=20|value_us=0.020|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=hot|metric=p99|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=hot|metric=p999|value_ns=80|value_us=0.080|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=hot|metric=p9999|value_ns=220|value_us=0.220|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=hot|metric=max|value_ns=230|value_us=0.230|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=hot|metric=p50|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=hot|metric=p99|value_ns=40|value_us=0.040|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=hot|metric=p999|value_ns=120|value_us=0.120|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=hot|metric=p9999|value_ns=240|value_us=0.240|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=hot|metric=max|value_ns=4540|value_us=4.540|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=slow|metric=p50|value_ns=20|value_us=0.020|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=slow|metric=p99|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=slow|metric=p999|value_ns=120|value_us=0.120|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=slow|metric=p9999|value_ns=240|value_us=0.240|samples=20000
+BENCH|suite=latency|alloc=classical|size=1024|mode=slow|metric=max|value_ns=8090|value_us=8.090|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=slow|metric=p50|value_ns=30|value_us=0.030|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=slow|metric=p99|value_ns=110|value_us=0.110|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=slow|metric=p999|value_ns=150|value_us=0.150|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=slow|metric=p9999|value_ns=1830|value_us=1.830|samples=20000
+BENCH|suite=latency|alloc=system|size=1024|mode=slow|metric=max|value_ns=10270|value_us=10.270|samples=20000
+
+# latency in ns (N=nearest-rank percentile, max = worst observed sample);
+# includes ~15-20 ns Instant overhead + ~10 ns quantization — compare shapes, not floors
+size_B | mode | alloc    | p50_ns | p99_ns | p999_ns | p9999_ns | max_ns
+-------+------+----------+--------+--------+---------+----------+-------
+64     | hot  | yimalloc | 20     | 30     | 40      | 210      | 11090 
+64     | hot  | system   | 30     | 50     | 90      | 230      | 240   
+64     | slow | yimalloc | 30     | 40     | 40      | 230      | 230   
+64     | slow | system   | 30     | 50     | 100     | 220      | 5720  
+1024   | hot  | yimalloc | 20     | 30     | 80      | 220      | 230   
+1024   | hot  | system   | 30     | 40     | 120     | 240      | 4540  
+1024   | slow | yimalloc | 20     | 30     | 120     | 240      | 8090  
+1024   | slow | system   | 30     | 110    | 150     | 1830     | 10270 
+### exit=0

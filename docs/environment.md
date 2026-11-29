@@ -128,62 +128,7 @@ miri 0.1.0 (6c709eb428 2026-11-25)
 
 Note: no 1.80 toolchain is installed; MSRV `1.80` (`Cargo.toml`) uses `offset_of!` (1.77+) and const-repeat expressions (1.79+), and is satisfied by the installed `1.100.0` toolchain. Clippy/rustfmt available on stable; Miri available only on nightly.
 
-## 4. Criterion availability probe
-
-Probe performed **outside the repository** (`/tmp/probe-criterion`), then deleted. Exact commands:
-
-```console
-$ rm -rf /tmp/probe-criterion
-$ mkdir -p /tmp/probe-criterion
-$ cd /tmp/probe-criterion
-$ cargo init --lib --quiet
-$ printf '\ncriterion = "0.5"\n' >> Cargo.toml
-$ cat Cargo.toml
-[package]
-name = "probe-criterion"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-
-criterion = "0.5"
-
-$ timeout 120 cargo fetch --quiet
-$ echo $?
-0
-
-$ timeout 120 cargo build --release --quiet
-warning: unused dependency `criterion`
- --> Cargo.toml:8:1
-  |
-8 | criterion = "0.5"
-  | ^^^^^^^^^^^^^^^^^
-  |
-  = note: `cargo::unused_dependencies` is set to `warn` by default
-help: consider removing the dependency on `criterion`
-
-$ grep -A1 'name = "criterion"' Cargo.lock | head -3
-name = "criterion"
-version = "0.5.1"
-
-$ ls ~/.cargo/registry/src/*/ 2>/dev/null | grep -i -E 'criterion|plotters|tinytemplate'
-criterion-0.5.1
-criterion-plot-0.5.0
-plotters-0.3.7
-plotters-backend-0.3.7
-plotters-svg-0.3.7
-tinytemplate-1.2.1
-
-$ rm -rf /tmp/probe-criterion
-$ test -e /tmp/probe-criterion && echo yes || echo no
-no
-```
-
-(`~/.cargo/registry/cache/*/` was also listed; it contains criterion-0.5.1.crate among many pre-cached crates.)
-
-**VERDICT: CRITERION AVAILABLE** — `cargo fetch` and `cargo build --release` both succeed with criterion 0.5.1 (0.5.x resolves to 0.5.1), and the dependency tree is present in the local registry cache, so the bench harness can use criterion without a network dependency.
-
-## 5. CPU pinning
+## 4. CPU pinning
 
 ```console
 $ taskset -c 0 echo 'taskset works on cpu0'
@@ -193,4 +138,4 @@ $ taskset --version
 taskset from util-linux 2.41.3
 ```
 
-`taskset` is available; pinning with `taskset -c 0-7 <command>` is possible. Criterion itself does not pin threads automatically — any pinned run must be recorded explicitly as pinned vs unpinned.
+`taskset` is available; pinning with `taskset -c 0-7 <command>` is possible. The benchmark harness does not pin threads itself — any pinned run must be recorded explicitly as pinned vs unpinned.

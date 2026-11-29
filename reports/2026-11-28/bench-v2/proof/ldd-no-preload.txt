@@ -1,0 +1,1 @@
+	libc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x000076624ea00000)
