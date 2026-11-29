@@ -59,8 +59,10 @@ pub use stats::{
 ///
 /// Explicitly NOT drained by this function:
 /// - per-thread allocator caches: the classical `Tcache` bins/spares and its
-///   8-slot large-block cache (`MAX_LARGE_BYTES = 4 MiB`) — live threads keep
-///   these by design and release them only on thread exit,
+///   8-slot large-block cache (`TCACHE_LARGE_BUDGET = 256 KiB`) — live threads
+///   keep these by design and release them only on thread exit. Retention is
+///   bounded by the per-thread budgets (`TCACHE_BIN_BUDGET` / large budget),
+///   observable via [`cached_bytes_current_thread`],
 /// - the lock-free `TRANSFER` rings (cross-thread batch handoff), which may
 ///   hold blocks parked by threads that are still running,
 /// - any state owned by the experimental modules (`x-freelist`, `x-transfer`,
@@ -84,6 +86,19 @@ pub fn purge() -> usize {
     freed += crate::os::purge_large_bins();
     freed += crate::os::purge_warm_pools();
     freed
+}
+
+/// Bytes currently retained in this thread's classical caches: small-class
+/// `bins` + `spares` plus the large-block slots. Returns 0 on a thread whose
+/// allocator cache is not armed, and is panic-free during TLS teardown.
+///
+/// Per-thread retention is bounded by `TCACHE_BIN_BUDGET` (256 KiB) for small
+/// blocks and `TCACHE_LARGE_BUDGET` (256 KiB) for large blocks; the value may
+/// briefly exceed the small-block budget by the class currently being freed
+/// into.
+#[doc(hidden)]
+pub fn cached_bytes_current_thread() -> usize {
+    classical::cached_bytes_current_thread()
 }
 
 /// Register `pthread_atfork` handlers that serialize the allocator's internal

@@ -12,8 +12,11 @@
 //!   `class_size(c)` apart, so every block is aligned to the class's natural
 //!   alignment on both 32-bit and 64-bit targets.
 //! * **Thread cache.** Two-list per-class LIFO cache (`head` up to `batch(c)`,
-//!   plus a `batch(c)`-sized `spare` list for O(1) batch transfer/flush), plus
-//!   an 8-slot large-block reuse cache (`<= 4 MiB`, disabled under `hardening`).
+//!   plus a small retained `spare` list for O(1) batch transfer/flush), plus
+//!   an 8-slot large-block reuse cache (`<= 256 KiB`, disabled under
+//!   `hardening`). A per-thread byte budget (`TCACHE_BIN_BUDGET`, enforced on
+//!   the dealloc/refill slow paths only) bounds the bins+spares retention of a live
+//!   thread; `purge()` still cannot reach per-thread state.
 //!   The alloc/free hit paths touch only thread-local memory: no atomics, no
 //!   locks, no page-header load, no division.
 //! * **Transfer & reclamation.** A 4-shard lock-free Vyukov bounded MPMC ring
@@ -69,8 +72,20 @@ const fn build_max_chains() -> [usize; SMALL_CLASSES] {
 static MAX_CHAINS: [usize; SMALL_CLASSES] = build_max_chains();
 
 /// Per-thread large-block cache parameters.
+///
+/// `TCACHE_LARGE_BUDGET` is a hard per-thread retention cap: a free whose size
+/// does not fit under it is handed to `os::big_dealloc` instead of being cached,
+/// so live threads cannot accumulate megabytes of large-object garbage. It is
+/// deliberately far below the historical 4 MiB: the budget exists to bound idle
+/// RSS, not to maximise reuse hit rate.
 const LARGE_SLOTS: usize = 8;
-const MAX_LARGE_BYTES: usize = 4 * 1024 * 1024;
+const TCACHE_LARGE_BUDGET: usize = 256 * 1024;
+
+/// Total per-thread byte budget for cached small blocks (`bins` + `spares`).
+///
+/// Enforced on the slow paths only (see [`flush_coldest`]); the hot
+/// alloc/free path only maintains [`Tcache::cached_bytes`] with one add/sub.
+const TCACHE_BIN_BUDGET: usize = 256 * 1024;
 
 /// Per-class thread-cache cap: ~16 KiB of blocks, clamped to 4..=128 blocks.
 const fn cap_of(c: usize) -> u32 {
@@ -949,6 +964,8 @@ struct Tcache {
     spares: [usize; SMALL_CLASSES],
     large: [LargeSlot; LARGE_SLOTS],
     large_bytes: usize,
+    /// Σ over classes of `(blocks in bins[c] + blocks in spares[c]) * class_size(c)`.
+    cached_bytes: usize,
     large_cursor: usize,
     state: u8,
     shard: u8,
@@ -961,6 +978,7 @@ thread_local! {
             spares: [0; SMALL_CLASSES],
             large: [LargeSlot::EMPTY; LARGE_SLOTS],
             large_bytes: 0,
+            cached_bytes: 0,
             large_cursor: 0,
             state: FRESH,
             shard: u8::MAX,
@@ -971,6 +989,61 @@ thread_local! {
 #[inline(always)]
 fn tcache() -> *mut Tcache {
     TC.with(UnsafeCell::get)
+}
+
+/// Bytes currently retained in this thread's classical caches (small bins +
+/// spares + large-block slots); 0 when the cache is FRESH or DEAD. Panic-free
+/// during TLS teardown (`try_with`).
+pub(crate) fn cached_bytes_current_thread() -> usize {
+    TC.try_with(|cell| {
+        // SAFETY: reads this thread's own cache state only.
+        let tc = unsafe { &*cell.get() };
+        if tc.state == FRESH || tc.state == DEAD {
+            0
+        } else {
+            tc.cached_bytes + tc.large_bytes
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Number of blocks in a 0-terminated free chain.
+///
+/// # Safety
+/// `head` is 0 or the head of a chain of free blocks of one class.
+unsafe fn chain_blocks(mut head: usize) -> usize {
+    let mut n = 0usize;
+    while head != 0 {
+        n += 1;
+        // SAFETY: caller guarantees a well-formed free chain.
+        head = unsafe { next_of(head) };
+    }
+    n
+}
+
+/// Account `blocks` newly cached blocks of class `c`.
+#[inline(always)]
+fn cache_add(tc: &mut Tcache, c: usize, blocks: usize) {
+    if blocks != 0 {
+        tc.cached_bytes += blocks * class_size(c);
+    }
+}
+
+/// Account `blocks` blocks leaving the cache of class `c`.
+///
+/// # Safety
+/// Caller must have removed exactly `blocks` blocks of class `c` from
+/// `bins[c]`/`spares[c]`, so the counter cannot underflow.
+#[inline(always)]
+unsafe fn cache_sub(tc: &mut Tcache, c: usize, blocks: usize) {
+    if blocks != 0 {
+        let bytes = blocks * class_size(c);
+        debug_assert!(
+            tc.cached_bytes >= bytes,
+            "tcache accounting underflow (class {c}, {blocks} blocks)"
+        );
+        tc.cached_bytes -= bytes;
+    }
 }
 
 /// Try popping an exact-layout large block from this thread's large cache.
@@ -1019,12 +1092,12 @@ fn large_cache_evict_and_push(t: *mut Tcache, ptr: *mut u8, size: usize, align: 
                 if empty_idx.is_none() {
                     empty_idx = Some(idx);
                 }
-                if tc.large_bytes + size <= MAX_LARGE_BYTES {
+                if tc.large_bytes + size <= TCACHE_LARGE_BUDGET {
                     break;
                 }
             }
         }
-        if tc.large_bytes + size <= MAX_LARGE_BYTES {
+        if tc.large_bytes + size <= TCACHE_LARGE_BUDGET {
             if let Some(i) = empty_idx {
                 tc.large[i] = LargeSlot {
                     ptr: ptr as usize,
@@ -1052,7 +1125,7 @@ fn large_cache_evict_and_push(t: *mut Tcache, ptr: *mut u8, size: usize, align: 
 /// Try caching a freed large block; returns `true` if retained, `false` if caller must free.
 #[inline(always)]
 pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool {
-    if cfg!(feature = "hardening") || size > MAX_LARGE_BYTES {
+    if cfg!(feature = "hardening") || size > TCACHE_LARGE_BUDGET {
         return false;
     }
     let t = tcache();
@@ -1063,7 +1136,7 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
     if tc.state == DEAD {
         return false;
     }
-    if tc.large_bytes + size <= MAX_LARGE_BYTES {
+    if tc.large_bytes + size <= TCACHE_LARGE_BUDGET {
         for slot in &mut tc.large {
             if slot.ptr == 0 {
                 *slot = LargeSlot {
@@ -1123,12 +1196,15 @@ pub(crate) unsafe fn alloc_small(size: usize, c: usize) -> *mut u8 {
     debug_assert!(c < SMALL_CLASSES);
     let t = tcache();
     // SAFETY: `t` is this thread's cache; no other reference to it is live.
-    let bin = unsafe { (*t).bins.get_unchecked_mut(c) };
+    let tc = unsafe { &mut *t };
+    let bin = tc.bins.get_unchecked_mut(c);
     let head = bin.head;
     if head != 0 {
         // SAFETY: cached blocks are free and store their successor in word 0.
         bin.head = unsafe { next_of(head) };
         bin.space += 1;
+        // SAFETY: one block of class `c` just left `bins[c]`.
+        unsafe { cache_sub(tc, c, 1) };
         unsafe { hardening_mark_alloc(head, c) };
         stats::note_alloc(size);
         return head as *mut u8;
@@ -1185,16 +1261,31 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
     bin.head = ptr as usize;
     let (next_space, underflow) = bin.space.overflowing_sub(1);
     bin.space = next_space;
+    let tc = unsafe { &mut *t };
+    cache_add(tc, c, 1);
     stats::note_dealloc(size);
     if underflow {
-        // SAFETY: `bin` is no longer used.
         unsafe { flush_slow(t, c) };
+    }
+    // Slow-path-only budget enforcement: never on the fast hit path above.
+    if unsafe { (*t).cached_bytes } > TCACHE_BIN_BUDGET {
+        unsafe { flush_coldest(t, c) };
     }
 }
 
 #[cold]
 #[inline(never)]
 unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
+    let p = unsafe { alloc_slow_inner(t, size, c) };
+    if unsafe { (*t).cached_bytes } > TCACHE_BIN_BUDGET {
+        unsafe { flush_coldest(t, c) };
+    }
+    p
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn alloc_slow_inner(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
     if unsafe { (*t).state } == FRESH {
         unsafe { try_arm(t) };
     }
@@ -1207,6 +1298,8 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
         // SAFETY: `spare` is a non-empty `batch(c)` list of free blocks.
         bin.head = unsafe { next_of(spare) };
         bin.space = 1;
+        // SAFETY: the spare chain moved into `bins[c]`; one block is returned.
+        unsafe { cache_sub(tc, c, 1) };
         unsafe { hardening_mark_alloc(spare, c) };
         stats::note_alloc(size);
         return spare as *mut u8;
@@ -1220,6 +1313,10 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
             debug_assert!(bin.head == 0);
             bin.head = unsafe { next_of(h) };
             bin.space = 1;
+            // SAFETY: `h` was an external chain; all but the returned block stay
+            // in `bins[c]`.
+            let kept = unsafe { chain_blocks(h) } - 1;
+            cache_add(tc, c, kept);
             unsafe { hardening_mark_alloc(h, c) };
             stats::note_alloc(size);
             return h as *mut u8;
@@ -1237,6 +1334,8 @@ unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
     } else {
         (batch(c) - (n - 1)) as u32
     };
+    // SAFETY: `refill` handed us `n` blocks, one is returned to the caller.
+    cache_add(tc, c, n - 1);
     unsafe { hardening_mark_alloc(head, c) };
     stats::note_alloc(size);
     head as *mut u8
@@ -1270,6 +1369,8 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
         } else {
             if pending != 0 {
                 unsafe { set_next(pending, 0) };
+                // SAFETY: the pending block leaves the cache for a page.
+                unsafe { cache_sub(tc, c, 1) };
                 let mut unmap = 0usize;
                 {
                     let mut central = lock(&CENTRAL[c].0);
@@ -1305,6 +1406,8 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
     // Retain the fresher `chain` in `spares[c]` and flush the colder batch.
     let to_flush = tc.spares[c];
     tc.spares[c] = chain;
+    // SAFETY: `to_flush` is a full `b`-block spare chain leaving the cache.
+    unsafe { cache_sub(tc, c, b) };
 
     let hint = shard_hint(tc);
     if transfer_push(c, hint, to_flush) {
@@ -1340,6 +1443,10 @@ fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
     if head == 0 && spare == 0 {
         return;
     }
+    // SAFETY: both chains are well-formed free lists of class `c`.
+    let blocks = unsafe { chain_blocks(head) + chain_blocks(spare) };
+    // SAFETY: exactly those blocks left the cache.
+    unsafe { cache_sub(tc, c, blocks) };
     let mut unmap = 0usize;
     {
         let mut central = lock(&CENTRAL[c].0);
@@ -1351,6 +1458,118 @@ fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
         }
     }
     unsafe { unmap_pages(unmap) };
+}
+
+/// Slow-path budget enforcement: flush the coldest (largest retained) class
+/// other than `skip_class` to CENTRAL until `cached_bytes <= TCACHE_BIN_BUDGET`
+/// or at most [`COLD_FLUSH_STEPS`] classes have been flushed. Bounded work.
+///
+/// # Safety
+/// `t` is this thread's cache. Must not be called with `CENTRAL` locks held.
+#[cold]
+#[inline(never)]
+unsafe fn flush_coldest(t: *mut Tcache, skip_class: usize) {
+    const COLD_FLUSH_STEPS: usize = 8;
+    let tc = unsafe { &mut *t };
+    if tc.state != ARMED {
+        // FRESH/DEAD threads stay bounded through `flush_slow`'s drain paths.
+        return;
+    }
+    for _ in 0..COLD_FLUSH_STEPS {
+        if tc.cached_bytes <= TCACHE_BIN_BUDGET {
+            break;
+        }
+        // Pick the class retaining the most bytes (excluding `skip_class`).
+        let mut best = usize::MAX;
+        let mut best_bytes = 0usize;
+        for c in 0..SMALL_CLASSES {
+            if c == skip_class {
+                continue;
+            }
+            let head = tc.bins[c].head;
+            let spare = tc.spares[c];
+            if head == 0 && spare == 0 {
+                continue;
+            }
+            // SAFETY: both are well-formed free chains of class `c`.
+            let blocks = unsafe { chain_blocks(head) + chain_blocks(spare) };
+            let bytes = blocks * class_size(c);
+            if bytes > best_bytes {
+                best_bytes = bytes;
+                best = c;
+            }
+        }
+        if best == usize::MAX {
+            break;
+        }
+        let c = best;
+        let chain = if tc.bins[c].head != 0 {
+            let h = tc.bins[c].head;
+            tc.bins[c].head = 0;
+            tc.bins[c].space = batch(c) as u32;
+            h
+        } else {
+            let h = tc.spares[c];
+            tc.spares[c] = 0;
+            h
+        };
+        if chain == 0 {
+            break;
+        }
+        // SAFETY: `chain` was just detached from this class's cache.
+        let blocks = unsafe { chain_blocks(chain) };
+        // SAFETY: exactly `blocks` blocks of class `c` left the cache.
+        unsafe { cache_sub(tc, c, blocks) };
+        // TRANSFER rings and the central chain cache consume whole
+        // `batch(c)` chains; a partial bin must go straight back to pages.
+        if blocks == batch(c) {
+            let hint = shard_hint(tc);
+            if transfer_push(c, hint, chain) {
+                continue;
+            }
+        }
+        let mut unmap = 0usize;
+        {
+            let mut central = lock(&CENTRAL[c].0);
+            if blocks == batch(c) && central.num_chains < MAX_CHAINS[c].min(2) {
+                // SAFETY: `chain` is a free chain we own.
+                unsafe { set_chain_link(chain, central.chains) };
+                central.chains = chain;
+                central.num_chains += 1;
+            } else {
+                // SAFETY: same as `flush_slow`'s full-central path.
+                unsafe { return_blocks_to_pages(&mut central, chain, c, &mut unmap) };
+            }
+        }
+        unsafe { unmap_pages(unmap) };
+    }
+}
+
+/// Test-only: verify the accounting identities of this thread's cache.
+#[cfg(test)]
+pub(crate) fn check_tcache_accounting() {
+    let t = tcache();
+    // SAFETY: current thread's cache; single-threaded test use.
+    let tc = unsafe { &*t };
+    assert!(tc.state == ARMED, "accounting check on a non-ARMED tcache");
+    let mut bins_bytes = 0usize;
+    for c in 0..SMALL_CLASSES {
+        // SAFETY: chains are well-formed free lists.
+        let blocks = unsafe { chain_blocks(tc.bins[c].head) + chain_blocks(tc.spares[c]) };
+        bins_bytes += blocks * class_size(c);
+    }
+    assert_eq!(
+        bins_bytes, tc.cached_bytes,
+        "tcache cached_bytes does not match bins+spares"
+    );
+    let mut large_bytes = 0usize;
+    for slot in &tc.large {
+        large_bytes += slot.size;
+    }
+    assert_eq!(
+        large_bytes, tc.large_bytes,
+        "tcache large_bytes does not match large slots"
+    );
 }
 
 /// Arm `tcache` before forming any `&mut Tcache` reference.
@@ -1401,6 +1620,8 @@ fn thread_exit() {
         for c in 0..SMALL_CLASSES {
             drain_bin_to_pages(tc, c);
         }
+        debug_assert_eq!(tc.cached_bytes, 0, "tcache accounting leak at thread exit");
+        tc.cached_bytes = 0;
         let saved = tc.large;
         tc.large = [LargeSlot::EMPTY; LARGE_SLOTS];
         tc.large_bytes = 0;
@@ -1831,6 +2052,31 @@ mod tests {
             assert!(CAPS[c] >= 4 && CAPS[c] <= 128);
             assert!(batch(c) >= 2 && batch(c) < CAPS[c] as usize);
         }
+    }
+
+    #[test]
+    fn tcache_cached_bytes_matches_bins_and_spares() {
+        let _guard = locked();
+        let sizes = [16usize, 48, 128, 1024, 8192];
+        let mut live = Vec::new();
+        for &size in &sizes {
+            let c = crate::class::class_index(size);
+            for _ in 0..64 {
+                // SAFETY: internal instance; freed below.
+                let p = unsafe { alloc_small(size, c) };
+                assert!(!p.is_null());
+                live.push((p, size, c));
+            }
+        }
+        for (p, size, c) in live {
+            // SAFETY: pointer was allocated above with class `c`.
+            unsafe { dealloc_small(p, size, c) };
+        }
+        check_tcache_accounting();
+        assert!(
+            cached_bytes_current_thread() > 0,
+            "expected cached bytes after freeing a size mix"
+        );
     }
 
     /// Value used to derive test block addresses: 16-byte-aligned locals with
