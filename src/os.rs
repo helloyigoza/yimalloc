@@ -197,7 +197,8 @@ mod imp {
         (align_up(ptr, p), (ptr + len) & !(p - 1))
     }
 
-    /// Issue `MADV_DONTNEED` for a span from [`madvise_span`]; returns bytes advised.
+    /// Issue `MADV_DONTNEED` for a span from [`madvise_span`]; returns bytes
+    /// actually advised (`0` if the syscall failed, e.g. `ENOMEM`).
     #[inline]
     fn advise_span((start, end): (usize, usize)) -> usize {
         if end <= start {
@@ -205,11 +206,15 @@ mod imp {
         }
         // SAFETY: `start` is page-aligned, `end - start` is a whole number of
         // kernel pages, and both lie inside the mapped logical range.
-        unsafe { raw_madvise_dontneed(start as *mut u8, end - start) };
-        end - start
+        if unsafe { raw_madvise_dontneed(start as *mut u8, end - start) } {
+            end - start
+        } else {
+            0
+        }
     }
 
-    /// Page-rounded `MADV_DONTNEED`; returns the number of bytes advised.
+    /// Page-rounded `MADV_DONTNEED`; returns the number of bytes actually
+    /// advised (`0` on failure, so callers must not treat the range as clean).
     #[inline]
     fn madvise_safe(ptr: usize, len: usize) -> usize {
         advise_span(madvise_span(ptr, len))
@@ -232,6 +237,8 @@ mod imp {
     const MAP_PRIVATE: usize = 2;
     const MAP_ANONYMOUS: usize = 32;
     const MADV_DONTNEED: usize = 4;
+    /// Refuse transparent huge pages for a mapping (Linux `MADV_NOHUGEPAGE`).
+    const MADV_NOHUGEPAGE: usize = 15;
     const MREMAP_MAYMOVE: usize = 1;
 
     #[cfg(target_arch = "x86_64")]
@@ -417,11 +424,37 @@ mod imp {
         }
     }
 
+    /// `MADV_DONTNEED`; `false` on failure (the range keeps its backing).
     #[inline]
-    unsafe fn raw_madvise_dontneed(ptr: *mut u8, len: usize) {
-        if !ptr.is_null() && len != 0 {
-            let _ = unsafe { syscall3(sys::SYS_MADVISE, ptr as usize, len, MADV_DONTNEED) };
+    unsafe fn raw_madvise_dontneed(ptr: *mut u8, len: usize) -> bool {
+        if ptr.is_null() || len == 0 {
+            return false;
         }
+        let ret = unsafe { syscall3(sys::SYS_MADVISE, ptr as usize, len, MADV_DONTNEED) };
+        is_syscall_ok(ret)
+    }
+
+    /// Compile-time switch for [`advise_nohugepage`] (set to `false` to opt
+    /// back into THP for pool mappings).
+    const ADVISE_NOHUGEPAGE: bool = true;
+
+    /// Best-effort `MADV_NOHUGEPAGE` for a freshly mapped pool segment
+    /// (`SmallSeg`, `LargeSeg`, or a `c-abi` `LARGE_MAP` chunk).
+    ///
+    /// Trade-off: THP can back a whole 2 MiB pool segment with one 2 MiB page
+    /// as soon as a single 64 KiB slice is touched, pinning far more resident
+    /// memory than the workload allocated (idle-RSS bloat). Refusing THP costs
+    /// TLB coverage on large, densely-used heaps. Failures (unsupported
+    /// advice, older kernels) are ignored: this is only a hint and the mapping
+    /// remains valid.
+    #[inline]
+    fn advise_nohugepage(ptr: *mut u8, len: usize) {
+        if !ADVISE_NOHUGEPAGE || ptr.is_null() || len == 0 {
+            return;
+        }
+        // SAFETY: callers pass a mapped, kernel-page-aligned span; an
+        // unsupported advice fails with EINVAL and is deliberately ignored.
+        let _ = unsafe { syscall3(sys::SYS_MADVISE, ptr as usize, len, MADV_NOHUGEPAGE) };
     }
 
     /// Kernel CSPRNG sample used to seed the `hardening` freelist cookie.
@@ -658,13 +691,18 @@ mod imp {
             }
             let ext_idx = idx - 256;
             if ext_idx == self.extra_cap {
-                let old_bytes = self.extra_cap * core::mem::size_of::<T>();
+                // `extra_cap` was derived from a page-rounded `new_bytes`, so
+                // rounding the capacity-derived length recovers the exact
+                // mapping length `mremap` was given.
+                let old_bytes = align_up(self.extra_cap * core::mem::size_of::<T>(), page_size());
                 let new_cap = if self.extra_cap == 0 {
                     1024
                 } else {
                     self.extra_cap * 2
                 };
-                let new_bytes = align_up(new_cap * core::mem::size_of::<T>(), OS_PAGE);
+                // Mapping length (not logical bookkeeping): round to the
+                // kernel page size, matching `raw_mremap`'s `old_bytes` above.
+                let new_bytes = align_up(new_cap * core::mem::size_of::<T>(), page_size());
                 let actual_cap = new_bytes / core::mem::size_of::<T>();
                 let new_mem = if self.extra.is_null() {
                     unsafe { raw_mmap(new_bytes) }
@@ -921,6 +959,9 @@ mod imp {
         if mem.is_null() {
             return null_mut();
         }
+        // Refuse THP for the segment: one touched 64 KiB slice must not pull in
+        // a 2 MiB huge page that inflates idle RSS. Best-effort hint.
+        advise_nohugepage(mem, SEG_SIZE);
         let seg_base = mem as usize;
         if !set_seg_bitmap(seg_base, true) {
             unsafe { raw_munmap(mem, SEG_SIZE) };
@@ -1270,6 +1311,7 @@ mod imp {
                         } = &mut *pool;
                         let had_dirty = claim_run(segs.get_mut(i), start, granules, warm_dirty);
                         *avail_hint = i;
+                        // `start * OS_PAGE` is a logical granule offset.
                         found = Some(((base + start * OS_PAGE) as *mut u8, had_dirty));
                         break;
                     }
@@ -1282,6 +1324,9 @@ mod imp {
                 if mem.is_null() {
                     return null_mut();
                 }
+                // Same THP trade-off as the small-segment path: a single live
+                // granule must not keep a whole 2 MiB huge page resident.
+                advise_nohugepage(mem, SEG_SIZE);
                 let mut seg = LargeSeg {
                     base: mem as usize,
                     free_count: (GRANULES_PER_SEG - granules) as u16,
@@ -1302,7 +1347,9 @@ mod imp {
             }
         };
         if zeroed && needs_zero {
-            // SAFETY: freshly claimed `granules * OS_PAGE` exclusive span.
+            // SAFETY: freshly claimed exclusive span; `OS_PAGE` here is the
+            // logical 4 KiB granule size, so this is exactly `granules * 4 KiB`
+            // of owned memory (no pages shared with a neighbour).
             unsafe { core::ptr::write_bytes(ptr, 0, granules * OS_PAGE) };
         }
         ptr
@@ -1314,6 +1361,9 @@ mod imp {
     /// Only these granules may lose their dirty bit: a granule left resident
     /// because it shares a 16/64 KiB kernel page with a live neighbour must stay
     /// dirty, otherwise a later `alloc_zeroed` would trust stale bytes.
+    ///
+    /// The `/ OS_PAGE` divisions here are pure granule-index bookkeeping (both
+    /// bounds are 4 KiB-granule offsets), not kernel-page reasoning.
     #[inline]
     fn advised_granules(
         seg_base: usize,
@@ -1397,8 +1447,11 @@ mod imp {
         // granules, so a live neighbour sharing a 16/64 KiB page is untouched;
         // the advised span tells us exactly which granules are now clean.
         let span = madvise_span(ptr as usize, granules * OS_PAGE);
-        let _advised = advise_span(span);
-        let (clean_start, clean_len) = advised_granules(seg_base, start, granules, span);
+        // A failed `MADV_DONTNEED` leaves every byte resident and stale: treat
+        // the whole run as warm-dirty instead of clean, or a later
+        // `alloc_zeroed` would not re-zero it.
+        let clean = if advise_span(span) != 0 { span } else { (0, 0) };
+        let (clean_start, clean_len) = advised_granules(seg_base, start, granules, clean);
 
         let mut unmap_seg = 0usize;
         {
@@ -1465,13 +1518,17 @@ mod imp {
                 drop(pool);
                 let tail_ptr = seg_base + tail_start * OS_PAGE;
                 let span = madvise_span(tail_ptr, tail_len * OS_PAGE);
-                let _advised = advise_span(span);
+                // Failed advice => still resident and stale => warm-dirty.
+                let clean = if advise_span(span) != 0 { span } else { (0, 0) };
                 let (clean_start, clean_len) =
-                    advised_granules(seg_base, tail_start, tail_len, span);
+                    advised_granules(seg_base, tail_start, tail_len, clean);
                 let mut pool = lock(&LARGE_POOL);
                 if let Some(j) = find_large_seg(&pool, seg_base) {
                     let seg = pool.segs.get_mut(j);
-                    free_run(seg, tail_start, tail_len, clean_start, clean_len);
+                    // Same accounting as `large_pool_free`: granules that were
+                    // advised are clean, the rest became warm-dirty.
+                    let warm_delta = free_run(seg, tail_start, tail_len, clean_start, clean_len);
+                    pool.warm_dirty += warm_delta;
                     pool.avail_hint = j;
                 }
             }
@@ -1490,6 +1547,11 @@ mod imp {
         let LargePool {
             segs, warm_dirty, ..
         } = &mut *pool;
+        // `claim_run` updates `warm_dirty` itself (one decrement per reclaimed
+        // dirty granule); its `had_dirty` result only drives zeroing in
+        // `large_pool_alloc`. A growing `realloc` leaves the new tail
+        // uninitialised, which is within `realloc`'s contract, so the flag is
+        // intentionally unused here.
         let _ = claim_run(segs.get_mut(i), start + old_g, grow, warm_dirty);
         pool.avail_hint = i;
         true
@@ -1499,6 +1561,8 @@ mod imp {
 
     #[inline]
     fn uses_large_pool(layout: Layout) -> bool {
+        // `LARGE_POOL_MAX` / `OS_PAGE` are the pool's *logical* 4 KiB granule
+        // contract (granule count and block alignment), not a kernel page size.
         !cfg!(feature = "hardening") && layout.size() <= LARGE_POOL_MAX && layout.align() <= OS_PAGE
     }
 
@@ -1744,7 +1808,13 @@ mod imp {
 
     #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
     pub(crate) unsafe fn vm_alloc_raw(bytes: usize) -> *mut u8 {
-        unsafe { raw_mmap(align_up(bytes.max(1), OS_PAGE)) }
+        // Kernel-page rounding: `vm_free_raw` munmaps with the same rounding,
+        // so both must agree on a 16/64 KiB-page host.
+        let ptr = unsafe { raw_mmap(align_up(bytes.max(1), page_size())) };
+        // `c-abi` grows its `LARGE_MAP` with this mapping; keep THP from
+        // inflating it (best-effort, same trade-off as pool segments).
+        advise_nohugepage(ptr, align_up(bytes.max(1), page_size()));
+        ptr
     }
 
     #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
@@ -1775,14 +1845,22 @@ mod imp {
                 }
                 let base = seg.base;
                 let mut advised = 0usize;
+                let mut cleared = 0u32;
                 for slice in 0..(SEG_SIZE / PAGE_SIZE) {
                     let bit = 1u32 << slice;
                     if dirty & bit != 0 {
-                        advised += madvise_safe(base + slice * PAGE_SIZE, PAGE_SIZE);
+                        let bytes = madvise_safe(base + slice * PAGE_SIZE, PAGE_SIZE);
+                        if bytes != 0 {
+                            // Only a slice whose advice succeeded lost its
+                            // backing; a failed `MADV_DONTNEED` leaves it
+                            // resident (and stale).
+                            advised += bytes;
+                            seg.dirty_mask &= !bit;
+                            cleared += 1;
+                        }
                     }
                 }
-                seg.dirty_mask &= !dirty;
-                pool.warm_dirty -= dirty.count_ones() as usize;
+                pool.warm_dirty -= cleared as usize;
                 freed += advised;
             }
         }
@@ -1793,6 +1871,8 @@ mod imp {
             // when *every* granule sharing its kernel page is free: on a 16 KiB
             // or 64 KiB page kernel `MADV_DONTNEED` discards the whole kernel
             // page, and a live neighbour granule would lose its bytes.
+            // `page_size() / OS_PAGE` is a logical granule count, not a syscall
+            // length.
             let per_page = (page_size() / OS_PAGE).max(1);
             for i in 0..len {
                 let seg = pool.segs.get_mut(i);
@@ -1815,13 +1895,19 @@ mod imp {
                         }
                     }
                     if all_free && any_dirty {
-                        advised += madvise_safe(base + start * OS_PAGE, count * OS_PAGE);
-                        for idx in start..start + count {
-                            let w = idx >> 6;
-                            let m = 1u64 << (idx & 63);
-                            if seg.dirty_bits[w] & m != 0 {
-                                seg.dirty_bits[w] &= !m;
-                                cleared += 1;
+                        // `start * OS_PAGE` converts granule indices to the
+                        // logical byte offset; `madvise_safe` rounds to the
+                        // kernel page internally.
+                        let bytes = madvise_safe(base + start * OS_PAGE, count * OS_PAGE);
+                        if bytes != 0 {
+                            advised += bytes;
+                            for idx in start..start + count {
+                                let w = idx >> 6;
+                                let m = 1u64 << (idx & 63);
+                                if seg.dirty_bits[w] & m != 0 {
+                                    seg.dirty_bits[w] &= !m;
+                                    cleared += 1;
+                                }
                             }
                         }
                     }
@@ -1833,6 +1919,53 @@ mod imp {
         }
         freed
     }
+
+    /// Release every block retained in `LARGE_BINS_GLOBAL` through the normal
+    /// large-pool free path; returns the number of bytes released.
+    ///
+    /// Invariant: a bin node is **always a free block** — only `big_dealloc`
+    /// inserts into `bins`, and only `big_alloc` / `big_alloc_zeroed` pop. A
+    /// node that is unreachable from any bin is owned by a live allocation or
+    /// already back in `LARGE_POOL`. So draining bins never frees live memory.
+    ///
+    /// Lock order: `LARGE_BINS_GLOBAL` is dropped before `large_pool_free`
+    /// takes `LARGE_POOL`; the runtime order (bins -> pool) is never inverted.
+    pub(crate) fn purge_large_bins() -> usize {
+        let mut drained = [(0usize, 0usize); LARGE_BINS]; // (head, count)
+        let mut bytes = 0usize;
+        {
+            let mut global = lock(&LARGE_BINS_GLOBAL);
+            for idx in 0..LARGE_BINS {
+                let bin = global.bins[idx];
+                drained[idx] = (bin.head, bin.count);
+                bytes = bytes.saturating_add(bin.count * bin_canonical_size(idx));
+                global.bins[idx] = LargeBin { head: 0, count: 0 };
+            }
+            debug_assert_eq!(
+                bytes, global.total_bytes,
+                "large bins: per-bin bytes disagree with total_bytes"
+            );
+            global.total_bytes = 0;
+        }
+        for (idx, &(mut node, _count)) in drained.iter().enumerate() {
+            // `bin_canonical_size` is the exact inverse of
+            // `large_bucket_index`, so this matches the granule count the
+            // block was allocated with.
+            let granules = align_up(bin_canonical_size(idx), OS_PAGE) / OS_PAGE;
+            while node != 0 {
+                // SAFETY: a bin node is a free block whose first word is the
+                // intrusive `next` link; read it before the release below can
+                // make the node eligible for segment unmap.
+                let next = unsafe { *(node as *const usize) };
+                // SAFETY: the node was exclusively owned by the drained bin
+                // and is not reachable from any live allocation.
+                large_pool_free(node as *mut u8, granules);
+                node = next;
+            }
+        }
+        bytes
+    }
+
     /// Test-only structural audit of both segment tables.
     ///
     /// The tables are the allocator's slowest-moving state and the part the
@@ -1969,6 +2102,63 @@ mod imp {
             );
         }
     }
+
+    #[cfg(test)]
+    mod purge_bin_tests {
+        use super::*;
+
+        /// `purge_large_bins` must drain every bin, report the exact byte
+        /// total, and leave both caches self-consistent (bins empty, and
+        /// `warm_dirty` still equal to the dirty bitmaps as `check_pools`
+        /// asserts) so the following `purge_warm_pools` can finish the job.
+        // Hardening routes large blocks to standalone mmap/munmap, so the
+        // global large-bin cache is never populated (same reason the
+        // System-backed path skips this test).
+        #[cfg(not(feature = "hardening"))]
+        #[test]
+        fn purge_large_bins_drains_and_accounts() {
+            let layout = Layout::from_size_align(64 * 1024, 16).unwrap();
+            let baseline = {
+                let global = lock(&LARGE_BINS_GLOBAL);
+                global.total_bytes
+            };
+            let mut ptrs = Vec::new();
+            for _ in 0..8 {
+                let p = unsafe { big_alloc(layout) };
+                assert!(!p.is_null(), "large alloc failed");
+                ptrs.push(p);
+            }
+            for p in ptrs {
+                unsafe { big_dealloc(p, layout) };
+            }
+            let before = {
+                let global = lock(&LARGE_BINS_GLOBAL);
+                global.total_bytes
+            };
+            assert!(
+                before >= baseline + 8 * layout.size(),
+                "bins did not retain the freed blocks: before={before} baseline={baseline}"
+            );
+
+            let released = purge_large_bins();
+            assert_eq!(
+                released, before,
+                "purge_large_bins must report all bin bytes"
+            );
+            {
+                let global = lock(&LARGE_BINS_GLOBAL);
+                assert_eq!(global.total_bytes, 0, "total_bytes not zeroed");
+                assert!(
+                    global.bins.iter().all(|b| b.head == 0 && b.count == 0),
+                    "a bin still holds blocks after purge"
+                );
+            }
+            // Also validates the `warm_dirty` bookkeeping inherited from
+            // `large_pool_free` (big-dealloc fed the bins, so the pool saw
+            // only the blocks that overflowed the 8 MiB cache).
+            check_pools();
+        }
+    }
 }
 
 #[cfg(not(all(
@@ -2096,6 +2286,12 @@ mod imp {
             }
         }
     }
+
+    /// No retained large-bin blocks on the `System`-backed path.
+    #[inline]
+    pub(crate) fn purge_large_bins() -> usize {
+        0
+    }
 }
 
 /// Only the `hardening` build consumes the CSPRNG seed.
@@ -2104,7 +2300,7 @@ pub(crate) use imp::random_seed;
 #[cfg_attr(not(feature = "c-abi"), allow(unused_imports))]
 pub(crate) use imp::{
     alloc_small_page, atfork_child, atfork_parent, atfork_prepare, big_alloc, big_alloc_zeroed,
-    big_dealloc, big_realloc, free_small_page, page_size, purge_warm_pools,
+    big_dealloc, big_realloc, free_small_page, page_size, purge_large_bins, purge_warm_pools,
     seg_bitmap_contains_small_page, try_big_realloc_in_place, uses_direct_vm, vm_alloc_raw,
     vm_free_raw,
 };
