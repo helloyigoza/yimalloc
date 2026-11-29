@@ -9,12 +9,17 @@
 //! Simplifications / limitations:
 //! - Maximum 32 pages per class per thread; if every page is full the module
 //!   returns null and the dispatcher falls back to the classical route.
-//! - A page with no free block is useless to any thread, so it is returned to
-//!   `System` instead of being parked in the global abandoned list. Pages with
-//!   free space are retained and shared across thread exits. Because the
-//!   non-dereferencing `registry` has no unregister operation, the base of a
-//!   freed page stays in the ownership table; `dealloc` re-checks the header
-//!   magic before touching a page, so a stale entry is benign.
+//! - Pages are never returned to `System`. A page with free space is linked
+//!   into the class's global abandoned list and shared across thread exits. A
+//!   page whose owner exits while every block is live is `PARKED` (reachable
+//!   from no shard and no list) until `dealloc` returns its first block, which
+//!   promotes it to the list. Because the non-dereferencing `registry` has no
+//!   unregister operation, the base of a page stays in the ownership table;
+//!   `dealloc` re-checks the header magic before touching a page, so a stale
+//!   entry is benign.
+//! - Page lifecycle is a three-state CAS machine (`OWNED`/`LINKED`/`PARKED`)
+//!   mutated only under `ABANDONED_LOCK`, so a page is either in a shard, on
+//!   the list, or parked - never two of those.
 //! - The bitmap holds 4096 bits (64 words of 64 bits). Out-of-range trailing
 //!   bits are preset to 1 so they can never be handed out.
 //! - Double-free detection is limited to pointer/block range checks; a second
@@ -39,14 +44,32 @@ const MAGIC: u64 = 0x5949_4254_4D41_5030; // "YIBITMAP0", distinct per module
 /// Page lifecycle state, stored in `PageHdr::state`.
 ///
 /// Only `dealloc` reads it without holding `ABANDONED_LOCK` (a chance to skip
-/// the lock on the common path); every mutation happens under that lock.
+/// the lock on the common path); every mutation happens under that lock and is
+/// a `compare_exchange` on this word:
 ///
-/// - `OWNED`: referenced by some thread's shard table (or freshly created).
-/// - `LINKED`: on the class's abandoned list; any thread may adopt it.
+/// ```text
+///            park (owner gone)          link (has free block)
+///   OWNED ───────────────────► PARKED ─────────────────────► LINKED
+///     ▲                          │                              │
+///     └──────────────────────────┴──────────────────────────────┘
+///                    claim (pop, has free block)
+/// ```
+///
+/// - `OWNED`: referenced by some thread's shard table (or freshly created and
+///   not published yet). Exactly the shard may hand out its blocks.
+/// - `LINKED`: on the class's abandoned list; any thread may adopt it. No
+///   shard references it.
 /// - `PARKED`: its owner went away while every block was still handed out.
 ///   It is reachable from no shard and no list, and it must NOT be freed: its
 ///   blocks are live user memory. `dealloc` links it back as soon as one block
 ///   is returned.
+///
+/// A page is therefore either in a shard (`OWNED`), linkable (`LINKED`), or
+/// parked - never two of them. Every edge is a `compare_exchange` on this word
+/// while `ABANDONED_LOCK` is held, so "park" and "pop" cannot both win: a
+/// stale `dealloc` that observed `PARKED` and lost the race against
+/// `pop_abandoned` (which moved `LINKED -> OWNED`) fails its CAS and leaves
+/// the adopted page alone.
 const STATE_OWNED: u8 = 0;
 const STATE_LINKED: u8 = 1;
 const STATE_PARKED: u8 = 2;
@@ -136,39 +159,123 @@ unsafe fn page_state(page: *mut u8) -> u8 {
     unsafe { (*(page as *const PageHdr)).state.load(Ordering::SeqCst) }
 }
 
-/// Link `page` as the head of abandoned class `idx` unless it is already
-/// linked. Caller must hold `ABANDONED_LOCK`. Returns true when a link was
-/// added. The state guard is what stops a page from being linked twice (which
-/// would create a list cycle).
+/// Link `page` as the head of abandoned class `idx`.
+///
+/// Required state is `STATE_PARKED` (exclusive, out of every shard); the link
+/// is a `compare_exchange(PARKED -> LINKED)` so that a page can never be linked
+/// twice (which would create a list cycle) and a caller holding a stale
+/// observation of `PARKED` can never link a page that was concurrently adopted
+/// (`LINKED -> OWNED` by `pop_abandoned`). Caller must hold `ABANDONED_LOCK`,
+/// which serialises the transition with `pop_abandoned`.
+///
+/// Returns true when a link was added.
 ///
 /// # Safety
 /// `heads` is the guarded abandoned-list array and `page` is a live page.
 unsafe fn link_abandoned_locked(heads: &mut [usize; 88], idx: usize, page: usize) -> bool {
     // SAFETY: `page` is a live `new_page` result whose header we own.
     let hdr = unsafe { &*(page as *const PageHdr) };
-    if hdr.state.load(Ordering::SeqCst) == STATE_LINKED {
-        return false; // already linked: never create a cycle
-    }
     debug_assert_eq!(usize::from(hdr.class), idx);
-    hdr.state.store(STATE_LINKED, Ordering::SeqCst);
+    if hdr
+        .state
+        .compare_exchange(
+            STATE_PARKED,
+            STATE_LINKED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        // Already linked, or concurrently adopted: never create a cycle and
+        // never put a page that belongs to a shard on the list.
+        return false;
+    }
     // SAFETY: the link field is only touched under `ABANDONED_LOCK`.
     unsafe { (*(page as *mut PageHdr)).next_abandoned = heads[idx] };
     heads[idx] = page;
     true
 }
 
-/// Mark a page as parked (owner gone, every block still handed out).
+/// Mark an exclusively referenced page as parked (owner gone).
 ///
-/// A parked page is never handed out and never unmapped; `dealloc` returns it
-/// to the abandoned list once its first block comes back.
+/// A parked page is never handed out and never unmapped; `dealloc` links it
+/// back to the abandoned list once its first block comes back.
+///
+/// The transition is a single CAS from `STATE_OWNED`. The old unconditional
+/// `store(STATE_PARKED)` clobbered `STATE_LINKED`/`STATE_OWNED`, which defeated
+/// the "already linked" guard (duplicate list entry) and parked a page already
+/// adopted by another shard (double ownership). Callers must hold
+/// `ABANDONED_LOCK` (the tests call it on a page no other thread knows).
+///
+/// Returns true when the page ends up parked, false when it is linked (a
+/// linked page is refused, never silently clobbered).
 ///
 /// # Safety
 /// `page` is a live page with a valid header and no shard references it.
-unsafe fn park_page(page: *mut u8) {
-    // SAFETY: live page; the state and link fields are ours under the lock.
-    let hdr = unsafe { &mut *(page as *mut PageHdr) };
-    hdr.state.store(STATE_PARKED, Ordering::SeqCst);
-    hdr.next_abandoned = 0;
+unsafe fn park_page(page: *mut u8) -> bool {
+    let state = unsafe { &(*(page as *const PageHdr)).state };
+    match state.compare_exchange(
+        STATE_OWNED,
+        STATE_PARKED,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        Ok(_) => {}
+        // Idempotent: a page can be re-parked by a later abandon attempt.
+        Err(STATE_PARKED) => return true,
+        // Linked: the page is on a class list and must stay adoptable.
+        Err(_) => return false,
+    }
+    // SAFETY: the link field is only touched under `ABANDONED_LOCK`, and a
+    // page that just left `STATE_OWNED` is unreachable from every shard and
+    // every abandoned list.
+    unsafe { (*(page as *mut PageHdr)).next_abandoned = 0 };
+    true
+}
+
+/// Promote a page that `dealloc` observed as `STATE_PARKED` back into its
+/// class's abandoned list. Caller must hold `ABANDONED_LOCK`.
+///
+/// This is the only path `dealloc` takes, and it never parks and never writes
+/// a state other than `PARKED -> LINKED`. That is what closes the ABA race:
+/// between `dealloc`'s unlocked `PARKED` observation and this call, a chain of
+/// `PARKED -> LINKED` (another free) and `LINKED -> OWNED` (a pop) may have
+/// installed the page in another thread's shard. In that case the CAS fails
+/// and the adopted page is left alone; the old code ran `park_page` /
+/// `link_abandoned_locked` on it unconditionally, handing the same page to two
+/// shards.
+///
+/// # Safety
+/// `page` is a live page whose block was just freed; `idx` is its class.
+unsafe fn promote_parked_locked(heads: &mut [usize; 88], idx: usize, page: usize) -> bool {
+    // A page with no free block cannot serve another thread: leave it parked,
+    // the next returned block retries.
+    // SAFETY: live page, no shard references it (a parked page is exclusive).
+    if !unsafe { page_has_free(page as *mut u8) } {
+        return false;
+    }
+    // SAFETY: live page; the CAS inside refuses any non-PARKED state.
+    unsafe { link_abandoned_locked(heads, idx, page) }
+}
+
+/// Abandon a page the caller exclusively owns: park it, then - only if it has
+/// a free block - link it. Caller must hold `ABANDONED_LOCK`.
+///
+/// The park-then-test order is the store-buffer rendezvous documented on
+/// `page_has_free`: park first so a concurrent `dealloc` either observes
+/// `PARKED` and promotes the page itself, or this `page_has_free` observes its
+/// cleared bit and links it. Either way a page with a free block can never end
+/// up stranded in `PARKED`.
+///
+/// # Safety
+/// `page` is exclusively owned by the caller (fresh, popped and unpublished,
+/// or just removed from a shard) and has a valid header.
+unsafe fn abandon_exclusive_locked(heads: &mut [usize; 88], idx: usize, page: usize) -> bool {
+    // SAFETY: live page, exclusively owned.
+    unsafe { park_page(page as *mut u8) };
+    // SAFETY: live page, exclusive and unreachable; the CAS inside only links
+    // a page that is still PARKED.
+    unsafe { promote_parked_locked(heads, idx, page) }
 }
 
 fn drain_thread_shards() {
@@ -204,52 +311,94 @@ fn drain_thread_shards() {
             // or this test observes its cleared bit and links the page.
             // SAFETY: the page was owned by this exiting thread's shards and
             // is not reachable by anyone else.
-            unsafe { park_page(page as *mut u8) };
-            // SAFETY: live page, no shard references it any more.
-            if unsafe { page_has_free(page as *mut u8) } {
-                // SAFETY: same page; this is the only thread that can link it.
-                unsafe { link_abandoned_locked(&mut heads, idx, page) };
-            }
+            unsafe { abandon_exclusive_locked(&mut heads, idx, page) };
             // A page with no free block stays parked on purpose: all of its
             // blocks are live, so unmapping it would be a use-after-free.
-            // The first block that returns promotes it (see `dealloc`).
+            // The first block that returns promotes it (see `promote_parked`).
         }
     }
 }
 
 /// Pop the first abandoned page of class `idx` that still has free blocks.
 ///
+/// The entry is removed with `compare_exchange(LINKED -> PARKED)` and only then
+/// scanned; a page with a free block is published as `OWNED`, otherwise it
+/// stays parked. Both transitions happen under `ABANDONED_LOCK`, i.e. they are
+/// atomic with respect to every other state writer, so a page can never be
+/// handed out while it is concurrently being parked. A list entry that is not
+/// `LINKED` (which the fixed `link_abandoned_locked` can no longer create) is
+/// dropped without touching the page: it belongs to a shard.
+///
 /// A page with no free block cannot be adopted (and must not be unmapped, see
-/// `park_page`), so it is parked again and skipped. With the invariant that
-/// only pages with a free block are ever linked (`push_abandoned_once`,
-/// `drain_thread_shards`) this loop runs at most once.
+/// `park_page`), so it is parked and skipped. With the invariant that linked
+/// pages always have a free block (`promote_parked_locked`,
+/// `drain_thread_shards`) this branch is defensive.
 fn pop_abandoned(idx: usize) -> *mut u8 {
     let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    while heads[idx] != 0 {
+    loop {
         let page = heads[idx] as *mut u8;
+        if page.is_null() {
+            return core::ptr::null_mut();
+        }
         // SAFETY: every head entry is a live page we linked ourselves.
-        let next = unsafe { (*(page as *const PageHdr)).next_abandoned };
+        let hdr = unsafe { &*(page as *const PageHdr) };
+        let next = hdr.next_abandoned;
         heads[idx] = next;
-        // SAFETY: live page, no shard references it while it is on the list.
+        // Unlink and park in ONE CAS, before scanning the bitmap. Any other
+        // transition (`dealloc` promote, `park_page`) is `SeqCst` on the same
+        // word under this lock, so a page can never be handed out (or linked)
+        // while it is concurrently being parked.
+        if hdr
+            .state
+            .compare_exchange(
+                STATE_LINKED,
+                STATE_PARKED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            // A stale duplicate entry - impossible now that every link is a
+            // `PARKED -> LINKED` CAS, but if seen, drop the entry without
+            // touching the page: it belongs to a shard or is parked elsewhere.
+            debug_assert!(false, "pop_abandoned: unlinked page was not LINKED");
+            continue;
+        }
+        // SAFETY: unlinked under the lock; exclusively parked.
         unsafe { (*(page as *mut PageHdr)).next_abandoned = 0 };
+        // SAFETY: live page, parked, unreachable from every shard.
         if unsafe { page_has_free(page) } {
-            // SAFETY: live page; ownership is handed to the caller.
-            unsafe {
-                (*(page as *mut PageHdr))
-                    .state
-                    .store(STATE_OWNED, Ordering::SeqCst)
-            };
+            // We hold `ABANDONED_LOCK`, so no other transition can run. A
+            // `dealloc` that observed the transient `PARKED` above blocks on
+            // the lock and then fails its `PARKED -> LINKED` CAS.
+            //
+            // The CAS must run in release builds too (it is the transition
+            // itself, not a check); only the panic on failure is debug-only.
+            if hdr
+                .state
+                .compare_exchange(
+                    STATE_PARKED,
+                    STATE_OWNED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                debug_assert!(false, "pop_abandoned: park won the lock race");
+                continue; // state changed under us: leave the page alone
+            }
             return page;
         }
-        // Defensive: a linked page should always have a free block.
-        // SAFETY: unlinked above; all blocks are live, so park rather than free.
-        unsafe { park_page(page) };
+        // A linked page should always have a free block; if one does not, it
+        // stays parked on purpose (all blocks are live user memory). The first
+        // returned block promotes it, re-reading the bits after the park so a
+        // concurrent free cannot be lost.
     }
-    core::ptr::null_mut()
 }
 
-/// Return a live, fully-owned page of class `idx` to its class: linked into the
-/// global abandoned list when it still has free space, parked otherwise.
+/// Return a live, exclusively owned page of class `idx` to its class: linked
+/// into the global abandoned list when it still has free space, parked
+/// otherwise.
 ///
 /// Returns `false` when the page was not linked (already linked, or parked
 /// because every block is live).
@@ -263,16 +412,26 @@ unsafe fn push_abandoned_once(idx: usize, page: *mut u8) -> bool {
         return false;
     }
     let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // A page whose blocks are all live cannot serve another thread; parking it
-    // keeps it mapped for the frees that still have to arrive.
-    if !unsafe { page_has_free(page) } {
-        // SAFETY: live page, unreachable from any shard.
-        unsafe { park_page(page) };
+    // Already on the list: linking it again would create a cycle. This is the
+    // documented `false` return, not a state change.
+    if unsafe { page_state(page) } == STATE_LINKED {
         return false;
     }
-    // SAFETY: `page` is a live `new_page` result; the link fields are ours to
-    // overwrite because no shard table references this page any more.
-    unsafe { link_abandoned_locked(&mut heads, idx, page as usize) }
+    // The caller exclusively owns the page, so this parks it (if not already)
+    // and then links it only when it has a free block. A page that still has
+    // free slots can therefore never be stranded in `PARKED`.
+    // SAFETY: `page` is a live `new_page` result no shard references.
+    unsafe { abandon_exclusive_locked(&mut heads, idx, page as usize) }
+}
+
+/// [`promote_parked_locked`] that takes `ABANDONED_LOCK` itself.
+///
+/// # Safety
+/// `page` is a live page of class `idx` whose block was just freed.
+unsafe fn promote_parked(idx: usize, page: *mut u8) -> bool {
+    let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: caller guarantees a live page whose bit was just cleared.
+    unsafe { promote_parked_locked(&mut heads, idx, page as usize) }
 }
 
 const fn align_up_const(value: usize, align: usize) -> usize {
@@ -658,9 +817,18 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     // The page was parked because its owning shard exited while this block was
     // still handed out. Now that a block is free again the page can serve
     // another thread, so link it into the abandoned list.
+    //
+    // `promote_parked` performs exactly one transition, `PARKED -> LINKED`,
+    // and nothing else. This is load-bearing against ABA: between the
+    // unlocked `page_state` load above and this call the page can be promoted
+    // by another free, popped (`LINKED -> OWNED`) and installed in a different
+    // thread's shard. Parking it here (the old `push_abandoned_once` behaviour)
+    // would clobber that `OWNED` and hand the same page to two shards. The CAS
+    // inside `link_abandoned_locked` fails in that case and leaves the adopted
+    // page untouched.
     if page_state(base_addr as *mut u8) == STATE_PARKED {
         // SAFETY: page base from the registry-checked header; class checked above.
-        let _ = unsafe { push_abandoned_once(usize::from(hdr.class), base_addr as *mut u8) };
+        let _ = unsafe { promote_parked(usize::from(hdr.class), base_addr as *mut u8) };
     }
     crate::stats::note_dealloc(layout.size());
 }
@@ -947,6 +1115,9 @@ mod tests {
 
     #[test]
     fn stress_like_churn_multithread() {
+        // Serialise with the identity-based list tests: this test creates and
+        // abandons real class pages while those assert on the class-0 list.
+        let _g = lock();
         let _stats_g = crate::stats::TEST_STATS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1180,5 +1351,176 @@ mod tests {
             );
             assert!(shards.count[idx] as usize <= MAX_PAGES_PER_CLASS);
         }
+    }
+
+    /// Regression for the `dealloc` ABA: a thread that observed `PARKED` must
+    /// not park or re-link a page that another thread adopted in the meantime.
+    ///
+    /// Interleaving (deterministic, single-threaded harness):
+    /// 1. page is parked (owner gone, one block outstanding);
+    /// 2. `dealloc`'s unlocked `page_state` load observes `PARKED`;
+    /// 3. another thread frees a different block -> page is linked;
+    /// 4. a third thread pops it -> `OWNED`, installed in a shard;
+    /// 5. the stale `dealloc` from (2) now takes the lock.
+    ///
+    /// The old code ran `push_abandoned_once` unconditionally and parked the
+    /// adopted page (`OWNED -> PARKED`), handing the same page to a second
+    /// shard. The fix runs `promote_parked`, whose `PARKED -> LINKED` CAS fails
+    /// and leaves the adopted page untouched.
+    #[test]
+    fn stale_parked_observation_never_parks_an_adopted_page() {
+        let _g = lock();
+        let page = unsafe { new_page(0, 16) };
+        assert!(!page.is_null());
+        let nblocks = unsafe { (*(page as *const PageHdr)).nblocks as usize };
+        // Make the page full so it is parked rather than linked.
+        let mut taken = Vec::new();
+        for _ in 0..nblocks {
+            // SAFETY: live page.
+            let p = unsafe { take_from_page(page) };
+            assert!(!p.is_null());
+            crate::stats::note_alloc(16);
+            taken.push(p);
+        }
+        let layout = Layout::from_size_align(16, 16).unwrap();
+        // Step 1: the owner goes away while every block is live.
+        assert!(!unsafe { push_abandoned_once(0, page) });
+        assert_eq!(unsafe { page_state(page) }, STATE_PARKED);
+        // Step 2: a `dealloc` frees one block and observes PARKED ...
+        // (simulated by the state we assert above; the real load happens
+        // before taking the lock).
+        // ... but first another free happens, which promotes + links the page.
+        unsafe { dealloc(taken[0], layout) };
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        // Step 3: it is adopted by a shard.
+        let adopted = pop_abandoned(0);
+        assert_eq!(adopted as usize, page as usize);
+        assert_eq!(unsafe { page_state(page) }, STATE_OWNED);
+        // Step 4: the stale actor from step 2 finally runs its promotion. It
+        // must not park (or link) a page that a shard owns now.
+        assert!(!unsafe { promote_parked(0, adopted) });
+        assert_eq!(
+            unsafe { page_state(page) },
+            STATE_OWNED,
+            "stale promote stole an adopted page"
+        );
+        // Step 5: the adopted page still serves a block (bitmap is consistent).
+        let live = unsafe { take_from_page(adopted) };
+        assert!(!live.is_null(), "adopted page unusable");
+        // Pair this direct claim with its `dealloc` below so `stats` balances.
+        crate::stats::note_alloc(16);
+        // SAFETY: `live` is a block of this page, matching layout.
+        unsafe { dealloc(live, layout) };
+        // Free everything else. The page is `OWNED` (adopted), so `dealloc`
+        // only clears bits and leaves ownership alone.
+        for p in &taken[1..] {
+            // SAFETY: live block of this page, matching layout.
+            unsafe { dealloc(*p, layout) };
+        }
+        // SAFETY: state inspection only.
+        assert_eq!(unsafe { page_state(page) }, STATE_OWNED);
+        // SAFETY: leave the page reusable, never stranded.
+        assert!(unsafe { push_abandoned_once(0, page) });
+        let again = pop_abandoned(0);
+        assert_eq!(again as usize, page as usize);
+        // SAFETY: park the test-owned page so no later test adopts it.
+        unsafe { park_page(again) };
+        assert!(unsafe { push_abandoned_once(0, page) });
+    }
+
+    /// A page with free slots must never be parked: `push_abandoned_once`
+    /// always links it, and `park_page` refuses to clobber the result.
+    #[test]
+    fn page_with_free_slots_is_never_parked() {
+        let _g = lock();
+        let page = unsafe { new_page(0, 16) };
+        assert!(!page.is_null());
+        // All blocks free: `push` must link, not park.
+        assert!(unsafe { push_abandoned_once(0, page) });
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        // `park_page` on a LINKED page must be refused (it would strand the
+        // page off-list while still claimed to be abandoned).
+        unsafe { park_page(page) };
+        assert_eq!(
+            unsafe { page_state(page) },
+            STATE_LINKED,
+            "park_page clobbered LINKED"
+        );
+        // `dealloc`'s promote path on the linked page is a no-op.
+        assert!(!unsafe { promote_parked(0, page) });
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        // The page is still the list head and adoptable.
+        let adopted = pop_abandoned(0);
+        assert_eq!(adopted as usize, page as usize);
+        // SAFETY: test-owned page; leave it reusable.
+        unsafe { park_page(adopted) };
+        assert!(unsafe { push_abandoned_once(0, page) });
+    }
+
+    /// A parked page with an outstanding block is promoted exactly once: the
+    /// first free links it, concurrent-looking repeats do not duplicate the
+    /// list entry (no cycle), and a second pop cannot hand it out twice.
+    #[test]
+    fn repeated_promotion_keeps_single_list_entry() {
+        let _g = lock();
+        let page = unsafe { new_page(0, 16) };
+        assert!(!page.is_null());
+        let nblocks = unsafe { (*(page as *const PageHdr)).nblocks as usize };
+        let mut taken = Vec::new();
+        for _ in 0..nblocks {
+            // SAFETY: live page.
+            let p = unsafe { take_from_page(page) };
+            assert!(!p.is_null());
+            // Balance the `dealloc` calls below (direct claims bypass `alloc`).
+            crate::stats::note_alloc(16);
+            taken.push(p);
+        }
+        let layout = Layout::from_size_align(16, 16).unwrap();
+        // Full page parks itself and stays off the list.
+        assert!(!unsafe { push_abandoned_once(0, page) });
+        assert_eq!(unsafe { page_state(page) }, STATE_PARKED);
+        // No free block yet: promotion must leave it parked.
+        assert!(!unsafe { promote_parked(0, page) });
+        assert_eq!(unsafe { page_state(page) }, STATE_PARKED);
+        // The first returned block promotes (links) it.
+        // SAFETY: live block of this page, matching layout.
+        unsafe { dealloc(taken[0], layout) };
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        // A stale second promote must not add a duplicate entry.
+        assert!(!unsafe { promote_parked(0, page) });
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        // Walk the list for class 0: the page must occur exactly once.
+        let occurrences = {
+            let heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut n = 0usize;
+            let mut cur = heads[0];
+            let mut guard = 0usize;
+            while cur != 0 {
+                if cur == page as usize {
+                    n += 1;
+                }
+                // SAFETY: list entries are live pages.
+                cur = unsafe { (*(cur as *const PageHdr)).next_abandoned };
+                guard += 1;
+                assert!(guard <= 88 * MAX_PAGES_PER_CLASS, "list cycle detected");
+            }
+            n
+        };
+        assert_eq!(occurrences, 1, "page listed more than once");
+        let adopted = pop_abandoned(0);
+        assert_eq!(adopted as usize, page as usize);
+        // `taken[0]` was freed above, the rest are still live.
+        for p in &taken[1..] {
+            // SAFETY: live block of this page, matching layout.
+            unsafe { dealloc(*p, layout) };
+        }
+        // All blocks free again: still owned, and adoptable.
+        assert!(unsafe { push_abandoned_once(0, page) });
+        assert_eq!(unsafe { page_state(page) }, STATE_LINKED);
+        let again = pop_abandoned(0);
+        assert_eq!(again as usize, page as usize);
+        // SAFETY: test-owned page; park it so no other test adopts it.
+        assert!(unsafe { park_page(again) });
+        assert!(unsafe { park_page(again) }, "park_page not idempotent");
     }
 }
