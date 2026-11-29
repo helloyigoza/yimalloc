@@ -180,3 +180,68 @@ fn fork_child_can_allocate_after_parent_allocates_in_other_threads() {
 
     unsafe { yimalloc::benchmark_dealloc(live, 8192, 64) };
 }
+
+/// After a successful `install_fork_handlers()`, a plain child that allocates
+/// and frees a pooled-size block (64 KiB) and a standalone mapping (2 MiB)
+/// must exit 0 with no lock held across the fork.
+#[test]
+fn fork_child_allocates_64k_and_2m_after_explicit_install() {
+    assert!(yimalloc::install_fork_handlers());
+
+    // SAFETY: `fork()` is process-global; the child runs only allocator entry
+    // points, `write_bytes`, and `_exit`, all safe in a post-fork single thread.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        // 64 KiB hits the small/large pool boundary; 2 MiB is a standalone
+        // mapping (`> 1 MiB`), so both VM backends are exercised in the child.
+        let a = yimalloc::benchmark_alloc(64 << 10, 16);
+        let b = yimalloc::benchmark_alloc(2 << 20, 16);
+        let ok = !a.is_null() && !b.is_null();
+        if ok {
+            unsafe {
+                core::ptr::write_bytes(a, 0x7A, 64 << 10);
+                core::ptr::write_bytes(b, 0x7B, 2 << 20);
+                yimalloc::benchmark_dealloc(a, 64 << 10, 16);
+                yimalloc::benchmark_dealloc(b, 2 << 20, 16);
+            }
+        }
+        unsafe { _exit(if ok { 0 } else { 13 }) };
+    }
+    assert!(pid > 0, "fork() failed");
+    let mut status = 0i32;
+    // SAFETY: `pid` is the child returned by `fork`.
+    let waited = unsafe { waitpid(pid, &mut status, 0) };
+    assert_eq!(waited, pid, "waitpid failed");
+    assert_eq!(status & 0x7F, 0, "child did not exit normally");
+    assert_eq!(
+        (status >> 8) & 0xFF,
+        0,
+        "child failed to allocate/free 64 KiB or 2 MiB after fork"
+    );
+}
+
+/// `fork_handlers_installed()` must agree with `install_fork_handlers()` and
+/// never regress from true to false.
+#[test]
+fn installed_state_is_consistent_and_monotonic() {
+    let before = yimalloc::fork_handlers_installed();
+    assert!(
+        yimalloc::install_fork_handlers(),
+        "pthread_atfork registration must succeed on Linux"
+    );
+    assert!(
+        yimalloc::fork_handlers_installed(),
+        "installed() reported false right after a successful install"
+    );
+    // The state is monotonic (INSTALLED is terminal); re-installing must keep
+    // it true, never flip back.
+    for _ in 0..8 {
+        assert!(yimalloc::install_fork_handlers());
+        assert!(yimalloc::fork_handlers_installed());
+    }
+    if before {
+        // The constructor or an earlier test already registered the handlers;
+        // that must not have been undone by the repeated install calls.
+        assert!(yimalloc::fork_handlers_installed());
+    }
+}

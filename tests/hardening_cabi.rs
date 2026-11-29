@@ -352,4 +352,85 @@ mod hardening_tests {
             yimalloc::Yimalloc.dealloc(p, layout);
         }
     }
+
+    /// `--features hardening` poisons bytes `16..bsize` on free (the first 16
+    /// bytes hold the freelist/chain link words and cannot be poisoned).
+    ///
+    /// WHITE-BOX: this reads memory the allocator considers free. It is valid
+    /// only because the block is still cached in this thread's tcache bin and
+    /// remains mapped; it is not general-use code. Gated off Miri, which models
+    /// freeing as invalidating the allocation, and gated to `align > 16` so the
+    /// classical route (the only one with poisoning) is exercised even under
+    /// `--all-features`, where the small `x-*` experiments take precedence.
+    #[cfg(not(miri))]
+    #[test]
+    fn poisoning_covers_16_to_bsize() {
+        use core::alloc::{GlobalAlloc, Layout};
+
+        // `size` is a multiple of the alignment, so the class capacity equals
+        // the requested size (`bsize == size`) and the poison range is exactly
+        // `16..size`.
+        for &size in &[64usize, 256] {
+            let layout = Layout::from_size_align(size, size).unwrap();
+            // SAFETY: valid layout; `p` is freed exactly once below.
+            let p = unsafe { yimalloc::Yimalloc.alloc(layout) };
+            assert!(!p.is_null(), "alloc({size}) failed");
+            // Distinguish unpoisoned tail from poison: pre-fill with 0x00.
+            // SAFETY: `p` has `size` writable bytes.
+            unsafe { core::ptr::write_bytes(p, 0x00, size) };
+            // SAFETY: `p` came from the matching alloc call.
+            unsafe { yimalloc::Yimalloc.dealloc(p, layout) };
+
+            // SAFETY (white-box): `p` was just freed on this thread and the
+            // block stays cached, so its bytes are still mapped and readable.
+            for i in 16..size {
+                let b = unsafe { core::ptr::read_volatile(p.add(i)) };
+                assert_eq!(
+                    b, 0xDF,
+                    "size={size}: byte {i} of the freed block was not poisoned"
+                );
+            }
+        }
+    }
+
+    /// A second free under `--features hardening` must panic.
+    ///
+    /// Run in a spawned thread so the panic cannot poison the rest of the
+    /// suite; the thread performs no further allocations after the observed
+    /// panic (its TLS tcache is drained during unwinding, which is the normal
+    /// thread-exit path). The block was pushed to the bin once; the panicking
+    /// second free aborts before touching the free list, so allocator state is
+    /// consistent afterwards.
+    #[test]
+    fn double_free_panics_under_hardening() {
+        use core::alloc::{GlobalAlloc, Layout};
+
+        // `align > 16` keeps the block on the classical route (the hardening
+        // bitmap lives there) even under `--all-features`.
+        let layout = Layout::from_size_align(64, 64).unwrap();
+        let h = std::thread::spawn(move || {
+            // SAFETY: valid layout; first free is legitimate.
+            let p = unsafe { yimalloc::Yimalloc.alloc(layout) };
+            assert!(!p.is_null(), "alloc(64) failed");
+            // SAFETY: `p` came from the matching alloc call.
+            unsafe { yimalloc::Yimalloc.dealloc(p, layout) };
+            // SAFETY: this SECOND free is the deliberate double-free under
+            // test; the hardening bitmap must turn it into a panic.
+            unsafe { yimalloc::Yimalloc.dealloc(p, layout) };
+        });
+
+        let err = match h.join() {
+            Ok(()) => panic!("second free did not panic under --features hardening"),
+            Err(payload) => payload,
+        };
+        let msg = err
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| err.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            msg.contains("double-free"),
+            "double-free panic carried unexpected message: {msg:?}"
+        );
+    }
 }

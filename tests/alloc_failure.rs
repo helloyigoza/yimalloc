@@ -278,3 +278,12 @@ fn process_sanity() {
     // SAFETY: `getpid` has no preconditions.
     assert!(unsafe { getpid() } > 0);
 }
+
+// DEFERRED: staged small-page OOM (allocator exhausts small-page backing but
+// the kernel call succeeds on a later retry). Reproducing it needs deterministic
+// fault injection into `os::alloc_small_page` / the page-refill path, which
+// cannot be done through the public surface and would require either a seam
+// (`#[cfg(test)]` failure counter inside `src/os.rs`) or an LD_PRELOAD-style
+// interposition of `mmap`. Neither is available to a pure-Rust integration
+// test without new dependencies or `libc`, so the current `RLIMIT_AS` child
+// test above covers only the "kernel says no" variant.
