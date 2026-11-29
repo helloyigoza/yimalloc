@@ -305,7 +305,8 @@ mod tests {
     #[test]
     fn parse_status_rejects_bad_units_and_truncation() {
         // (input, expected (rss, hwm))
-        let cases: &[(&[u8], (Option<usize>, Option<usize>))] = &[
+        type Case<'a> = (&'a [u8], (Option<usize>, Option<usize>));
+        let cases: &[Case<'_>] = &[
             (
                 b"VmRSS:\t 1234 kB\nVmHWM: 5678 kB\n",
                 (Some(1234 * 1024), Some(5678 * 1024)),

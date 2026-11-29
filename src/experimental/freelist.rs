@@ -454,9 +454,9 @@ mod tests {
             s.tail = 0;
             s.len = 0;
         }
-        // SAFETY: private constructor for a class page; it returns block 0 and
-        // splices the rest onto `far`.
-        let page = unsafe { new_page(idx, far) }.expect("far-shard page allocation failed");
+        // `new_page` is a safe private constructor for a class page; it returns
+        // block 0 and splices the rest onto `far`.
+        let page = new_page(idx, far).expect("far-shard page allocation failed");
         assert!(!page.is_null());
         assert_ne!(lock(&shards()[idx][far]).head, 0, "far shard not populated");
         // SAFETY: valid layout and class; must steal from `far`, not allocate.

@@ -224,7 +224,7 @@ where
     for i in 0..WARMUP {
         let _ = round(i);
     }
-    let rounds: Vec<ScenarioResult> = (0..ROUNDS).map(|i| round(i)).collect();
+    let rounds: Vec<ScenarioResult> = (0..ROUNDS).map(round).collect();
     let mut sorted: Vec<f64> = rounds.iter().map(|r| r.ops_per_s).collect();
     sorted.sort_by(f64::total_cmp);
     let med_rate = sorted[sorted.len() / 2];
