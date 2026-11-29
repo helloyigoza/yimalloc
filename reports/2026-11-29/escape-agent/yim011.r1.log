@@ -1,0 +1,20 @@
+### 2026-11-29T11:24:04+03:00 rep=1 variant=yim011
+oc-bench: server binary /tmp/oc-bin-yim011/opencode (66015768 bytes)
+
+oc-bench: seeded 5000 messages into /tmp/.tmpXIHfy3/opencode.db in 0.5s
+
+metric                           measured           budget                   source  status
+startup.warm.listen_p95           1.48 ms        <= 200 ms docs/15-performance.md:11  PASS
+startup.cold.spawn_to_info       73.47 ms       <= 1000 ms docs/15-performance.md:12  PASS
+idle_rss.vmrss                   67.56 MB         <= 60 MB docs/15-performance.md:13  UNMET
+history.page.p95                  0.80 ms          <= 2 ms docs/15-performance.md:25  PASS
+history.walk.p95                  0.95 ms          <= 2 ms docs/15-performance.md:25  PASS
+
+startup.warm.listen_p95      20 warm restarts of one temp data dir; listen→info p50 1.25 ms; spawn→info p95 81.43 ms
+startup.cold.spawn_to_info   fresh data dir, first run; listen→info 1.97 ms of it (gated value is stricly stricter: it includes process exec and migrations)
+idle_rss.vmrss               pid 1358288 after 60s idle, no session, no LSP, no plugins; VmHWM (peak) 92.4 MB
+history.page.p95             5000-message transcript, 50-row page over HTTP; 20 samples, p50 0.65 ms
+history.walk.p95             100 pages of 50 rows walked with the `next` cursor; mean 0.67 ms per page
+
+oc-bench: 1 measured gate(s) UNMET — the budgets are unchanged; the implementation has to catch up
+### exit=1
