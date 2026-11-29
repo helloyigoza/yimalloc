@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{bench_line, fmt3, median};
+use common::{bench_line, fmt3, median_f64};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::time::Instant;
@@ -128,8 +128,8 @@ fn run_pair(
         }
     }
 
-    let yi_med = median(yi_raw.clone());
-    let sys_med = median(sys_raw.clone());
+    let yi_med = median_f64(yi_raw.clone());
+    let sys_med = median_f64(sys_raw.clone());
     for (alloc, impl_name, value) in [(route, "yimalloc", yi_med), ("system", "system", sys_med)] {
         bench_line(
             suite,

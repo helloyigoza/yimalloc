@@ -4,7 +4,7 @@
 mod common;
 
 use common::{
-    alloc_name, bench_line, fmt3, median, mops, scaled_ops, sys_alloc, sys_dealloc, table,
+    alloc_name, bench_line, fmt3, median_f64, mops, scaled_ops, sys_alloc, sys_dealloc, table,
 };
 
 const SIZES: [usize; 4] = [64 * 1024, 256 * 1024, 1024 * 1024, 8 * 1024 * 1024];
@@ -49,8 +49,8 @@ fn main() {
                 ],
             );
         }
-        let yi = median(yi_r.clone());
-        let sys = median(sys_r.clone());
+        let yi = median_f64(yi_r.clone());
+        let sys = median_f64(sys_r.clone());
         bench_line(
             "large",
             route,
@@ -106,8 +106,8 @@ fn main() {
             ],
         );
     }
-    let mix_yi = median(mix_yi_r);
-    let mix_sys = median(mix_sys_r);
+    let mix_yi = median_f64(mix_yi_r);
+    let mix_sys = median_f64(mix_sys_r);
     bench_line(
         "large",
         route,

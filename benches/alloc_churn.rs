@@ -7,7 +7,7 @@
 mod common;
 
 use common::{
-    alloc_name, bench_line, fmt3, median, mops, scaled_ops, sys_alloc, sys_dealloc, table,
+    alloc_name, bench_line, fmt3, median_f64, mops, scaled_ops, sys_alloc, sys_dealloc, table,
 };
 
 const LIVE: usize = 256;
@@ -67,8 +67,8 @@ fn main() {
             );
         }
 
-        let yi_med = median(yi_rounds.clone());
-        let sys_med = median(sys_rounds.clone());
+        let yi_med = median_f64(yi_rounds.clone());
+        let sys_med = median_f64(sys_rounds.clone());
         bench_line(
             "alloc_churn",
             route,
@@ -122,8 +122,8 @@ fn main() {
             yi_rounds.push(bench_round(size, align, ops, false));
             sys_rounds.push(bench_round(size, align, ops, true));
         }
-        let yi_med = median(yi_rounds);
-        let sys_med = median(sys_rounds);
+        let yi_med = median_f64(yi_rounds);
+        let sys_med = median_f64(sys_rounds);
         bench_line(
             "alloc_churn_aligned",
             route,

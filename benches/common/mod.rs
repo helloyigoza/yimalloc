@@ -4,18 +4,24 @@
 //! * no external crates (works offline forever, no criterion required);
 //! * stable, machine-readable `BENCH|k=v|...` lines for W4/BENCHMARKS.md;
 //! * identical timing path for yimalloc and the `std::alloc::System` baseline;
-//! * 10% warmup, >= 3 measured repetitions, median reported.
+//! * one discarded warmup round plus 3 measured rounds, median as the headline
+//!   value, with every measured sample printed so variance stays visible.
 //!
 //! `Vec`/`Box` are allowed here: these are benchmark binaries, not allocator internals.
 
 #![allow(dead_code)] // each bench target uses a different subset of helpers
 
 use std::alloc::{alloc, dealloc, Layout};
-use std::sync::Barrier;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const WARMUP_FRACTION: f64 = 0.10;
 pub const MIN_REPS: usize = 3;
+
+/// Discarded warmup rounds used by [`measure_median`] call sites.
+pub const WARMUP: usize = 1;
+/// Measured rounds used by [`measure_median`] call sites; the median across
+/// these rounds is the headline value in every `BENCH|` row.
+pub const ROUNDS: usize = 3;
 
 /// Optional smoke knob: `YIMALLOC_BENCH_OPS_SCALE=0.01 cargo bench --bench ...`
 /// scales iteration counts down for fast compile/smoke checks. Full numbers must
@@ -27,7 +33,9 @@ pub fn ops_scale() -> f64 {
     }
 }
 
-/// `YIMALLOC_BENCH_OPS=N` overrides all per-bench operation counts (for quick runs).
+/// `YIMALLOC_BENCH_OPS=N` overrides all per-bench operation counts (for quick
+/// runs). The same override applies to yimalloc and to the System baseline in
+/// every binary, so variants remain comparable.
 pub fn ops_override() -> Option<usize> {
     std::env::var("YIMALLOC_BENCH_OPS")
         .ok()
@@ -67,7 +75,40 @@ pub fn time_ops<F: FnMut()>(label: &str, ops: u64, mut f: F) -> f64 {
     }
 }
 
-pub fn median(mut values: Vec<f64>) -> f64 {
+/// Run `warmup` discarded rounds of `f`, then `rounds` measured rounds, and
+/// return the measured values in measured order (each value is opaque, typically
+/// elapsed nanoseconds for one round). The median of the returned slice is the
+/// headline number; keeping raw order lets call sites print each round's value
+/// so round-to-round variance stays visible.
+pub fn measure_median<F: FnMut() -> u64>(warmup: usize, rounds: usize, mut f: F) -> Vec<u64> {
+    for _ in 0..warmup {
+        let _ = f();
+    }
+    let mut values = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        values.push(f());
+    }
+    values
+}
+
+/// Median of `values` as `u64`. Sorts a copy (input order is preserved).
+/// Odd length returns the middle element; even length returns the mean of the
+/// two middle elements rounded down (overflow-safe: halves are averaged first).
+pub fn median(values: &[u64]) -> u64 {
+    assert!(!values.is_empty(), "median of empty sample");
+    let mut copy = values.to_vec();
+    copy.sort_unstable();
+    let mid = copy.len() / 2;
+    if copy.len() % 2 == 1 {
+        copy[mid]
+    } else {
+        let (a, b) = (copy[mid - 1], copy[mid]);
+        a / 2 + b / 2 + (a % 2 + b % 2) / 2
+    }
+}
+
+/// Median of floating-point samples (sorted copy, upper middle for even len).
+pub fn median_f64(mut values: Vec<f64>) -> f64 {
     assert!(!values.is_empty(), "median of empty sample");
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
@@ -126,44 +167,6 @@ pub fn threads_of_interest() -> Vec<usize> {
     out
 }
 
-/// Barrier-synchronized scoped thread runner. Each worker receives its id and
-/// the shared barrier and returns a `Send` result (typically its own timing).
-pub fn run_threads<F, R>(threads: usize, f: F) -> Vec<R>
-where
-    F: Fn(usize, &Barrier) -> R + Sync,
-    R: Send,
-{
-    assert!(threads >= 1, "need at least one worker");
-    let barrier = Barrier::new(threads);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for id in 0..threads {
-            let b = &barrier;
-            let g = &f;
-            handles.push(scope.spawn(move || {
-                b.wait(); // all workers start together
-                g(id, b)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("bench worker panicked"))
-            .collect()
-    })
-}
-
-/// Runner that additionally times each worker and counts operations.
-pub fn run_threads_timed<F>(threads: usize, f: F) -> Vec<(usize, Duration, u64)>
-where
-    F: Fn(usize, &Barrier) -> u64 + Sync,
-{
-    run_threads(threads, |id, b| {
-        let start = Instant::now();
-        let ops = f(id, b);
-        (id, start.elapsed(), ops)
-    })
-}
-
 /// Per-operation latency samples in ns (u32 is enough for realistic runs).
 #[derive(Default)]
 pub struct LatencySampler {
@@ -185,10 +188,6 @@ impl LatencySampler {
         self.samples.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
-    }
-
     pub fn sorted(&self) -> Vec<u32> {
         let mut copy = self.samples.clone();
         copy.sort_unstable();
@@ -203,10 +202,6 @@ impl LatencySampler {
         let p = p.clamp(0.0, 100.0);
         let rank = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
         sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
-    }
-
-    pub fn percentile(&self, p: f64) -> u32 {
-        Self::percentile_of(&self.sorted(), p)
     }
 
     pub fn max(&self) -> u32 {
@@ -305,10 +300,6 @@ pub fn bench_line(suite: &str, alloc: &str, fields: &[(&str, String)]) {
 
 pub fn fmt3(x: f64) -> String {
     format!("{x:.3}")
-}
-
-pub fn fmt0(x: f64) -> String {
-    format!("{:.0}", x.round())
 }
 
 /// ns/op -> million operations per second.

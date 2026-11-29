@@ -16,9 +16,10 @@
 # all `BENCH|` lines are appended to target/bench-results/postfix/all.bench.
 set -uo pipefail
 
-cd "$(dirname "$0")/.."
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/yimalloc/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 OUT="target/bench-results/postfix"
 mkdir -p "$OUT"
 

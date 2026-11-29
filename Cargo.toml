@@ -13,12 +13,10 @@ readme = "README.md"
 # packages. LICENSE-MIT / LICENSE-APACHE are intentionally NOT excluded.
 exclude = [
     "/target",
-    "/target-w2",
-    "/target-w3",
-    "/target-w4",
     "/preload/target",
     "/preload/Cargo.lock",
     "/.cargo/config.toml",
+    "/reports",
     "**/*.rs.bk",
 ]
 
@@ -35,8 +33,6 @@ default = []
 # Per-operation heap accounting (three atomics per alloc, three per free).
 # OFF by default: a global allocator must not pay for counters nobody reads.
 stats = []
-nightly = []
-no-global = []
 hardening = []
 c-abi = []
 system-backing = []

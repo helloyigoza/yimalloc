@@ -8,17 +8,29 @@
 //! 3. `vec_grow`: realistic Vec-like geometric realloc growth ladder per worker.
 //!
 //! Both `yimalloc` and `System` run identically inside the same binary.
+//!
+//! Methodology: every scenario runs `WARMUP` discarded round(s) followed by
+//! `ROUNDS` measured rounds; every measured round is printed, and the median
+//! round is the headline `stat=median` row. The default operation count is the
+//! same (`DEFAULT_PAIRS`) for every allocator variant; `YIMALLOC_BENCH_OPS`
+//! overrides it identically for yimalloc and System (never per-variant).
 
 mod common;
 
-use common::{alloc_name, bench_line, fmt3, scaled_ops, sys_alloc, sys_dealloc, table, Lcg};
+use common::{
+    alloc_name, bench_line, fmt3, measure_median, median, mops, scaled_ops, sys_alloc, sys_dealloc,
+    table, Lcg, ROUNDS, WARMUP,
+};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::Layout;
 use std::sync::Barrier;
 use std::time::Instant;
 
-const DEFAULT_PAIRS: usize = 2_000_000;
+/// Equal default for every variant (baseline used to run 2M here while
+/// `YIMALLOC_BENCH_OPS=200000` cut `v3`/`LD_PRELOAD` runs to 200k — the default
+/// is now the same 200k for everyone, and the env override is the only knob).
+const DEFAULT_PAIRS: usize = 200_000;
 const PROCON_SIZE: usize = 64;
 const BATCH: usize = 32;
 const RING_CAP: usize = 256; // slots of [usize; BATCH] per pair
@@ -61,47 +73,121 @@ fn main() {
     let pairs = (cpus / 2).clamp(1, 4); // up to 4 producers + 4 consumers = 8 threads
     let workers = cpus.min(8);
 
-    println!("# suite=procon alloc={route} total_ops={total_ops} pairs={pairs} workers={workers}");
-    println!("# method: lock-free SPSC rings for procon (100% cross-thread free), atomic slot table for larson, geometric grow for vec_grow");
+    println!(
+        "# suite=procon alloc={route} total_ops={total_ops} pairs={pairs} workers={workers} warmup={WARMUP} rounds={ROUNDS}"
+    );
+    println!(
+        "# method: lock-free SPSC rings for procon (100% cross-thread free), atomic slot table for larson, geometric grow for vec_grow;"
+    );
+    println!(
+        "#         {WARMUP} discarded warmup round(s) + {ROUNDS} measured rounds per scenario; median is the headline; every round printed"
+    );
+    println!(
+        "# ops: YIMALLOC_BENCH_OPS overrides the 200000 default identically for yimalloc and System; achieved_ops/target_ops printed per row"
+    );
 
     let mut rows = Vec::new();
 
     for (impl_name, system) in [(route, false), ("system", true)] {
-        let procon = bench_procon(pairs, total_ops, system);
-        let larson = bench_larson(workers, total_ops, system);
-        let vec_grow = bench_vec_grow(workers, total_ops / 4, system);
+        let (procon, procon_rounds) = bench_procon(pairs, total_ops, system);
+        emit_scenario(
+            "procon",
+            impl_name,
+            pairs * 2,
+            total_ops as u64,
+            procon,
+            &procon_rounds,
+            &mut rows,
+        );
 
-        for (scenario, threads, ops, ns, mops) in [
-            ("procon", pairs * 2, procon.0, procon.1, procon.2),
-            ("larson", workers, larson.0, larson.1, larson.2),
-            ("vec_grow", workers, vec_grow.0, vec_grow.1, vec_grow.2),
-        ] {
-            bench_line(
-                "procon",
-                impl_name,
-                &[
-                    ("scenario", scenario.into()),
-                    ("threads", threads.to_string()),
-                    ("achieved_ops", ops.to_string()),
-                    ("elapsed_ns", ns.to_string()),
-                    ("mops", fmt3(mops)),
-                ],
-            );
-            rows.push(vec![
-                scenario.into(),
-                impl_name.into(),
-                threads.to_string(),
-                ops.to_string(),
-                fmt3(mops),
-            ]);
-        }
+        let (larson, larson_rounds) = bench_larson(workers, total_ops, system);
+        emit_scenario(
+            "larson",
+            impl_name,
+            workers,
+            total_ops as u64,
+            larson,
+            &larson_rounds,
+            &mut rows,
+        );
+
+        let vec_ops = total_ops / 4;
+        let (vec_grow, vec_rounds) = bench_vec_grow(workers, vec_ops, system);
+        emit_scenario(
+            "vec_grow",
+            impl_name,
+            workers,
+            vec_ops as u64,
+            vec_grow,
+            &vec_rounds,
+            &mut rows,
+        );
     }
 
     println!();
     table(
-        &["scenario", "alloc", "threads", "achieved_ops", "Mops/s"],
+        &[
+            "scenario",
+            "alloc",
+            "threads",
+            "achieved_ops",
+            "median Mops/s",
+        ],
         &rows,
     );
+}
+
+/// Print one round row per measured round plus a `stat=median` headline row.
+/// `achieved` is constant across rounds (no wall-clock truncation in procon).
+fn emit_scenario(
+    scenario: &str,
+    impl_name: &str,
+    threads: usize,
+    target_ops: u64,
+    achieved: u64,
+    rounds_ns: &[u64],
+    rows: &mut Vec<Vec<String>>,
+) {
+    let med_ns = median(rounds_ns);
+    let med_mops = mops(med_ns as f64 / achieved.max(1) as f64);
+    for (i, ns) in rounds_ns.iter().enumerate() {
+        let round_mops = mops(*ns as f64 / achieved.max(1) as f64);
+        bench_line(
+            "procon",
+            impl_name,
+            &[
+                ("scenario", scenario.into()),
+                ("threads", threads.to_string()),
+                ("round", (i + 1).to_string()),
+                ("target_ops", target_ops.to_string()),
+                ("achieved_ops", achieved.to_string()),
+                ("elapsed_ns", ns.to_string()),
+                ("mops", fmt3(round_mops)),
+                ("median_mops", fmt3(med_mops)),
+            ],
+        );
+    }
+    bench_line(
+        "procon",
+        impl_name,
+        &[
+            ("scenario", scenario.into()),
+            ("threads", threads.to_string()),
+            ("target_ops", target_ops.to_string()),
+            ("achieved_ops", achieved.to_string()),
+            ("elapsed_ns", med_ns.to_string()),
+            ("mops", fmt3(med_mops)),
+            ("median_mops", fmt3(med_mops)),
+            ("stat", "median".into()),
+        ],
+    );
+    rows.push(vec![
+        scenario.into(),
+        impl_name.into(),
+        threads.to_string(),
+        achieved.to_string(),
+        fmt3(med_mops),
+    ]);
 }
 
 #[inline(never)]
@@ -160,8 +246,18 @@ unsafe fn sys_realloc_ni(p: *mut u8, old: usize, align: usize, new: usize) -> *m
     }
 }
 
-fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, u128, f64) {
-    let batches_per_pair = (total_ops / pairs / BATCH).max(64);
+/// Returns `(achieved_ops, measured_round_elapsed_ns)`; setup (ring allocation,
+/// thread spawn) is outside the timed window, and `WARMUP` rounds are discarded.
+fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, Vec<u64>) {
+    let batches_per_pair = (total_ops / pairs / BATCH).max(1);
+    let achieved = (pairs * batches_per_pair * BATCH) as u64;
+    let rounds = measure_median(WARMUP, ROUNDS, || {
+        run_procon_once(pairs, batches_per_pair, system)
+    });
+    (achieved, rounds)
+}
+
+fn run_procon_once(pairs: usize, batches_per_pair: usize, system: bool) -> u64 {
     let rings: Vec<LockFreeRing> = (0..pairs).map(|_| LockFreeRing::new(RING_CAP)).collect();
     let ready_barrier = Barrier::new(pairs * 2 + 1);
     let go_barrier = Barrier::new(pairs * 2 + 1);
@@ -223,10 +319,8 @@ fn bench_procon(pairs: usize, total_ops: usize, system: bool) -> (u64, u128, f64
         go_barrier.wait();
         start
     });
-    let elapsed_ns = start.elapsed().as_nanos().max(1);
-    let achieved = (pairs * batches_per_pair * BATCH) as u64;
-    let mops = achieved as f64 * 1000.0 / elapsed_ns as f64;
-    (achieved, elapsed_ns, mops)
+    // Timed window ends only after the scope joins every worker.
+    start.elapsed().as_nanos().max(1) as u64
 }
 
 #[repr(align(64))]
@@ -235,9 +329,19 @@ struct LarsonSlot {
     size: AtomicUsize,
 }
 
-fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f64) {
+/// Returns `(achieved_ops, measured_round_elapsed_ns)`; table prefill and final
+/// drain happen outside the timed window, warmup rounds are discarded.
+fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, Vec<u64>) {
+    let ops_per_worker = (total_ops / workers).max(1);
+    let achieved = (workers * ops_per_worker) as u64;
+    let rounds = measure_median(WARMUP, ROUNDS, || {
+        run_larson_once(workers, ops_per_worker, system)
+    });
+    (achieved, rounds)
+}
+
+fn run_larson_once(workers: usize, ops_per_worker: usize, system: bool) -> u64 {
     const TABLE_LEN: usize = 4096;
-    let ops_per_worker = (total_ops / workers).max(10_000);
     let slots: Vec<LarsonSlot> = (0..TABLE_LEN)
         .map(|i| {
             let size = 16 + (i % 64) * 16;
@@ -305,7 +409,8 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
         go_barrier.wait();
         start
     });
-    let elapsed_ns = start.elapsed().as_nanos().max(1);
+    // Timed window ends only after the scope joins every worker.
+    let elapsed_ns = start.elapsed().as_nanos().max(1) as u64;
 
     for slot in slots {
         let p = slot.ptr.load(Ordering::Relaxed);
@@ -319,15 +424,24 @@ fn bench_larson(workers: usize, total_ops: usize, system: bool) -> (u64, u128, f
             }
         }
     }
-
-    let achieved = (workers * ops_per_worker) as u64;
-    let mops = achieved as f64 * 1000.0 / elapsed_ns as f64;
-    (achieved, elapsed_ns, mops)
+    elapsed_ns
 }
 
-fn bench_vec_grow(workers: usize, ops: usize, system: bool) -> (u64, u128, f64) {
+/// Returns `(achieved_ops, measured_round_elapsed_ns)`. `ops` is the requested
+/// ladder count; `achieved = workers * floor(ops/workers) * STEPS.len()` and is
+/// printed so integer-division rounding is visible. Warmup rounds are discarded.
+fn bench_vec_grow(workers: usize, ops: usize, system: bool) -> (u64, Vec<u64>) {
     const STEPS: [usize; 10] = [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
-    let ops_per_worker = (ops / workers).max(2_000);
+    let ops_per_worker = (ops / workers).max(1);
+    let achieved = (workers * ops_per_worker * STEPS.len()) as u64;
+    let rounds = measure_median(WARMUP, ROUNDS, || {
+        run_vec_grow_once(workers, ops_per_worker, system)
+    });
+    (achieved, rounds)
+}
+
+fn run_vec_grow_once(workers: usize, ops_per_worker: usize, system: bool) -> u64 {
+    const STEPS: [usize; 10] = [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
     let ready_barrier = Barrier::new(workers + 1);
     let go_barrier = Barrier::new(workers + 1);
     let start = std::thread::scope(|s| {
@@ -370,8 +484,6 @@ fn bench_vec_grow(workers: usize, ops: usize, system: bool) -> (u64, u128, f64) 
         go_barrier.wait();
         start
     });
-    let elapsed_ns = start.elapsed().as_nanos().max(1);
-    let achieved = (workers * ops_per_worker * STEPS.len()) as u64;
-    let mops = achieved as f64 * 1000.0 / elapsed_ns as f64;
-    (achieved, elapsed_ns, mops)
+    // Timed window ends only after the scope joins every worker.
+    start.elapsed().as_nanos().max(1) as u64
 }
