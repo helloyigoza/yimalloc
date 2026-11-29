@@ -125,6 +125,12 @@ LD_PRELOAD=$PWD/preload/target/release/libyimalloc_preload.so ./your_app
 gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -lm
 ```
 
+**Packaging note — where the C symbols actually live.** The crates.io tarball ships `src/cabi.rs` but **no** `preload/` (`preload/Cargo.toml` is `publish = false`):
+
+- Rust consumers enabling `c-abi` get the Rust-callable `yimalloc::cabi::yi_c_*` entry points (`yi_c_malloc`, `yi_c_calloc`, `yi_c_free`, `yi_c_realloc`, `yi_c_reallocarray`, `yi_c_posix_memalign`, `yi_c_aligned_alloc`, `yi_c_malloc_aligned`, `yi_c_valloc`, `yi_c_pvalloc`, `yi_c_malloc_usable_size`, `yi_c_malloc_trim`). `src/cabi.rs` contains no `#[no_mangle]`, so these are **not** unmangled C symbols and cannot be interposed or called as libc `malloc`.
+- The standard C names (`malloc`, `free`, `cfree`, `calloc`, `realloc`, `reallocarray`, `posix_memalign`, `aligned_alloc`, `memalign`, `valloc`, `pvalloc`, `malloc_usable_size`) plus the C-only convenience exports `free_sized`, `free_aligned_sized`, `_ZdlPv`, `_ZdaPv`, `_ZdlPvm`, `_ZdaPvm`, and `malloc_trim` ship **only** when building `preload/` from a repository checkout: `cargo build --release --manifest-path preload/Cargo.toml` produces `preload/target/release/libyimalloc_preload.so` (and `.a`), used as `LD_PRELOAD=$PWD/preload/target/release/libyimalloc_preload.so ./your_app`.
+- Those seven convenience symbols are **not** in the crates.io tarball; only the `yi_c_*` Rust API above ships there.
+
 ---
 
 ## Feature Flags
@@ -133,7 +139,7 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 |---|---|---|
 | `stats` | no | Enables global atomic counters (`heap_stats()`, `reset_stats()`). |
 | `hardening` | no | Per-page atomic `alloc_bits` double-free bitmap (`A->B->A` & cross-thread), XOR freelist/chain masking, `0xDF` poisoning of bytes `16..bsize`, disabled `Tcache.large`, `PROT_NONE` guard pages on standalone mappings. |
-| `c-abi` | no | Pure-Rust `yi_c_*` C allocator symbols via 48-bit VA `SEG_BITMAP` + `LARGE_MAP`. |
+| `c-abi` | no | Pure-Rust Rust-callable `yi_c_*` C allocator entry points via 48-bit VA `SEG_BITMAP` + `LARGE_MAP` (no `#[no_mangle]`; preload wrappers are repo-only). |
 | `system-backing` | no | Routes every VM operation straight to `std::alloc::System` (there is no separate large cache on this path). |
 | `x-freelist` / `x-slab` / `x-arena` / `x-bitmap` / `x-transfer` | no | Experimental small-allocator routes kept behind feature gates (`x-bitmap` includes thread-exit page abandon/reclaim; `x-transfer` is a 22-line alias that forwards to `classical`). |
 
@@ -146,7 +152,7 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 - `install_fork_handlers()` / `fork_handlers_installed()` — idempotent `pthread_atfork` registration and its status. On Linux the crate registers handlers automatically from a `.init_array` process constructor and lazily from `classical::try_arm`, `big_alloc`, and `big_alloc_zeroed`, so `#[global_allocator]` users need no setup; this API covers static links where the constructor object is dropped. A re-entrant (same-thread) call from inside `pthread_atfork` returns `false` immediately; a competing thread waits (bounded spin, then `yield_now`) until installation completes rather than running unregistered.
 - `benchmark_alloc(size, align)` / `unsafe benchmark_dealloc(p, size, align)` / `unsafe benchmark_realloc(p, old, align, new)` — direct allocator entry points.
 - `cabi::yi_c_*` (`--features c-abi`) — unsized C-ABI primitives powering [`preload/`](preload/); includes `yi_c_malloc_trim`.
-- [`preload/`](preload/) also exports `malloc_trim(pad)` (returns 1 when `purge()` released memory, 0 otherwise), C23 `free_sized`/`free_aligned_sized`, and sized C++ `operator delete`.
+- [`preload/`](preload/) also exports `malloc_trim(pad)` (returns 1 when `purge()` released memory, 0 otherwise), C23 `free_sized`/`free_aligned_sized`, and sized C++ `operator delete` — **repository builds only; none of these are in the crates.io tarball** (see the packaging note under *C / C++ Drop-in*).
 - `heap_stats()` / `reset_stats()` — global operation/byte counters (active under `--features stats` or `cfg(test)`).
 - `current_rss_bytes()` / `peak_rss_bytes()` — parses `VmRSS` / `VmHWM` from `/proc/self/status` on Linux.
 - [`BENCHMARKS.md`](BENCHMARKS.md) — complete Rust + C + RSS benchmark suite results, plus methodology caveats.
