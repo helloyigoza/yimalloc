@@ -245,3 +245,90 @@ fn installed_state_is_consistent_and_monotonic() {
         assert!(yimalloc::fork_handlers_installed());
     }
 }
+
+/// Concurrent `install_fork_handlers()`, multi-thread allocation, and `fork()`
+/// must never deadlock or leave children unable to allocate.
+#[test]
+fn concurrent_install_alloc_and_fork_makes_progress() {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for t in 0..4usize {
+        let stop = stop.clone();
+        workers.push(std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = yimalloc::install_fork_handlers();
+                let sz = 32 + ((t * 17 + n) % 8) * 128;
+                let p = yimalloc::benchmark_alloc(sz, 16);
+                if !p.is_null() {
+                    unsafe { yimalloc::benchmark_dealloc(p, sz, 16) };
+                }
+                n += 1;
+            }
+        }));
+    }
+    for _ in 0..4 {
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            unsafe { _exit(child_workload()) };
+        }
+        assert!(pid > 0, "fork() failed");
+        let mut status = 0i32;
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "fork child failed with status {status}");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
+}
+
+/// Parent thread populates `Tcache` (bins + spares) and `CENTRAL` lists before
+/// calling `fork()`; under `--features hardening` the child must re-key every
+/// inherited freelist link for its fresh cookie and continue reusing blocks cleanly.
+#[test]
+fn fork_child_reuses_parent_tcache_and_central_freelist_safely() {
+    assert!(yimalloc::install_fork_handlers());
+    let mut ptrs = Vec::new();
+    for i in 0..320usize {
+        let sz = match i & 3 {
+            0 => 32,
+            1 => 64,
+            2 => 256,
+            _ => 1024,
+        };
+        let p = yimalloc::benchmark_alloc(sz, 16);
+        assert!(!p.is_null());
+        unsafe { core::ptr::write_bytes(p, 0x3A, sz) };
+        ptrs.push((p, sz));
+    }
+    for &(p, sz) in &ptrs {
+        unsafe { yimalloc::benchmark_dealloc(p, sz, 16) };
+    }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let mut child_ptrs = Vec::new();
+        for i in 0..400usize {
+            let sz = match i & 3 {
+                0 => 32,
+                1 => 64,
+                2 => 256,
+                _ => 1024,
+            };
+            let p = yimalloc::benchmark_alloc(sz, 16);
+            if p.is_null() {
+                unsafe { _exit(21) };
+            }
+            unsafe { core::ptr::write_bytes(p, 0x5E, sz) };
+            child_ptrs.push((p, sz));
+        }
+        for (p, sz) in child_ptrs {
+            unsafe { yimalloc::benchmark_dealloc(p, sz, 16) };
+        }
+        unsafe { _exit(0) };
+    }
+    assert!(pid > 0, "fork() failed");
+    let mut status = 0i32;
+    assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status, 0, "fork child failed with status {status}");
+}

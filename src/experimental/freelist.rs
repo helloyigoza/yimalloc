@@ -339,7 +339,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let before = crate::heap_stats();
-        for idx in 0..80 {
+        for idx in 0..crate::class::SMALL_CLASSES {
             let size = class_size(idx);
             for &align in &[8usize, 16usize] {
                 let layout = Layout::from_size_align(size, align).unwrap();
@@ -403,7 +403,7 @@ mod tests {
         for _ in 0..10_000 {
             let act = rng.below(100);
             if act < 55 || live.is_empty() {
-                let idx = rng.below(64);
+                let idx = rng.below(crate::class::SMALL_CLASSES);
                 let size = class_size(idx);
                 let layout = Layout::from_size_align(size, 16).unwrap();
                 let p = unsafe { super::alloc(layout, idx as u8) };

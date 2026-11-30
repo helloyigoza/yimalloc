@@ -18,9 +18,17 @@ mod os_hooks {
         fn __errno_location() -> *mut c_int;
     }
 
-    /// 2 = installed. Cached locally so the hot `malloc` path pays one relaxed
-    /// load and a branch, not a cross-crate call.
+    /// 2 = installed. Cached locally so the hot `malloc`/`free` path pays one
+    /// relaxed load and a well-predicted branch, not a cross-crate call.
     static ATFORK_STATE: AtomicU8 = AtomicU8::new(0);
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_atfork_slow() {
+        if yimalloc::install_fork_handlers() {
+            ATFORK_STATE.store(2, Ordering::Relaxed);
+        }
+    }
 
     /// Idempotent: `yimalloc` registers the `pthread_atfork` handlers from a
     /// process constructor, and this call covers static `.a` links where the
@@ -33,10 +41,17 @@ mod os_hooks {
         if ATFORK_STATE.load(Ordering::Relaxed) == 2 {
             return;
         }
-        if yimalloc::install_fork_handlers() {
-            ATFORK_STATE.store(2, Ordering::Relaxed);
-        }
+        ensure_atfork_slow();
     }
+
+    #[used]
+    #[link_section = ".init_array"]
+    static PRELOAD_INIT_ATFORK: unsafe extern "C" fn() = {
+        unsafe extern "C" fn init() {
+            ensure_atfork_slow();
+        }
+        init
+    };
 
     #[cold]
     #[inline(never)]
@@ -65,11 +80,11 @@ mod os_hooks {
 //   exported. glibc's internal callers bypass interposition, and pairing an
 //   interposed `__libc_free` with libc-internal allocations (or vice versa)
 //   produces mismatched-free corruption that is far riskier than the benefit.
-// * C++ `operator new` / `operator delete` are intentionally NOT exported.
-//   Unexported operators resolve to libc's, which in turn route through the
-//   interposed `malloc` / `free` on the PLT in the supported toolchains, so
-//   only the sized/aligned `delete` entrypoints that libstdc++ may bind
-//   directly need real definitions here (see the `_Zd*` block below).
+// * Unaligned C++ `operator new` / `operator new[]` are intentionally NOT exported.
+//   Unexported operators resolve to libstdc++'s, which preserve `std::set_new_handler`
+//   and `std::bad_alloc` and delegate through PLT `malloc` / `free`, while sized
+//   `delete` (`_Zdl*`/`_Zda*`) and C++17 aligned `new`/`delete` (`*St11align_val_t*`)
+//   are defined directly below.
 // * `mallinfo2` / `mallopt` / `malloc_stats` are intentionally omitted: their
 //   struct layout/ABI and semantics cannot be honoured faithfully, and faking
 //   them is worse than leaving the libc versions in place.
@@ -219,6 +234,9 @@ pub unsafe extern "C" fn free_sized(ptr: *mut c_void, _size: usize) {
 /// C23 `free_aligned_sized(ptr, alignment, size)`.
 #[no_mangle]
 pub unsafe extern "C" fn free_aligned_sized(ptr: *mut c_void, alignment: usize, _size: usize) {
+    if ptr.is_null() {
+        return;
+    }
     debug_assert!(alignment.is_power_of_two());
     os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
@@ -248,6 +266,110 @@ pub unsafe extern "C" fn _ZdlPvm(ptr: *mut c_void, _size: usize) {
 /// C++14 sized `operator delete[](void*, size_t)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdaPvm(ptr: *mut c_void, _size: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++17 aligned `operator new(size_t, std::align_val_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZnwmSt11align_val_t(size: usize, alignment: usize) -> *mut c_void {
+    os_hooks::ensure_atfork();
+    let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
+    if p.is_null() {
+        unsafe { os_hooks::set_errno(ENOMEM) };
+        std::process::abort();
+    }
+    p.cast::<c_void>()
+}
+
+/// C++17 aligned `operator new[](size_t, std::align_val_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZnamSt11align_val_t(size: usize, alignment: usize) -> *mut c_void {
+    os_hooks::ensure_atfork();
+    let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
+    if p.is_null() {
+        unsafe { os_hooks::set_errno(ENOMEM) };
+        std::process::abort();
+    }
+    p.cast::<c_void>()
+}
+
+/// C++17 aligned `operator new(size_t, std::align_val_t, const std::nothrow_t&)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZnwmSt11align_val_tRKSt9nothrow_t(
+    size: usize,
+    alignment: usize,
+    _nothrow: *const c_void,
+) -> *mut c_void {
+    os_hooks::ensure_atfork();
+    let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
+    if p.is_null() {
+        unsafe { os_hooks::set_errno(ENOMEM) };
+    }
+    p.cast::<c_void>()
+}
+
+/// C++17 aligned `operator new[](size_t, std::align_val_t, const std::nothrow_t&)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZnamSt11align_val_tRKSt9nothrow_t(
+    size: usize,
+    alignment: usize,
+    _nothrow: *const c_void,
+) -> *mut c_void {
+    os_hooks::ensure_atfork();
+    let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
+    if p.is_null() {
+        unsafe { os_hooks::set_errno(ENOMEM) };
+    }
+    p.cast::<c_void>()
+}
+
+/// C++17 aligned `operator delete(void*, std::align_val_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdlPvSt11align_val_t(ptr: *mut c_void, _alignment: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++17 aligned `operator delete[](void*, std::align_val_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdaPvSt11align_val_t(ptr: *mut c_void, _alignment: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++17 sized+aligned `operator delete(void*, size_t, std::align_val_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdlPvmSt11align_val_t(ptr: *mut c_void, _size: usize, _alignment: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++17 sized+aligned `operator delete[](void*, size_t, std::align_val_t)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdaPvmSt11align_val_t(ptr: *mut c_void, _size: usize, _alignment: usize) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++17 aligned nothrow `operator delete(void*, std::align_val_t, const std::nothrow_t&)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdlPvSt11align_val_tRKSt9nothrow_t(
+    ptr: *mut c_void,
+    _alignment: usize,
+    _nothrow: *const c_void,
+) {
+    os_hooks::ensure_atfork();
+    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+}
+
+/// C++17 aligned nothrow `operator delete[](void*, std::align_val_t, const std::nothrow_t&)`.
+#[no_mangle]
+pub unsafe extern "C" fn _ZdaPvSt11align_val_tRKSt9nothrow_t(
+    ptr: *mut c_void,
+    _alignment: usize,
+    _nothrow: *const c_void,
+) {
     os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }

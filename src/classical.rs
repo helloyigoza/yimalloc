@@ -13,12 +13,14 @@
 //!   alignment on both 32-bit and 64-bit targets.
 //! * **Thread cache.** Two-list per-class LIFO cache (`head` up to `batch(c)`,
 //!   plus a small retained `spare` list for O(1) batch transfer/flush), plus
-//!   an 8-slot large-block reuse cache (`<= 256 KiB`, disabled under
-//!   `hardening`). A per-thread byte budget (`TCACHE_BIN_BUDGET`, enforced on
-//!   the dealloc/refill slow paths only) bounds the bins+spares retention of a live
-//!   thread; `purge()` still cannot reach per-thread state.
+//!   an 8-slot large-block reuse cache (`<= 1 MiB`, disabled under
+//!   `hardening`). Each bin starts disarmed and is lazily armed on slow paths,
+//!   bounding total per-thread retention by `TCACHE_BIN_BUDGET` (`armed_bytes`)
+//!   with zero overhead on the hot `alloc_small`/`dealloc_small` fast paths.
+//!   `purge()` drains central structures and transfer rings but cannot reach
+//!   live per-thread caches.
 //!   The alloc/free hit paths touch only thread-local memory: no atomics, no
-//!   locks, no page-header load, no division.
+//!   locks, no page-header load, no division, no budget updates.
 //! * **Transfer & reclamation.** A 4-shard lock-free Vyukov bounded MPMC ring
 //!   handles cross-thread batch handoff before falling back to `CENTRAL[c]`.
 //!   Excess blocks return to their owning 64 KiB pages under `CENTRAL[c]`, and
@@ -37,10 +39,13 @@ use std::alloc::Layout;
 use std::thread_local;
 
 pub(crate) const PAGE_SIZE: usize = 64 * 1024;
+const PAGE_SHIFT: u32 = 16;
+const SEG_SIZE: usize = 2 * 1024 * 1024;
+const SLICES_PER_SEG: usize = SEG_SIZE / PAGE_SIZE;
 const MAGIC: u32 = 0x5949_4D50; // "YIMP"
 
 /// Classes served here: indices `0..SMALL_CLASSES` cover 16 ..= 16384 bytes.
-pub(crate) const SMALL_CLASSES: usize = 80;
+pub(crate) const SMALL_CLASSES: usize = crate::class::SMALL_CLASSES;
 const _: () = assert!(class_size(SMALL_CLASSES - 1) == crate::BIG_MAX);
 const _: () = assert!(class_align(SMALL_CLASSES - 1) < PAGE_SIZE);
 
@@ -75,21 +80,21 @@ static MAX_CHAINS: [usize; SMALL_CLASSES] = build_max_chains();
 ///
 /// `TCACHE_LARGE_BUDGET` is a hard per-thread retention cap: a free whose size
 /// does not fit under it is handed to `os::big_dealloc` instead of being cached,
-/// so live threads cannot accumulate megabytes of large-object garbage. It is
-/// deliberately far below the historical 4 MiB: the budget exists to bound idle
-/// RSS, not to maximise reuse hit rate.
+/// bounding parked per-thread large-object retention while still covering up to
+/// 1 MiB `LargePool` blocks on fast reuse paths.
 const LARGE_SLOTS: usize = 8;
-const TCACHE_LARGE_BUDGET: usize = 256 * 1024;
+const TCACHE_LARGE_BUDGET: usize = 1024 * 1024;
 
 /// Total per-thread byte budget for cached small blocks (`bins` + `spares`).
 ///
-/// Enforced on the slow paths only (see [`flush_coldest`]); the hot
-/// alloc/free path only maintains [`Tcache::cached_bytes`] with one add/sub.
+/// Enforced on the slow paths only via [`Tcache::armed_bytes`] and [`flush_coldest`];
+/// the hot alloc/free path carries zero budget accounting overhead.
 const TCACHE_BIN_BUDGET: usize = 256 * 1024;
 
-/// Per-class thread-cache cap: ~16 KiB of blocks, clamped to 4..=128 blocks.
+/// Per-class thread-cache cap: ~10 KiB of blocks, clamped to 4..=128 blocks
+/// so all 36 geometric small classes fit simultaneously inside `TCACHE_BIN_BUDGET`.
 const fn cap_of(c: usize) -> u32 {
-    let mut n = 16384 / class_size(c);
+    let mut n = 10240 / class_size(c);
     if n > 128 {
         n = 128;
     }
@@ -153,19 +158,40 @@ struct PageFull {
 const _: () = assert!(core::mem::size_of::<PageHdr>() == 16);
 const _: () = assert!(core::mem::offset_of!(PageFull, meta) == 16);
 
+const META_SLOT_SHIFT: u32 = if cfg!(feature = "hardening") { 10 } else { 6 };
+const META_SLOT_BYTES: usize = 1 << META_SLOT_SHIFT;
+const _: () = assert!(core::mem::size_of::<PageFull>() <= META_SLOT_BYTES);
+const _: () = assert!(SLICES_PER_SEG * META_SLOT_BYTES <= PAGE_SIZE);
+
 const fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
 
+#[inline(always)]
+const fn page_full_addr(base: usize) -> usize {
+    if os::uses_direct_vm() {
+        let seg_base = base & !(SEG_SIZE - 1);
+        let slice = (base >> PAGE_SHIFT) & (SLICES_PER_SEG - 1);
+        seg_base + (slice << META_SLOT_SHIFT)
+    } else {
+        base
+    }
+}
+
+#[inline(always)]
 const fn page_data_off(c: usize) -> usize {
-    align_up(core::mem::size_of::<PageFull>(), class_align(c))
+    if os::uses_direct_vm() {
+        0
+    } else {
+        align_up(core::mem::size_of::<PageFull>(), class_align(c))
+    }
 }
 
 const _: () = {
     let mut c = 0;
     while c < SMALL_CLASSES {
         let off = page_data_off(c);
-        assert!(off >= core::mem::size_of::<PageFull>());
+        assert!(os::uses_direct_vm() || off >= core::mem::size_of::<PageFull>());
         assert!(off % class_align(c) == 0);
         let cap = (PAGE_SIZE - off) / class_size(c);
         assert!(cap >= 1 && cap <= 4096);
@@ -180,7 +206,7 @@ static HARDENING_COOKIE: core::sync::atomic::AtomicUsize = core::sync::atomic::A
 
 #[cfg(feature = "hardening")]
 #[cold]
-fn init_hardening_cookie() -> usize {
+fn compute_hardening_cookie() -> usize {
     let stack_probe = 0usize;
     // Kernel CSPRNG entropy when available (Linux direct-VM builds). Without it
     // (non-Linux, Miri, `system-backing`, pre-3.17 kernels, seccomp-filtered
@@ -188,25 +214,31 @@ fn init_hardening_cookie() -> usize {
     // process-specific.
     let seed = crate::os::random_seed().unwrap_or(0) as usize;
     #[cfg(target_pointer_width = "64")]
-    let cookie = {
+    {
         let s = seed
             ^ (&stack_probe as *const usize as usize)
             ^ (&CENTRAL as *const _ as usize)
             ^ 0x9E37_79B9_7F4A_7C15usize;
-        let mut z = s.wrapping_mul(0xBF58_476D_1CE4_E5B9usize);
-        z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EBusize);
+        let mut z = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9usize);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBusize);
         (z ^ (z >> 31)) | 0xA5A5_0001_0001_0001usize
-    };
+    }
     #[cfg(not(target_pointer_width = "64"))]
-    let cookie = {
+    {
         let s = seed
             ^ (&stack_probe as *const usize as usize)
             ^ (&CENTRAL as *const _ as usize)
             ^ 0x9E37_79B9usize;
-        let mut z = s.wrapping_mul(0x85EB_CA6Busize);
+        let mut z = (s ^ (s >> 16)).wrapping_mul(0x85EB_CA6Busize);
         z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35usize);
         (z ^ (z >> 16)) | 0xA5A5_0001usize
-    };
+    }
+}
+
+#[cfg(feature = "hardening")]
+#[cold]
+fn init_hardening_cookie() -> usize {
+    let cookie = compute_hardening_cookie();
     match HARDENING_COOKIE.compare_exchange(
         0,
         cookie,
@@ -229,17 +261,7 @@ fn hardening_cookie() -> usize {
     }
 }
 
-/// Odd multiplier used by [`mix_mask`]: invertible modulo the word width, so
-/// `(next ^ mask) ^ mask == next` always holds. 32-bit targets use the
-/// analogous 32-bit constants from the cookie mixer above.
-#[cfg(feature = "hardening")]
-#[cfg(target_pointer_width = "64")]
-const MIX_MUL: usize = 0xBF58_476D_1CE4_E5B9;
-#[cfg(feature = "hardening")]
-#[cfg(not(target_pointer_width = "64"))]
-const MIX_MUL: usize = 0x85EB_CA6B;
-
-/// Salt selecting the transfer-chain link domain in [`mix_mask`].
+/// Salt selecting the transfer-chain link domain in [`mix_mask_with`].
 #[cfg(feature = "hardening")]
 #[cfg(target_pointer_width = "64")]
 const CHAIN_SALT: usize = 0x9E37_79B9_7F4A_7C15;
@@ -247,43 +269,35 @@ const CHAIN_SALT: usize = 0x9E37_79B9_7F4A_7C15;
 #[cfg(not(target_pointer_width = "64"))]
 const CHAIN_SALT: usize = 0x9E37_79B9;
 
+/// Two-round SplitMix64 (64-bit) / Murmur3 finalizer (32-bit) link-mask mixer
+/// keyed by `cookie`, with `salt` separating word-0 `next` and word-1 `chain`
+/// link domains. Keeps low bit `1` and bits `1..3 = 0` so valid 16-aligned
+/// links never encode to `0` and preserve the low-nibble tamper check.
+#[cfg(feature = "hardening")]
+#[inline(always)]
+fn mix_mask_with(block: usize, salt: usize, cookie: usize) -> usize {
+    let mut z = (block >> 4) ^ cookie ^ salt;
+    #[cfg(target_pointer_width = "64")]
+    {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9usize);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBusize);
+        z ^= z >> 31;
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6Busize);
+        z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35usize);
+        z ^= z >> 16;
+    }
+    (z & !0xF) | 1
+}
+
 /// One link-mask mixer; `salt` separates the `next` word-0 and `chain` word-1
 /// link domains.
 #[cfg(feature = "hardening")]
 #[inline(always)]
 fn mix_mask(block: usize, salt: usize) -> usize {
-    // Blocks are always 16-byte aligned ((next & 0xF) == 0), so the mask is the
-    // only carrier of low-nibble entropy in an encoded link. The odd
-    // multiplier is invertible modulo the word width, so `set`/`get` round-trip;
-    // forcing low bit 1 makes the mask non-zero and guarantees
-    // `(next ^ mask) != 0` for every valid 16-byte-aligned `next` (its low bit
-    // is 0, the mask's is 1), keeping `0` unambiguously reserved for list
-    // termination.
-    //
-    // The two link domains use different salts, so the same block/value pair
-    // encodes to different words in word 0 (`next_mask`) and word 1
-    // (`chain_mask`). The previous `block ^ 0x10` trick collapsed both domains
-    // onto one mask: `^ 0x10` only flips block bit 4, `>> 4` maps that to mask
-    // bit 0, and `& !0xF` then cleared it.
-    //
-    // Domain separation is provable, not just statistical: equal masks would
-    // need `((x ^ s1) * K) & !0xF == ((x ^ s2) * K) & !0xF`, hence
-    // `(x ^ s1) * K == (x ^ s2) * K (mod 16)`, and since `K` is odd (invertible
-    // mod 16) the XOR argument would have to satisfy `x ^ s1 == x ^ s2
-    // (mod 16)`, i.e. `s1 == s2 (mod 16)`. The next salt is 0 while the chain
-    // salt is 5 mod 16 (64-bit) / 9 mod 16 (32-bit), so the masks always differ.
-    //
-    // Address sensitivity: `b` and `b + 16` shift to `u` and `u + 1`, which
-    // differ in low bits, so the products differ; they collide only if the
-    // products agree in every bit >= 4. The low nibble of `v * K` is a bijection
-    // of `v mod 16`, so this additionally requires `u ^ (u + 1) == 0 (mod 16)`,
-    // i.e. `u == 15 (mod 16)`. For every other block the two masks differ
-    // outright; the `u == 15 (mod 16)` case is covered by the unit tests below
-    // rather than by a universal proof.
-    //
-    // Note: block bits 0..3 cannot influence the mask (`>> 4` drops them), but
-    // bits 4..7 do influence it through the multiply.
-    ((((block >> 4) ^ hardening_cookie() ^ salt).wrapping_mul(MIX_MUL)) & !0xF) | 1
+    mix_mask_with(block, salt, hardening_cookie())
 }
 
 #[cfg(feature = "hardening")]
@@ -425,6 +439,88 @@ pub(crate) unsafe fn atfork_parent() {
     }
 }
 
+#[cfg(feature = "hardening")]
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+unsafe fn rekey_next_list(mut node: usize, old_cookie: usize, new_cookie: usize) {
+    while node != 0 {
+        // SAFETY: `node` is a valid free block on an exclusive list during fork/test.
+        let raw = unsafe { *(node as *const usize) };
+        if raw == 0 {
+            break;
+        }
+        let next = raw ^ mix_mask_with(node, 0, old_cookie);
+        debug_assert_eq!(next & 0xF, 0);
+        // SAFETY: update word 0 with mask derived from `new_cookie`.
+        unsafe { *(node as *mut usize) = next ^ mix_mask_with(node, 0, new_cookie) };
+        node = next;
+    }
+}
+
+#[cfg(feature = "hardening")]
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+unsafe fn reseed_hardening_cookie_after_fork() {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let old = HARDENING_COOKIE.load(Acquire);
+    let mut new = compute_hardening_cookie();
+    if new == old {
+        new ^= 0x5555_AAAA_5555_AAAAusize;
+        #[cfg(target_pointer_width = "64")]
+        {
+            new |= 0xA5A5_0001_0001_0001usize;
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            new |= 0xA5A5_0001usize;
+        }
+    }
+    if old == 0 {
+        HARDENING_COOKIE.store(new, Release);
+        return;
+    }
+    let word_sz = core::mem::size_of::<usize>();
+    for slot in &CENTRAL {
+        let central = lock(&slot.0);
+        unsafe { rekey_next_list(central.loose, old, new) };
+        let mut ch = central.chains;
+        while ch != 0 {
+            // SAFETY: chain head stores word-1 chain link.
+            let raw_ch = unsafe { *((ch + word_sz) as *const usize) };
+            let next_ch = if raw_ch == 0 {
+                0
+            } else {
+                raw_ch ^ mix_mask_with(ch, CHAIN_SALT, old)
+            };
+            let stored = if next_ch == 0 {
+                0
+            } else {
+                next_ch ^ mix_mask_with(ch, CHAIN_SALT, new)
+            };
+            // SAFETY: re-encode chain link under `new`.
+            unsafe { *((ch + word_sz) as *mut usize) = stored };
+            unsafe { rekey_next_list(ch, old, new) };
+            ch = next_ch;
+        }
+        let mut page = central.avail_head;
+        while page != 0 {
+            // SAFETY: active page in `avail_head`.
+            let pm = unsafe { &*meta_ptr(page) };
+            unsafe { rekey_next_list(pm.free_list, old, new) };
+            page = pm.next_avail;
+        }
+    }
+    HARDENING_COOKIE.store(new, Release);
+    let _ = TC.try_with(|cell| {
+        // SAFETY: single-threaded fork child; rekey calling thread's own Tcache.
+        let tc = unsafe { &mut *cell.get() };
+        if tc.state != FRESH {
+            for c in 0..SMALL_CLASSES {
+                unsafe { rekey_next_list(tc.bins[c].head, old, new) };
+                unsafe { rekey_next_list(tc.spares[c], old, new) };
+            }
+        }
+    });
+}
+
 #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
 pub(crate) unsafe fn atfork_child() {
     for slot in CENTRAL.iter().rev() {
@@ -432,20 +528,41 @@ pub(crate) unsafe fn atfork_child() {
         unsafe { slot.0.unlock_fork_child() };
     }
     reset_transfer_shards();
+    #[cfg(feature = "hardening")]
+    unsafe {
+        reseed_hardening_cookie_after_fork();
+    }
 }
 
-/// Reinitialise every transfer ring after `fork()`.
+/// Reclaim published chains from and reinitialise every transfer ring after `fork()`.
 ///
 /// A producer preempted between its `tail` CAS and the `seq` publication leaves
-/// a slot that no consumer will ever accept: the shard stays permanently
-/// "empty" or "full" and the chains queued in it are unreachable. The child
-/// owns the whole address space and no other thread exists, so rebuilding the
-/// ring is race-free. Chains stranded in the ring are abandoned (bounded by one
-/// chain per shard) but the shard itself becomes usable again.
+/// an unpublished slot whose `seq != pos + 1` (bounded by one chain per shard).
+/// Every slot in `head..tail` that completed `seq == pos + 1` holds a valid
+/// chain that has not yet been consumed; in the single-threaded fork child we
+/// return those published chains to `CENTRAL[c]` so their pages are not leaked.
 fn reset_transfer_shards() {
     use core::sync::atomic::Ordering::Relaxed;
-    for class in TRANSFER.iter() {
+    for (c, class) in TRANSFER.iter().enumerate() {
+        let mut reclaimed = 0usize;
         for shard in class.iter() {
+            let head_pos = shard.head.0.load(Relaxed);
+            let tail_pos = shard.tail.0.load(Relaxed);
+            let mut pos = head_pos;
+            let mut steps = 0usize;
+            while pos != tail_pos && steps < TRANSFER_RING_CAP {
+                let slot = &shard.slots[ring_slot_idx(pos)];
+                if slot.seq.load(Relaxed) == pos.wrapping_add(1) {
+                    let chain = slot.val.load(Relaxed);
+                    if chain != 0 {
+                        // SAFETY: published unconsumed `batch(c)` chain; word 1 links list.
+                        unsafe { set_chain_link(chain, reclaimed) };
+                        reclaimed = chain;
+                    }
+                }
+                pos = pos.wrapping_add(1);
+                steps += 1;
+            }
             shard.head.0.store(0, Relaxed);
             shard.tail.0.store(0, Relaxed);
             for (j, slot) in shard.slots.iter().enumerate() {
@@ -453,13 +570,27 @@ fn reset_transfer_shards() {
                 slot.seq.store(ring_slot_idx(j), Relaxed);
             }
         }
+        if reclaimed != 0 {
+            let mut unmap = 0usize;
+            {
+                let mut central = lock(&CENTRAL[c].0);
+                let mut cur = reclaimed;
+                while cur != 0 {
+                    // SAFETY: read word 1 before returning blocks linked via word 0.
+                    let next = unsafe { chain_link(cur) };
+                    unsafe { return_blocks_to_pages(&mut central, cur, c, &mut unmap) };
+                    cur = next;
+                }
+            }
+            unsafe { unmap_pages(unmap) };
+        }
     }
 }
 
-/// Pointer to the mutable metadata at offset 16 (disjoint from `PageHdr` 0..16).
+/// Pointer to the mutable metadata immediately following `PageHdr`.
 #[inline]
 unsafe fn meta_ptr(base: usize) -> *mut PageMeta {
-    (base + core::mem::size_of::<PageHdr>()) as *mut PageMeta
+    (page_full_addr(base) + core::mem::size_of::<PageHdr>()) as *mut PageMeta
 }
 
 unsafe fn avail_push(central: &mut Central, base: usize) {
@@ -512,7 +643,7 @@ fn new_page(c: usize) -> Option<usize> {
     // SAFETY: fresh, exclusive, 64 KiB-aligned page.
     unsafe {
         core::ptr::write(
-            base as *mut PageFull,
+            page_full_addr(base) as *mut PageFull,
             PageFull {
                 hdr: PageHdr {
                     magic: MAGIC,
@@ -543,7 +674,7 @@ fn new_page(c: usize) -> Option<usize> {
 }
 
 unsafe fn reset_page_empty(base: usize) {
-    let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+    let hdr = unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) };
     let p = unsafe { &mut *meta_ptr(base) };
     p.in_use = 0;
     p.bump = base + hdr.data_off as usize;
@@ -568,7 +699,7 @@ unsafe fn return_blocks_to_pages(
         let base = block & !(PAGE_SIZE - 1);
         #[cfg(any(debug_assertions, feature = "hardening"))]
         {
-            let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+            let hdr = unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) };
             assert_eq!(
                 hdr.magic, MAGIC,
                 "classical return_blocks_to_pages: bad page magic"
@@ -602,54 +733,89 @@ unsafe fn return_blocks_to_pages(
     }
 }
 
-/// Unmap empty pages collected by `return_blocks_to_pages` without holding `CENTRAL[c]`.
+/// Unmap empty pages collected by `return_blocks_to_pages` without holding `CENTRAL[c]`,
+/// returning the total number of bytes unmapped (`PAGE_SIZE` per page).
 #[cold]
 #[inline(never)]
-unsafe fn unmap_pages(mut head: usize) {
+unsafe fn unmap_pages_count(mut head: usize) -> usize {
+    let mut freed = 0usize;
     while head != 0 {
         // SAFETY: `head` is an empty page (`in_use == 0`) exclusively queued here.
         let next = unsafe { (*meta_ptr(head)).next_avail };
         // SAFETY: `in_use == 0`, unlinked from `avail_head` and `empty_page`.
         unsafe {
-            core::ptr::addr_of_mut!((*(head as *mut PageHdr)).magic).write(0);
+            core::ptr::addr_of_mut!((*(page_full_addr(head) as *mut PageHdr)).magic).write(0);
             os::free_small_page(head as *mut u8);
         }
+        freed += PAGE_SIZE;
         head = next;
     }
+    freed
 }
 
-/// Release every retained `empty_page` back to the OS; returns bytes released.
+/// Unmap empty pages collected by `return_blocks_to_pages` without holding `CENTRAL[c]`.
+#[cold]
+#[inline(never)]
+unsafe fn unmap_pages(head: usize) {
+    let _ = unsafe { unmap_pages_count(head) };
+}
+
+/// Release every reclaimable page back to the OS (`TRANSFER` shards, `central.chains`,
+/// `central.loose`, and `central.empty_page`); returns bytes freed.
 ///
-/// Only `Central::empty_page` is drained. Those pages were reset by
-/// [`reset_page_empty`] (so `in_use == 0`, `free_list == 0`, bump region empty)
-/// and are referenced by no other structure: they are not on `avail_head`
-/// (`in_avail == 0`), not in `central.chains` / `central.loose`, and never
-/// reachable from a `TRANSFER` ring or a thread cache. They can therefore be
-/// unmapped while other threads keep allocating. TRANSFER rings, central chains,
-/// loose lists and per-thread caches are deliberately left untouched.
-///
-/// Classes are visited in ascending order (the same order `atfork_prepare`
-/// takes them) and at most one `CENTRAL` lock is held at a time; the unmap runs
-/// after the lock is released.
+/// Lock-free `TRANSFER` shards are drained first (bounded by ring capacity per
+/// shard so concurrent producers cannot starve `purge()`), then `CENTRAL[c]` locks
+/// are visited one at a time in ascending class order (`atfork_prepare` order).
+/// Emptied pages are queued under `CENTRAL[c]` and unmapped after releasing the lock.
 pub(crate) fn purge_central() -> usize {
     let mut freed = 0usize;
     for c in 0..SMALL_CLASSES {
-        let page = {
+        let mut ring_chains = 0usize;
+        for shard in &TRANSFER[c] {
+            for _ in 0..TRANSFER_RING_CAP {
+                let Some(chain) = transfer_pop_shard(shard) else {
+                    break;
+                };
+                // SAFETY: `chain` is a detached `batch(c)` list; linking chains via
+                // word 1 leaves word 0 intact for `return_blocks_to_pages`.
+                unsafe { set_chain_link(chain, ring_chains) };
+                ring_chains = chain;
+            }
+        }
+
+        let mut unmap = 0usize;
+        {
             let mut central = lock(&CENTRAL[c].0);
+            while central.chains != 0 {
+                let chain = central.chains;
+                // SAFETY: `chain` is a central chain list head.
+                central.chains = unsafe { chain_link(chain) };
+                central.num_chains -= 1;
+                unsafe { return_blocks_to_pages(&mut central, chain, c, &mut unmap) };
+            }
+            let loose = central.loose;
+            central.loose = 0;
+            if loose != 0 {
+                unsafe { return_blocks_to_pages(&mut central, loose, c, &mut unmap) };
+            }
+            let mut cur = ring_chains;
+            while cur != 0 {
+                // SAFETY: read word 1 before returning the blocks in word 0.
+                let next = unsafe { chain_link(cur) };
+                unsafe { return_blocks_to_pages(&mut central, cur, c, &mut unmap) };
+                cur = next;
+            }
+            // Clear `empty_page` LAST so we collect both any pre-existing empty
+            // page and the first page emptied by `return_blocks_to_pages` above.
             let page = central.empty_page;
             central.empty_page = 0;
-            page
-        };
-        if page != 0 {
-            // SAFETY: retained empty page, in_use == 0, linked into no other
-            // structure; the sentinel magic write makes any stale block
-            // reference fail its header check instead of touching poisoned VM.
-            unsafe {
-                core::ptr::addr_of_mut!((*(page as *mut PageHdr)).magic).write(0);
-                os::free_small_page(page as *mut u8);
+            if page != 0 {
+                // SAFETY: retained empty page (`in_use == 0`), unlinked from `avail_head`.
+                unsafe { (*meta_ptr(page)).next_avail = unmap };
+                unmap = page;
             }
-            freed += PAGE_SIZE;
         }
+        freed += unsafe { unmap_pages_count(unmap) };
     }
     freed
 }
@@ -726,39 +892,46 @@ fn shard_hint(tc: &mut Tcache) -> usize {
     }
 }
 
+#[inline]
+fn transfer_pop_shard(shard: &TransferShard) -> Option<usize> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let mut spins = 0u32;
+    loop {
+        let pos = shard.head.0.load(Relaxed);
+        // SAFETY: `ring_slot_idx(pos) < TRANSFER_RING_CAP`.
+        let slot = unsafe { shard.slots.get_unchecked(ring_slot_idx(pos)) };
+        let seq = slot.seq.load(Acquire);
+        let dif = (seq as isize).wrapping_sub((pos.wrapping_add(1)) as isize);
+        if dif == 0 {
+            if shard
+                .head
+                .0
+                .compare_exchange(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                .is_ok()
+            {
+                let h = slot.val.load(Relaxed);
+                slot.seq.store(pos.wrapping_add(TRANSFER_RING_CAP), Release);
+                return Some(h);
+            }
+        } else if dif < 0 {
+            return None; // shard empty
+        }
+        spins += 1;
+        if spins >= 16 {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Lock-free pop of one full `batch(c)` chain from a Vyukov MPMC transfer shard.
 #[inline]
 fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
-    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let shards = &TRANSFER[c];
     for step in 0..TRANSFER_SHARDS {
         let shard = &shards[(hint + step) & (TRANSFER_SHARDS - 1)];
-        let mut spins = 0u32;
-        loop {
-            let pos = shard.head.0.load(Relaxed);
-            // SAFETY: `ring_slot_idx(pos) < TRANSFER_RING_CAP`.
-            let slot = unsafe { shard.slots.get_unchecked(ring_slot_idx(pos)) };
-            let seq = slot.seq.load(Acquire);
-            let dif = (seq as isize).wrapping_sub((pos.wrapping_add(1)) as isize);
-            if dif == 0 {
-                if shard
-                    .head
-                    .0
-                    .compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed)
-                    .is_ok()
-                {
-                    let h = slot.val.load(Relaxed);
-                    slot.seq.store(pos.wrapping_add(TRANSFER_RING_CAP), Release);
-                    return Some(h);
-                }
-            } else if dif < 0 {
-                break; // shard empty
-            }
-            spins += 1;
-            if spins >= 4 {
-                break;
-            }
-            core::hint::spin_loop();
+        if let Some(h) = transfer_pop_shard(shard) {
+            return Some(h);
         }
     }
     None
@@ -787,7 +960,7 @@ fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
                 if shard
                     .tail
                     .0
-                    .compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                    .compare_exchange(pos, pos.wrapping_add(1), Relaxed, Relaxed)
                     .is_ok()
                 {
                     slot.val.store(chain, Relaxed);
@@ -798,7 +971,7 @@ fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
                 break; // shard physically full
             }
             spins += 1;
-            if spins >= 4 {
+            if spins >= 16 {
                 break;
             }
             core::hint::spin_loop();
@@ -917,6 +1090,11 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
             p.in_use += k as u16;
             for i in (0..k).rev() {
                 let b = start + i * stride;
+                #[cfg(feature = "hardening")]
+                if stride > 16 {
+                    // SAFETY: newly carved block of `stride` bytes (`b` is unshared until returned).
+                    unsafe { core::ptr::write_bytes((b as *mut u8).add(16), 0xDF, stride - 16) };
+                }
                 unsafe { set_next(b, head) };
                 head = b;
             }
@@ -936,8 +1114,10 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
 #[derive(Clone, Copy)]
 struct Bin {
     head: usize,
-    /// Remaining push slots before calling `flush_slow` (`0` when `FRESH` or `DEAD`).
+    /// Remaining push slots before calling `flush_slow` (`0` when `FRESH`, disarmed, or `DEAD`).
     space: u32,
+    /// Monotonic slow-path tick when this bin was last touched (`0` = disarmed).
+    epoch: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -964,9 +1144,11 @@ struct Tcache {
     spares: [usize; SMALL_CLASSES],
     large: [LargeSlot; LARGE_SLOTS],
     large_bytes: usize,
-    /// Σ over classes of `(blocks in bins[c] + blocks in spares[c]) * class_size(c)`.
-    cached_bytes: usize,
+    /// Conservative upper bound over armed bins (`epoch != 0`) and populated
+    /// `spares` of `batch(c) * class_size(c)`, updated only on slow paths.
+    armed_bytes: usize,
     large_cursor: usize,
+    epoch_clock: u32,
     state: u8,
     shard: u8,
 }
@@ -974,12 +1156,13 @@ struct Tcache {
 thread_local! {
     static TC: UnsafeCell<Tcache> = const {
         UnsafeCell::new(Tcache {
-            bins: [Bin { head: 0, space: 0 }; SMALL_CLASSES],
+            bins: [Bin { head: 0, space: 0, epoch: 0 }; SMALL_CLASSES],
             spares: [0; SMALL_CLASSES],
             large: [LargeSlot::EMPTY; LARGE_SLOTS],
             large_bytes: 0,
-            cached_bytes: 0,
+            armed_bytes: 0,
             large_cursor: 0,
+            epoch_clock: 0,
             state: FRESH,
             shard: u8::MAX,
         })
@@ -991,9 +1174,17 @@ fn tcache() -> *mut Tcache {
     TC.with(UnsafeCell::get)
 }
 
+#[inline]
+fn next_epoch(tc: &mut Tcache) -> u32 {
+    let e = tc.epoch_clock.wrapping_add(1);
+    let e = if e == 0 { 1 } else { e };
+    tc.epoch_clock = e;
+    e
+}
+
 /// Bytes currently retained in this thread's classical caches (small bins +
 /// spares + large-block slots); 0 when the cache is FRESH or DEAD. Panic-free
-/// during TLS teardown (`try_with`).
+/// during TLS teardown (`try_with`) and computed without touching the hot paths.
 pub(crate) fn cached_bytes_current_thread() -> usize {
     TC.try_with(|cell| {
         // SAFETY: reads this thread's own cache state only.
@@ -1001,7 +1192,23 @@ pub(crate) fn cached_bytes_current_thread() -> usize {
         if tc.state == FRESH || tc.state == DEAD {
             0
         } else {
-            tc.cached_bytes + tc.large_bytes
+            let mut bytes = tc.large_bytes;
+            for c in 0..SMALL_CLASSES {
+                let b = batch(c);
+                let bin = &tc.bins[c];
+                let mut blocks = if bin.epoch != 0 {
+                    b.saturating_sub(bin.space as usize)
+                } else {
+                    0
+                };
+                if tc.spares[c] != 0 {
+                    blocks += b;
+                }
+                if blocks != 0 {
+                    bytes += blocks * class_size(c);
+                }
+            }
+            bytes
         }
     })
     .unwrap_or(0)
@@ -1011,6 +1218,7 @@ pub(crate) fn cached_bytes_current_thread() -> usize {
 ///
 /// # Safety
 /// `head` is 0 or the head of a chain of free blocks of one class.
+#[cfg(test)]
 unsafe fn chain_blocks(mut head: usize) -> usize {
     let mut n = 0usize;
     while head != 0 {
@@ -1019,31 +1227,6 @@ unsafe fn chain_blocks(mut head: usize) -> usize {
         head = unsafe { next_of(head) };
     }
     n
-}
-
-/// Account `blocks` newly cached blocks of class `c`.
-#[inline(always)]
-fn cache_add(tc: &mut Tcache, c: usize, blocks: usize) {
-    if blocks != 0 {
-        tc.cached_bytes += blocks * class_size(c);
-    }
-}
-
-/// Account `blocks` blocks leaving the cache of class `c`.
-///
-/// # Safety
-/// Caller must have removed exactly `blocks` blocks of class `c` from
-/// `bins[c]`/`spares[c]`, so the counter cannot underflow.
-#[inline(always)]
-unsafe fn cache_sub(tc: &mut Tcache, c: usize, blocks: usize) {
-    if blocks != 0 {
-        let bytes = blocks * class_size(c);
-        debug_assert!(
-            tc.cached_bytes >= bytes,
-            "tcache accounting underflow (class {c}, {blocks} blocks)"
-        );
-        tc.cached_bytes -= bytes;
-    }
 }
 
 /// Try popping an exact-layout large block from this thread's large cache.
@@ -1152,6 +1335,29 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
     large_cache_evict_and_push(t, ptr, size, align)
 }
 
+#[cfg(any(debug_assertions, feature = "hardening"))]
+const fn build_stride_recips() -> [u64; SMALL_CLASSES] {
+    let mut out = [0u64; SMALL_CLASSES];
+    let mut c = 0;
+    while c < SMALL_CLASSES {
+        let d = class_size(c) as u64;
+        // Exact unsigned ceiling division `(2^32) / d` for `0 <= off < 65536`.
+        out[c] = (1u64 << 32).div_ceil(d);
+        c += 1;
+    }
+    out
+}
+
+#[cfg(any(debug_assertions, feature = "hardening"))]
+static STRIDE_RECIP: [u64; SMALL_CLASSES] = build_stride_recips();
+
+#[cfg(any(debug_assertions, feature = "hardening"))]
+#[inline(always)]
+fn stride_div(c: usize, off: usize) -> usize {
+    debug_assert!(c < SMALL_CLASSES && off < PAGE_SIZE);
+    ((off as u64).wrapping_mul(STRIDE_RECIP[c]) >> 32) as usize
+}
+
 #[cfg(feature = "hardening")]
 #[inline(always)]
 unsafe fn hardening_alloc_bit(
@@ -1159,14 +1365,39 @@ unsafe fn hardening_alloc_bit(
     c: usize,
 ) -> (&'static core::sync::atomic::AtomicU64, u64) {
     let base = addr & !(PAGE_SIZE - 1);
-    let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+    let full = page_full_addr(base);
+    let hdr = unsafe { core::ptr::read(full as *const PageHdr) };
     debug_assert_eq!(usize::from(hdr.class), c);
-    let idx = (addr - base - hdr.data_off as usize) / hdr.stride as usize;
-    let word_ptr = (base
+    debug_assert_eq!(hdr.stride as usize, class_size(c));
+    let idx = stride_div(c, addr - base - hdr.data_off as usize);
+    let word_ptr = (full
         + core::mem::offset_of!(PageFull, alloc_bits)
         + (idx >> 6) * core::mem::size_of::<core::sync::atomic::AtomicU64>())
         as *const core::sync::atomic::AtomicU64;
     (unsafe { &*word_ptr }, 1u64 << (idx & 63))
+}
+
+#[cfg(feature = "hardening")]
+#[inline(always)]
+unsafe fn check_uaf_poison(addr: usize, bsize: usize) {
+    const POISON_WORD: u64 = 0xDFDF_DFDF_DFDF_DFDF;
+    let mut off = 16usize;
+    while off + 8 <= bsize {
+        let w = unsafe { *((addr + off) as *const u64) };
+        assert_eq!(
+            w, POISON_WORD,
+            "yimalloc hardening: write-after-free (poison corruption)"
+        );
+        off += 8;
+    }
+    while off < bsize {
+        let b = unsafe { *((addr + off) as *const u8) };
+        assert_eq!(
+            b, 0xDF,
+            "yimalloc hardening: write-after-free (poison corruption)"
+        );
+        off += 1;
+    }
 }
 
 #[inline(always)]
@@ -1180,6 +1411,10 @@ unsafe fn hardening_mark_alloc(addr: usize, c: usize) {
             0,
             "yimalloc hardening: corrupted or aliased block allocation"
         );
+        let bsize = class_size(c);
+        if bsize > 16 {
+            unsafe { check_uaf_poison(addr, bsize) };
+        }
     }
     #[cfg(not(feature = "hardening"))]
     {
@@ -1203,8 +1438,6 @@ pub(crate) unsafe fn alloc_small(size: usize, c: usize) -> *mut u8 {
         // SAFETY: cached blocks are free and store their successor in word 0.
         bin.head = unsafe { next_of(head) };
         bin.space += 1;
-        // SAFETY: one block of class `c` just left `bins[c]`.
-        unsafe { cache_sub(tc, c, 1) };
         unsafe { hardening_mark_alloc(head, c) };
         stats::note_alloc(size);
         return head as *mut u8;
@@ -1233,8 +1466,7 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
         }
     }
     let t = tcache();
-    // SAFETY: see `alloc_small`. One `&mut Tcache` for both the bin update and
-    // the byte accounting: no second TLS load / alias on the free fast path.
+    // SAFETY: see `alloc_small`.
     let tc = unsafe { &mut *t };
     let bin = tc.bins.get_unchecked_mut(c);
     // Debug-only best-effort double-free detection: without `hardening` the
@@ -1263,16 +1495,9 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
     bin.head = ptr as usize;
     let (next_space, underflow) = bin.space.overflowing_sub(1);
     bin.space = next_space;
-    cache_add(tc, c, 1);
     stats::note_dealloc(size);
     if underflow {
         unsafe { flush_slow(t, c) };
-        // Budget enforcement lives only on this already-cold branch: a full bin
-        // is the natural point to shed retained bytes, so the plain
-        // push-and-return path never loads `cached_bytes`.
-        if unsafe { (*t).cached_bytes } > TCACHE_BIN_BUDGET {
-            unsafe { flush_coldest(t, c) };
-        }
     }
 }
 
@@ -1280,7 +1505,7 @@ pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
 #[inline(never)]
 unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
     let p = unsafe { alloc_slow_inner(t, size, c) };
-    if unsafe { (*t).cached_bytes } > TCACHE_BIN_BUDGET {
+    if unsafe { (*t).armed_bytes } > TCACHE_BIN_BUDGET {
         unsafe { flush_coldest(t, c) };
     }
     p
@@ -1293,33 +1518,41 @@ unsafe fn alloc_slow_inner(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
         unsafe { try_arm(t) };
     }
     let tc = unsafe { &mut *t };
+    let b = batch(c);
     let spare = tc.spares[c];
     if spare != 0 {
         tc.spares[c] = 0;
+        let epoch = next_epoch(tc);
         let bin = &mut tc.bins[c];
         debug_assert!(bin.head == 0);
+        if bin.epoch != 0 {
+            // Spare batch moved into the already-armed bin slot, freeing one
+            // `batch(c)` unit of reserved budget.
+            tc.armed_bytes -= b * class_size(c);
+        }
         // SAFETY: `spare` is a non-empty `batch(c)` list of free blocks.
-        bin.head = unsafe { next_of(spare) };
-        bin.space = 1;
-        // SAFETY: the spare chain moved into `bins[c]`; one block is returned.
-        unsafe { cache_sub(tc, c, 1) };
+        tc.bins[c].head = unsafe { next_of(spare) };
+        tc.bins[c].space = 1;
+        tc.bins[c].epoch = epoch;
         unsafe { hardening_mark_alloc(spare, c) };
         stats::note_alloc(size);
         return spare as *mut u8;
     }
-    let want = if tc.state == DEAD { 1 } else { batch(c) };
-    debug_assert!(want == 1 || want == batch(c));
-    if want == batch(c) {
+    let want = if tc.state == DEAD { 1 } else { b };
+    debug_assert!(want == 1 || want == b);
+    if want == b {
         let hint = shard_hint(tc);
         if let Some(h) = transfer_pop(c, hint) {
+            let epoch = next_epoch(tc);
+            if tc.bins[c].epoch == 0 {
+                tc.armed_bytes += b * class_size(c);
+            }
             let bin = &mut tc.bins[c];
             debug_assert!(bin.head == 0);
+            // SAFETY: every chain in TRANSFER holds `batch(c) >= 2` blocks; O(1).
             bin.head = unsafe { next_of(h) };
             bin.space = 1;
-            // SAFETY: `h` was an external chain; all but the returned block stay
-            // in `bins[c]`.
-            let kept = unsafe { chain_blocks(h) } - 1;
-            cache_add(tc, c, kept);
+            bin.epoch = epoch;
             unsafe { hardening_mark_alloc(h, c) };
             stats::note_alloc(size);
             return h as *mut u8;
@@ -1329,19 +1562,51 @@ unsafe fn alloc_slow_inner(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
     if head == 0 {
         return core::ptr::null_mut();
     }
-    let bin = &mut tc.bins[c];
-    debug_assert!(bin.head == 0);
-    bin.head = unsafe { next_of(head) };
-    bin.space = if tc.state == DEAD {
-        0
+    if tc.state == DEAD {
+        let bin = &mut tc.bins[c];
+        debug_assert!(bin.head == 0);
+        bin.head = unsafe { next_of(head) };
+        bin.space = 0;
+        bin.epoch = 0;
     } else {
-        (batch(c) - (n - 1)) as u32
-    };
-    // SAFETY: `refill` handed us `n` blocks, one is returned to the caller.
-    cache_add(tc, c, n - 1);
+        let epoch = next_epoch(tc);
+        if tc.bins[c].epoch == 0 {
+            tc.armed_bytes += b * class_size(c);
+        }
+        let bin = &mut tc.bins[c];
+        debug_assert!(bin.head == 0);
+        bin.head = unsafe { next_of(head) };
+        bin.space = (b - (n - 1)) as u32;
+        bin.epoch = epoch;
+    }
     unsafe { hardening_mark_alloc(head, c) };
     stats::note_alloc(size);
     head as *mut u8
+}
+
+/// Push a detached chain back to lock-free `TRANSFER[c]`, `central.chains`, or owning pages.
+fn flush_chain_to_backend(tc: &mut Tcache, c: usize, chain: usize, blocks: usize) {
+    let b = batch(c);
+    if blocks == b {
+        let hint = shard_hint(tc);
+        if transfer_push(c, hint, chain) {
+            return;
+        }
+    }
+    let mut unmap = 0usize;
+    {
+        let mut central = lock(&CENTRAL[c].0);
+        if blocks == b && central.num_chains < MAX_CHAINS[c].min(2) {
+            // SAFETY: `chain` is a full `batch(c)` chain we own.
+            unsafe { set_chain_link(chain, central.chains) };
+            central.chains = chain;
+            central.num_chains += 1;
+        } else {
+            // SAFETY: return blocks directly to owning 64 KiB pages.
+            unsafe { return_blocks_to_pages(&mut central, chain, c, &mut unmap) };
+        }
+    }
+    unsafe { unmap_pages(unmap) };
 }
 
 #[cold]
@@ -1355,25 +1620,29 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
         let pending = bin.head;
         bin.head = 0;
         bin.space = 0;
+        bin.epoch = 0;
         unsafe { try_arm(t) };
         let tc = unsafe { &mut *t };
         if tc.state == ARMED {
             if pending != 0 {
+                let b = batch(c);
+                let epoch = next_epoch(tc);
                 let bin = &mut tc.bins[c];
-                unsafe { set_next(pending, bin.head) };
+                debug_assert!(bin.head == 0 && bin.epoch == 0);
+                // SAFETY: `pending` is the lone freed block for this freshly armed bin.
+                unsafe { set_next(pending, 0) };
                 bin.head = pending;
-                bin.space = bin.space.wrapping_sub(1);
-                if bin.space != u32::MAX {
-                    return;
+                bin.space = (b - 1) as u32;
+                bin.epoch = epoch;
+                tc.armed_bytes += b * class_size(c);
+                if tc.armed_bytes > TCACHE_BIN_BUDGET {
+                    unsafe { flush_coldest(t, c) };
                 }
-            } else {
-                return;
             }
+            return;
         } else {
             if pending != 0 {
                 unsafe { set_next(pending, 0) };
-                // SAFETY: the pending block leaves the cache for a page.
-                unsafe { cache_sub(tc, c, 1) };
                 let mut unmap = 0usize;
                 {
                     let mut central = lock(&CENTRAL[c].0);
@@ -1394,6 +1663,21 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
         return;
     }
     let b = batch(c);
+    // Lazily arm a previously disarmed bin on its first free underflow.
+    if tc.bins[c].epoch == 0 {
+        let epoch = next_epoch(tc);
+        let bin = &mut tc.bins[c];
+        debug_assert!(unsafe { next_of(bin.head) } == 0);
+        bin.space = (b - 1) as u32;
+        bin.epoch = epoch;
+        tc.armed_bytes += b * class_size(c);
+        if tc.armed_bytes > TCACHE_BIN_BUDGET {
+            unsafe { flush_coldest(t, c) };
+        }
+        return;
+    }
+
+    let epoch = next_epoch(tc);
     let bin = &mut tc.bins[c];
     // O(1) split: keep the newly freed `bin.head` and detach the `b`-block tail.
     let keep_head = bin.head;
@@ -1401,55 +1685,47 @@ unsafe fn flush_slow(t: *mut Tcache, c: usize) {
     unsafe { set_next(keep_head, 0) };
     bin.head = keep_head;
     bin.space = (b - 1) as u32;
+    bin.epoch = epoch;
 
     if tc.spares[c] == 0 {
-        tc.spares[c] = chain;
+        if tc.armed_bytes + b * class_size(c) <= TCACHE_BIN_BUDGET {
+            tc.spares[c] = chain;
+            tc.armed_bytes += b * class_size(c);
+        } else {
+            flush_chain_to_backend(tc, c, chain, b);
+        }
         return;
     }
     // Retain the fresher `chain` in `spares[c]` and flush the colder batch.
     let to_flush = tc.spares[c];
     tc.spares[c] = chain;
-    // SAFETY: `to_flush` is a full `b`-block spare chain leaving the cache.
-    unsafe { cache_sub(tc, c, b) };
-
-    let hint = shard_hint(tc);
-    if transfer_push(c, hint, to_flush) {
-        return;
+    flush_chain_to_backend(tc, c, to_flush, b);
+    if tc.armed_bytes > TCACHE_BIN_BUDGET {
+        unsafe { flush_coldest(t, c) };
     }
-    let mut unmap = 0usize;
-    {
-        let mut central = lock(&CENTRAL[c].0);
-        // Keep central chain cache compact (<= 2 chains) so excess blocks return
-        // directly to owning 64 KiB pages for prompt OS reclamation (`MADV_DONTNEED`),
-        // while `TRANSFER` shards buffer multi-thread bursts.
-        if central.num_chains < MAX_CHAINS[c].min(2) {
-            // SAFETY: `to_flush` is a free block we own.
-            unsafe { set_chain_link(to_flush, central.chains) };
-            central.chains = to_flush;
-            central.num_chains += 1;
-        } else {
-            // Central chain cache is full: return blocks directly to owning pages
-            // so empty pages can be unmapped after dropping CENTRAL[c].
-            unsafe { return_blocks_to_pages(&mut central, to_flush, c, &mut unmap) };
-        }
-    }
-    unsafe { unmap_pages(unmap) };
 }
 
 /// Move every cached block of class `c` back to its owning page.
 fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
     let head = tc.bins[c].head;
     let spare = tc.spares[c];
+    let was_armed = tc.bins[c].epoch != 0;
     tc.bins[c].head = 0;
     tc.bins[c].space = 0;
+    tc.bins[c].epoch = 0;
     tc.spares[c] = 0;
+    if tc.state != DEAD {
+        let cap = batch(c) * class_size(c);
+        if was_armed {
+            tc.armed_bytes -= cap;
+        }
+        if spare != 0 {
+            tc.armed_bytes -= cap;
+        }
+    }
     if head == 0 && spare == 0 {
         return;
     }
-    // SAFETY: both chains are well-formed free lists of class `c`.
-    let blocks = unsafe { chain_blocks(head) + chain_blocks(spare) };
-    // SAFETY: exactly those blocks left the cache.
-    unsafe { cache_sub(tc, c, blocks) };
     let mut unmap = 0usize;
     {
         let mut central = lock(&CENTRAL[c].0);
@@ -1463,88 +1739,84 @@ fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
     unsafe { unmap_pages(unmap) };
 }
 
-/// Slow-path budget enforcement: flush the coldest (largest retained) class
-/// other than `skip_class` to CENTRAL until `cached_bytes <= TCACHE_BIN_BUDGET`
-/// or at most [`COLD_FLUSH_STEPS`] classes have been flushed. Bounded work.
+/// Slow-path budget enforcement: evict cold caches (excluding `skip_class`) in
+/// O(SMALL_CLASSES) arithmetic until `armed_bytes <= TCACHE_BIN_BUDGET`:
+/// 1. Coldest `spares[c]` (full `batch(c)` chains -> lock-free `TRANSFER`),
+/// 2. Coldest empty armed bins (zero locks — disarm so subsequent frees hit `flush_slow`),
+/// 3. Coldest populated bins (flushed to backend & disarmed).
 ///
 /// # Safety
 /// `t` is this thread's cache. Must not be called with `CENTRAL` locks held.
 #[cold]
 #[inline(never)]
 unsafe fn flush_coldest(t: *mut Tcache, skip_class: usize) {
-    const COLD_FLUSH_STEPS: usize = 8;
     let tc = unsafe { &mut *t };
     if tc.state != ARMED {
         // FRESH/DEAD threads stay bounded through `flush_slow`'s drain paths.
         return;
     }
-    for _ in 0..COLD_FLUSH_STEPS {
-        if tc.cached_bytes <= TCACHE_BIN_BUDGET {
-            break;
-        }
-        // Pick the class retaining the most bytes (excluding `skip_class`).
-        let mut best = usize::MAX;
-        let mut best_bytes = 0usize;
+    while tc.armed_bytes > TCACHE_BIN_BUDGET {
+        let clock = tc.epoch_clock;
+        let mut best_spare = usize::MAX;
+        let mut best_spare_age = 0u32;
+        let mut best_empty = usize::MAX;
+        let mut best_empty_age = 0u32;
+        let mut best_bin = usize::MAX;
+        let mut best_bin_age = 0u32;
+
         for c in 0..SMALL_CLASSES {
             if c == skip_class {
                 continue;
             }
-            let head = tc.bins[c].head;
-            let spare = tc.spares[c];
-            if head == 0 && spare == 0 {
-                continue;
-            }
-            // SAFETY: both are well-formed free chains of class `c`.
-            let blocks = unsafe { chain_blocks(head) + chain_blocks(spare) };
-            let bytes = blocks * class_size(c);
-            if bytes > best_bytes {
-                best_bytes = bytes;
-                best = c;
-            }
-        }
-        if best == usize::MAX {
-            break;
-        }
-        let c = best;
-        let chain = if tc.bins[c].head != 0 {
-            let h = tc.bins[c].head;
-            tc.bins[c].head = 0;
-            tc.bins[c].space = batch(c) as u32;
-            h
-        } else {
-            let h = tc.spares[c];
-            tc.spares[c] = 0;
-            h
-        };
-        if chain == 0 {
-            break;
-        }
-        // SAFETY: `chain` was just detached from this class's cache.
-        let blocks = unsafe { chain_blocks(chain) };
-        // SAFETY: exactly `blocks` blocks of class `c` left the cache.
-        unsafe { cache_sub(tc, c, blocks) };
-        // TRANSFER rings and the central chain cache consume whole
-        // `batch(c)` chains; a partial bin must go straight back to pages.
-        if blocks == batch(c) {
-            let hint = shard_hint(tc);
-            if transfer_push(c, hint, chain) {
-                continue;
-            }
-        }
-        let mut unmap = 0usize;
-        {
-            let mut central = lock(&CENTRAL[c].0);
-            if blocks == batch(c) && central.num_chains < MAX_CHAINS[c].min(2) {
-                // SAFETY: `chain` is a free chain we own.
-                unsafe { set_chain_link(chain, central.chains) };
-                central.chains = chain;
-                central.num_chains += 1;
+            let bin = &tc.bins[c];
+            let epoch = bin.epoch;
+            let age = if epoch == 0 {
+                u32::MAX
             } else {
-                // SAFETY: same as `flush_slow`'s full-central path.
-                unsafe { return_blocks_to_pages(&mut central, chain, c, &mut unmap) };
+                clock.wrapping_sub(epoch)
+            };
+            if tc.spares[c] != 0 && (best_spare == usize::MAX || age >= best_spare_age) {
+                best_spare = c;
+                best_spare_age = age;
+            }
+            if epoch != 0 {
+                if bin.head == 0 {
+                    if best_empty == usize::MAX || age >= best_empty_age {
+                        best_empty = c;
+                        best_empty_age = age;
+                    }
+                } else if best_bin == usize::MAX || age >= best_bin_age {
+                    best_bin = c;
+                    best_bin_age = age;
+                }
             }
         }
-        unsafe { unmap_pages(unmap) };
+
+        if best_spare != usize::MAX {
+            let c = best_spare;
+            let b = batch(c);
+            let chain = tc.spares[c];
+            tc.spares[c] = 0;
+            tc.armed_bytes -= b * class_size(c);
+            flush_chain_to_backend(tc, c, chain, b);
+        } else if best_empty != usize::MAX {
+            let c = best_empty;
+            tc.bins[c].space = 0;
+            tc.bins[c].epoch = 0;
+            tc.armed_bytes -= batch(c) * class_size(c);
+        } else if best_bin != usize::MAX {
+            let c = best_bin;
+            let b = batch(c);
+            let head = tc.bins[c].head;
+            let blocks = b - tc.bins[c].space as usize;
+            tc.bins[c].head = 0;
+            tc.bins[c].space = 0;
+            tc.bins[c].epoch = 0;
+            tc.armed_bytes -= b * class_size(c);
+            flush_chain_to_backend(tc, c, head, blocks);
+        } else {
+            break;
+        }
     }
 }
 
@@ -1555,15 +1827,38 @@ pub(crate) fn check_tcache_accounting() {
     // SAFETY: current thread's cache; single-threaded test use.
     let tc = unsafe { &*t };
     assert!(tc.state == ARMED, "accounting check on a non-ARMED tcache");
-    let mut bins_bytes = 0usize;
+    let mut expected_armed = 0usize;
     for c in 0..SMALL_CLASSES {
-        // SAFETY: chains are well-formed free lists.
-        let blocks = unsafe { chain_blocks(tc.bins[c].head) + chain_blocks(tc.spares[c]) };
-        bins_bytes += blocks * class_size(c);
+        let b = batch(c);
+        let bin = &tc.bins[c];
+        if bin.epoch == 0 {
+            assert_eq!(bin.head, 0, "disarmed bin {c} has non-empty head");
+            assert_eq!(bin.space, 0, "disarmed bin {c} has non-zero space");
+        } else {
+            assert!(
+                (bin.space as usize) <= b,
+                "armed bin {c} space {} exceeds batch {b}",
+                bin.space
+            );
+            // SAFETY: armed bin head is a well-formed free list of `b - bin.space` blocks.
+            let actual = unsafe { chain_blocks(bin.head) };
+            assert_eq!(
+                actual,
+                b - bin.space as usize,
+                "armed bin {c} block count mismatch"
+            );
+            expected_armed += b * class_size(c);
+        }
+        if tc.spares[c] != 0 {
+            // SAFETY: spare is a full `batch(c)` free chain.
+            let spare_n = unsafe { chain_blocks(tc.spares[c]) };
+            assert_eq!(spare_n, b, "spare[{c}] chain length mismatch");
+            expected_armed += b * class_size(c);
+        }
     }
     assert_eq!(
-        bins_bytes, tc.cached_bytes,
-        "tcache cached_bytes does not match bins+spares"
+        expected_armed, tc.armed_bytes,
+        "tcache armed_bytes does not match armed bins + spares"
     );
     let mut large_bytes = 0usize;
     for slot in &tc.large {
@@ -1578,8 +1873,10 @@ pub(crate) fn check_tcache_accounting() {
 /// Arm `tcache` before forming any `&mut Tcache` reference.
 ///
 /// Marks `state = DEAD` first so any re-entrant allocation during TLS destructor
-/// registration (on targets whose `std` uses heap-allocated TLS destructor lists)
-/// runs uncached without re-entering `try_arm` or aliasing `&mut Tcache`.
+/// registration runs uncached without re-entering `try_arm` or aliasing `&mut Tcache`.
+/// All bins start disarmed (`space = 0, epoch = 0`); each class arms lazily on its
+/// first slow allocation or first deallocation underflow, ensuring a thread cannot
+/// bypass [`TCACHE_BIN_BUDGET`] across all [`SMALL_CLASSES`] size classes.
 unsafe fn try_arm(t: *mut Tcache) {
     // Mark DEAD first (as before): `pthread_atfork` may allocate internally, and
     // that re-entrant allocation must run uncached instead of re-entering here.
@@ -1590,26 +1887,21 @@ unsafe fn try_arm(t: *mut Tcache) {
     if exit_guard::arm() {
         let tc = unsafe { &mut *t };
         for c in 0..SMALL_CLASSES {
-            let b = batch(c) as u32;
-            // Every bin is empty here, so the `else` arm `b - 1` is dead:
-            // * a thread reaches FRESH with all bins empty, because every free
-            //   into a FRESH bin underflows `space == 0` and `flush_slow`
-            //   detaches that class's pending block before arming;
-            // * the re-entrant allocations allowed while `state == DEAD` above
-            //   (`maybe_install`, `exit_guard::arm`) either run the DEAD path
-            //   (`refill(c, 1)`, so the bin keeps `next_of(head) == 0` and
-            //   `space == 0`) or their frees drain through `flush_slow`'s DEAD
-            //   branch (`drain_bin_to_pages`), which clears `head`/`space`;
-            // * nothing ever restores `FRESH`, so no ARMED bin state can leak
-            //   into this loop.
-            // Kept as a conditional (rather than simplified to `b`) because the
-            // expression is obviously correct for both states.
             debug_assert_eq!(
                 tc.bins[c].head, 0,
                 "classical try_arm: bin {c} not empty in FRESH state"
             );
-            tc.bins[c].space = if tc.bins[c].head == 0 { b } else { b - 1 };
+            debug_assert_eq!(
+                tc.bins[c].space, 0,
+                "classical try_arm: bin {c} non-zero space in FRESH state"
+            );
+            debug_assert_eq!(
+                tc.bins[c].epoch, 0,
+                "classical try_arm: bin {c} armed in FRESH state"
+            );
         }
+        tc.armed_bytes = 0;
+        tc.epoch_clock = 0;
         tc.state = ARMED;
     }
 }
@@ -1623,8 +1915,7 @@ fn thread_exit() {
         for c in 0..SMALL_CLASSES {
             drain_bin_to_pages(tc, c);
         }
-        debug_assert_eq!(tc.cached_bytes, 0, "tcache accounting leak at thread exit");
-        tc.cached_bytes = 0;
+        tc.armed_bytes = 0;
         let saved = tc.large;
         tc.large = [LargeSlot::EMPTY; LARGE_SLOTS];
         tc.large_bytes = 0;
@@ -1658,9 +1949,9 @@ mod exit_guard {
 fn debug_check(ptr: *mut u8, c: usize) {
     let addr = ptr as usize;
     let base = addr & !(PAGE_SIZE - 1);
-    // SAFETY: a classical block lies in a page whose immutable header is at
-    // the 64 KiB base; it is copied out without forming a reference.
-    let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+    // SAFETY: a classical block lies in a page whose immutable header lives at
+    // `page_full_addr(base)` (out-of-line slice 0 or inline base); copied out.
+    let hdr = unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) };
     assert_eq!(hdr.magic, MAGIC, "classical dealloc of a foreign pointer");
     assert_eq!(
         usize::from(hdr.class),
@@ -1669,7 +1960,13 @@ fn debug_check(ptr: *mut u8, c: usize) {
     );
     let (off, stride) = (hdr.data_off as usize, hdr.stride as usize);
     assert!(
-        addr >= base + off && (addr - base - off) % stride == 0,
+        addr >= base + off,
+        "classical dealloc of a misaligned pointer"
+    );
+    let rel = addr - base - off;
+    assert_eq!(
+        stride_div(c, rel) * stride,
+        rel,
         "classical dealloc of a misaligned pointer"
     );
 }
@@ -1682,9 +1979,13 @@ fn debug_check(ptr: *mut u8, c: usize) {
 #[cfg(feature = "c-abi")]
 #[inline(always)]
 pub(crate) unsafe fn cabi_small_info(ptr: *mut u8) -> Option<(usize, usize, usize)> {
-    let base = (ptr as usize) & !(PAGE_SIZE - 1);
-    // SAFETY: `PageHdr` (bytes 0..16) is immutable for the page lifetime.
-    let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+    let addr = ptr as usize;
+    if os::uses_direct_vm() && (addr & (SEG_SIZE - 1)) < PAGE_SIZE {
+        return None;
+    }
+    let base = addr & !(PAGE_SIZE - 1);
+    // SAFETY: `PageHdr` is immutable for the page lifetime.
+    let hdr = unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) };
     if hdr.magic == MAGIC && usize::from(hdr.class) < SMALL_CLASSES {
         let c = usize::from(hdr.class);
         Some((hdr.stride as usize, class_align(c), c))
@@ -1742,7 +2043,8 @@ mod invariants {
     /// `CENTRAL[c]`.
     unsafe fn page_free_blocks(base: usize, stride: usize, capacity: usize) -> usize {
         let p = unsafe { &*meta_ptr(base) };
-        let data_off = unsafe { core::ptr::read(base as *const PageHdr) }.data_off as usize;
+        let data_off =
+            unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) }.data_off as usize;
         let mut n = 0usize;
         let mut cur = p.free_list;
         while cur != 0 {
@@ -1798,7 +2100,7 @@ mod invariants {
                 "classical invariant: class {c} loose list exceeds {cap} nodes (cycle?)"
             );
             let base = cur & !(PAGE_SIZE - 1);
-            let hdr = unsafe { core::ptr::read(base as *const PageHdr) };
+            let hdr = unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) };
             assert_eq!(
                 hdr.magic, MAGIC,
                 "classical invariant: loose block {cur:#x} has bad page magic"
@@ -1948,7 +2250,7 @@ mod invariants {
         let mut cur = central.avail_head;
         let mut seen = 0usize;
         while cur != 0 {
-            let hdr = unsafe { core::ptr::read(cur as *const PageHdr) };
+            let hdr = unsafe { core::ptr::read(page_full_addr(cur) as *const PageHdr) };
             assert_eq!(hdr.magic, MAGIC, "classical invariant: avail page magic");
             assert_eq!(
                 usize::from(hdr.class),
@@ -2771,5 +3073,61 @@ mod tests {
             test_page_count() <= pages + 1,
             "TLS-dtor first alloc leaked"
         );
+    }
+
+    #[cfg(any(debug_assertions, feature = "hardening"))]
+    #[test]
+    fn stride_recip_matches_division_exhaustively() {
+        let step = if cfg!(miri) { 131 } else { 1 };
+        for c in 0..SMALL_CLASSES {
+            let stride = class_size(c);
+            let max_off = PAGE_SIZE - page_data_off(c);
+            for off in (0..max_off).step_by(step) {
+                let got = stride_div(c, off);
+                assert_eq!(
+                    got,
+                    off / stride,
+                    "stride_div mismatch for class {c} (stride {stride}) at off {off}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "hardening")]
+    #[test]
+    fn rekey_hardening_cookie_preserves_freelist_decoding() {
+        #[repr(align(16))]
+        struct AlignedBuf([u8; 512]);
+        let mut nodes = [0usize; 8];
+        let mut buf = AlignedBuf([0u8; 512]);
+        let base = buf.0.as_mut_ptr() as usize;
+        let old_cookie = 0x1234_5678_9ABC_DEF1usize;
+        let new_cookie = 0xFEDC_BA98_7654_3211usize;
+        for i in 0..nodes.len() {
+            nodes[i] = base + i * 32;
+        }
+        unsafe {
+            for i in 0..nodes.len() {
+                let next = if i + 1 < nodes.len() { nodes[i + 1] } else { 0 };
+                let stored = if next == 0 {
+                    0
+                } else {
+                    next ^ mix_mask_with(nodes[i], 0, old_cookie)
+                };
+                *(nodes[i] as *mut usize) = stored;
+            }
+            rekey_next_list(nodes[0], old_cookie, new_cookie);
+            let mut cur = nodes[0];
+            for i in 0..nodes.len() {
+                assert_eq!(cur, nodes[i]);
+                let raw = *(cur as *const usize);
+                cur = if raw == 0 {
+                    0
+                } else {
+                    raw ^ mix_mask_with(cur, 0, new_cookie)
+                };
+            }
+            assert_eq!(cur, 0);
+        }
     }
 }

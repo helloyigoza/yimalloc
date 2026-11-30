@@ -90,103 +90,10 @@ impl FreeList {
     }
 }
 
-// 88 entries; explicit to preserve the exact class count and work with older
-// compilers that cap array-repeat expressions for non-Copy types.
-macro_rules! free_lists {
-    () => {
-        [
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-            Mutex::new(FreeList::new()),
-        ]
-    };
-}
-static FREE: [Mutex<FreeList>; 88] = free_lists!();
+#[allow(clippy::declare_interior_mutable_const)]
+const FREE_LIST_INIT: Mutex<FreeList> = Mutex::new(FreeList::new());
+static FREE: [Mutex<FreeList>; crate::class::NUM_CLASSES] =
+    [FREE_LIST_INIT; crate::class::NUM_CLASSES];
 
 #[cfg(test)]
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -257,9 +164,9 @@ unsafe fn bump(stride: usize) -> *mut u8 {
 ///
 /// # Safety
 /// `layout` must describe the live request with `align <= 16`, and `idx` must
-/// be its size class (< 88), as guaranteed by the dispatcher.
+/// be its size class (< NUM_CLASSES), as guaranteed by the dispatcher.
 pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
-    if idx as usize >= 88 || layout.size() == 0 || layout.align() > 16 {
+    if idx as usize >= crate::class::NUM_CLASSES || layout.size() == 0 || layout.align() > 16 {
         return core::ptr::null_mut();
     }
     let stride = class_size(idx as usize);
@@ -324,7 +231,7 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         return;
     }
     let idx = match crate::class::size_class(layout.size()) {
-        Some(v) if (v as usize) < 88 => v as usize,
+        Some(v) if (v as usize) < crate::class::NUM_CLASSES => v as usize,
         _ => {
             debug_assert!(false, "arena dealloc: size outside class range");
             return;
@@ -359,7 +266,7 @@ mod tests {
     #[test]
     fn round_trip_all_classes_align_8_and_16() {
         let _g = lock();
-        for idx in 0..88usize {
+        for idx in 0..crate::class::NUM_CLASSES {
             let size = class_size(idx);
             for align in [8usize, 16] {
                 let layout = Layout::from_size_align(size, align).unwrap();
@@ -424,10 +331,10 @@ mod tests {
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             if state & 1 == 0 || live.is_empty() {
-                let idx = ((state >> 8) % 88) as usize;
+                let idx = ((state >> 8) % crate::class::NUM_CLASSES as u64) as usize;
                 let size = class_size(idx);
                 let layout = Layout::from_size_align(size, 16).unwrap();
-                // SAFETY: idx < 88, align 16, size matches class.
+                // SAFETY: idx < NUM_CLASSES, align 16, size matches class.
                 let p = unsafe { alloc(layout, idx as u8) };
                 if p.is_null() {
                     continue;

@@ -1,6 +1,6 @@
 # Test & Sanitizer Results
 
-All lints, cross-target checks, Rust test profiles, package validation, and `global_smoke` below ran cleanly as recorded. Miri, ASan, TSan, and the C `fork()`/`errno` checks are **pre-change** runs: they were recorded before the 0.1.1 `src/`/`preload/` edits and are not claimed to cover the current tree.
+Sections §1–§5 preserve the historical `0.1.0` / `0.1.1` baseline and remediation checks recorded on the 8-vCPU Ryzen 9 9950X host (`2026-11-28` / `2026-11-29`). **Section §6** records the full, current **`0.2.0`** release-verification suite executed after all source edits on the 2-vCPU Intel Xeon VM (`2026-11-30`), including **Miri**, **ASan**, **TSan (`-Zbuild-std`)**, 21 Cargo feature/doc/release configurations, 29-symbol `preload` C/C++17 checks, `660k`-op differential fuzzing, and `cargo package`.
 
 ## 1. Lint, Cross-Target, Preload & Package Checks
 
@@ -248,3 +248,76 @@ Compiled-test presence (`--lib -- --list`), verified per configuration:
 | `hardening`, `c-abi,hardening`, `--all-features` | absent (gated) | absent (gated) |
 
 So both tests stay live in every configuration where large-object pooling exists.
+
+---
+
+## 6. `0.2.0` release verification gates (`2026-11-30`, 2-vCPU Xeon VM)
+
+All gates below were executed on the **`0.2.0`** release tree on **Host B** (`Intel(R) Xeon(R) CPU @ 2.30GHz`, 2 vCPUs, `Linux 6.18.57 #1-NixOS`, Ubuntu 24.04 `glibc 2.39-0ubuntu8.12`, `rustc 1.100.0`, `nightly 1.102.0-nightly`, `miri 0.1.0`), covering all source/pre-release edits (`[dependencies]` and `[dev-dependencies]` remain empty).
+
+### 6.1 Formatting, Clippy, Preload, Fuzzer & Packaging
+
+| Gate | Command / Scope | Result |
+|---|---|---|
+| Rustfmt (workspace) | `cargo fmt --all --check` | **pass** (exit 0) |
+| Rustfmt (`preload`) | `cargo fmt --manifest-path preload/Cargo.toml --all --check` | **pass** (exit 0) |
+| Clippy (5 invocations) | `--all-targets`, `--all-features`, `--all-targets --all-features`, `--no-default-features --all-targets`, `preload --all-targets` (`--offline -- -D warnings`) | **pass** (`5/5` exit 0, 0 warnings) |
+| `preload` (`cdylib` + `staticlib`) | `cargo build --manifest-path preload/Cargo.toml --release` + `nm -D` | **pass** (**`29`** `T` symbols including C23 sized frees & C++17 aligned new/delete) |
+| C / C++17 & Real Tools (`preload`) | Static + `LD_PRELOAD` `smoke.c` & C++17 aligned test; `python3`, `git`, `cc` | **pass** (`c smoke OK` × 2, `cpp17 preload OK` × 2, `python3 OK: 280010`, `git version 2.56.1`, `cc 13.3.0`) |
+| Differential Fuzzer (`fuzz_diff`) | `default`, `c-abi`, `hardening,c-abi` (`100k` ST + `120k` MT each = **`660,000` ops**) | **pass** (`3/3` clean, `0` divergences) |
+| Crate Packaging | `cargo package --offline --allow-dirty` | **pass** (**62 files**, packed & compiled cleanly) |
+
+### 6.2 Complete Cargo Feature, Doc & Release Test Matrix (`21` configurations)
+
+All `21` configurations executed serially with `CARGO_BUILD_JOBS=1` (`21` suites = `19` integration binaries under `tests/` + `--lib` + doc-tests): **0 failed; 0 ignored**.
+
+| Configuration | Suites | Passed | Failed / Ignored |
+|---|---:|---:|---:|
+| `cargo test --offline` (`default`) | 21 | **100** | 0 / 0 |
+| `--no-default-features` | 21 | **100** | 0 / 0 |
+| `--no-default-features --features c-abi` | 21 | **113** | 0 / 0 |
+| `--no-default-features --features hardening` | 21 | **112** | 0 / 0 |
+| `--no-default-features --features stats` | 21 | **100** | 0 / 0 |
+| `--no-default-features --features system-backing` | 21 | **89** | 0 / 0 |
+| `--no-default-features --features x-slab` | 21 | **105** | 0 / 0 |
+| `--no-default-features --features x-freelist` | 21 | **104** | 0 / 0 |
+| `--no-default-features --features x-arena` | 21 | **105** | 0 / 0 |
+| `--no-default-features --features x-bitmap` | 21 | **120** | 0 / 0 |
+| `--no-default-features --features x-transfer` | 21 | **100** | 0 / 0 |
+| `--no-default-features --features c-abi,hardening` | 21 | **125** | 0 / 0 |
+| `--no-default-features --features c-abi,stats` | 21 | **114** | 0 / 0 |
+| `--no-default-features --features c-abi,hardening,stats` | 21 | **126** | 0 / 0 |
+| `--no-default-features --features hardening,system-backing` | 21 | **101** | 0 / 0 |
+| `--features hardening` (`default + hardening`) | 21 | **112** | 0 / 0 |
+| `--all-features` | 21 | **148** | 0 / 0 |
+| `--doc` (`default`) | 1 | **0** | 0 / 0 |
+| `--doc --all-features` | 1 | **0** | 0 / 0 |
+| `--release` (`default`) | 21 | **99** | 0 / 0 |
+| `--release --no-default-features --features c-abi,hardening,stats` | 21 | **126** | 0 / 0 |
+
+### 6.3 Post-Final-Edit Sanitizers (ASan & TSan)
+
+Executed **after** all `0.2.0` Rust source edits on `nightly 1.102.0-nightly`:
+
+- **AddressSanitizer (`RUSTFLAGS="-Zsanitizer=address" ASAN_OPTIONS="detect_leaks=0"`, `--target x86_64-unknown-linux-gnu`):** **15 targets / 159 test executions passed; 0 failed; 0 ignored**:
+  `--lib` (`47`), `basic` (`5`), `global_alloc` (`4`), `large_objects` (`6`), `regressions` (`4`), `stress` (`1`, `16.59s`), `canonical_sizes` (`2`), `concurrency_model` (`3`), `deep_stress` (`5`), `page_size` (`2`), `--features c-abi,hardening --lib` (`51`), `--features c-abi,hardening fork_safety` (`7`), `--features c-abi,hardening hardening_cabi` (`17`), `--features c-abi,hardening realloc_alignment` (`4`), `--features x-bitmap bitmap_concurrency` (`1`).
+- **ThreadSanitizer (`RUSTFLAGS="-Zsanitizer=thread" -Zbuild-std=std,panic_unwind`, `--target x86_64-unknown-linux-gnu`):** **9 binaries / 90 test executions passed; 0 failed; 0 ignored**:
+  `--lib` (`47`), `deep_stress` (`5`, `9.77s`), `fork_safety` (`7`), `global_alloc` (`4`), `regressions` (`4`, `4.56s`), `stress` (`1`, `119.26s`), `--features c-abi,hardening hardening_cabi` (`17`), `--features c-abi,hardening regressions` (`4`, `5.03s`), `--features x-bitmap bitmap_concurrency` (`1`, `8.14s`).
+
+### 6.4 Miri Verification (`nightly 1.102.0-nightly` / `miri 0.1.0`, `MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks"`)
+
+| Target / Scope | Result | Notes |
+|---|---|---|
+| `--lib --no-default-features` | **36 passed; 0 failed** (`546.29s`) | Full unit + invariant suite (`churn_with_overlap_detection` included; `stride_recip` uses `step = 131` under `cfg!(miri)`) |
+| `--lib --features hardening` (part 2a: `invariants_hold_through_alloc_free_cycles`) | **1 passed; 0 failed** (`187.63s`) | Full hardening alloc/free/reclaim invariant loop |
+| `--lib --features hardening` (part 2b: remaining lib tests) | **36 passed; 0 failed** (`275.16s`) | Skipped `invariants_hold_through_alloc_free_cycles` (passed in 2a) and `churn_with_overlap_detection` (hit 600s Miri timeout under `0xDF` payload poison sweeps; passes Miri without hardening and passes natively/ASan/TSan under hardening) |
+| `--test concurrency_model` | **2 passed; 0 failed** (`5.81s`) | Skipped `exhaustive_vyukov_mpmc_interleavings_preserve_uniqueness_and_bounds` (>320s under Miri; passes natively/ASan/TSan in `0.29s`) |
+| `--test global_alloc` | **4 passed; 0 failed** (`22.69s`) | Full TLS teardown + `GlobalAlloc` realloc suite |
+| `--features hardening,c-abi --test hardening_cabi` | **16 passed; 0 failed** (`37.79s`) | Full `hardening` + `c-abi` behavior suite |
+| `--test regressions` | **3 passed; 0 failed** (`10.40s`) | Skipped `boundary_and_chaos_alloc_realloc_dealloc_preserves_contents_and_stats` (>500s under Miri; passes natively/ASan/TSan) |
+| `--test alignment` | **3 passed; 0 failed** (`13.70s`) | Complete alignment grid |
+| `--test basic` | **4 passed; 0 failed** (`313.44s`) | Skipped `size_align_grid_writable_and_aligned` (>300s under Miri; passes natively/ASan/TSan) |
+| `--test stats` | **3 passed; 0 failed** (`1.55s`) | Complete stats counter + `/proc` parser suite |
+| `--features c-abi,hardening --test realloc_alignment` | **4 passed; 0 failed** (`1.37s`) | Complete C-ABI realloc alignment semantics |
+| `--test tcache_budget` | **1 passed; 0 failed** (`10.87s`) | `all_classes_batch_bypass_cannot_exceed_budget`; `per_thread_cached_bytes_respects_budget` >350s under Miri (passes natively/ASan/TSan) |
+| `--test page_size` | `0 passed; 0 failed` | `#[cfg(not(miri))]` excluded under Miri; passes natively/ASan |

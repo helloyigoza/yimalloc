@@ -229,6 +229,19 @@ fn map_remove(ptr: usize) -> Option<(usize, usize)> {
             slot.key = 1; // tombstone
             shard.len -= 1;
             shard.tombs += 1;
+            if shard.cap >= 256 && shard.len * 8 < shard.cap {
+                if shard.len == 0 {
+                    unsafe { free_entries(shard.entries, shard.cap) };
+                    shard.entries = null_mut();
+                    shard.cap = 0;
+                    shard.tombs = 0;
+                } else {
+                    let target = (shard.len * 4).next_power_of_two().max(64);
+                    if target < shard.cap {
+                        let _ = shard_rehash(&mut shard, target);
+                    }
+                }
+            }
             return Some(out);
         }
         idx = (idx + 1) & mask;
@@ -275,6 +288,31 @@ fn map_update(ptr: usize, size: usize, align: usize) -> bool {
     }
 }
 
+pub(crate) fn purge_shards() -> usize {
+    let mut freed = 0usize;
+    for slot in &LARGE_MAP {
+        let mut shard = lock(&slot.0);
+        if shard.cap == 0 {
+            continue;
+        }
+        if shard.len == 0 {
+            let old_bytes = shard.cap * core::mem::size_of::<MapEntry>();
+            unsafe { free_entries(shard.entries, shard.cap) };
+            shard.entries = null_mut();
+            shard.cap = 0;
+            shard.tombs = 0;
+            freed += old_bytes;
+        } else if shard.cap >= 256 && shard.len * 8 < shard.cap {
+            let old_cap = shard.cap;
+            let target = (shard.len * 4).next_power_of_two().max(64);
+            if target < old_cap && shard_rehash(&mut shard, target) {
+                freed += (old_cap - target) * core::mem::size_of::<MapEntry>();
+            }
+        }
+    }
+    freed
+}
+
 #[inline(always)]
 fn fast_small_tracked() -> bool {
     os::uses_direct_vm() && !crate::has_experiment()
@@ -302,10 +340,24 @@ pub unsafe fn yi_c_malloc_aligned(size: usize, align: usize) -> *mut u8 {
     if p.is_null() {
         return null_mut();
     }
-    let needs_map = !fast_small_tracked() || !matches!(route(norm, align), Route::Classical);
-    if needs_map && !map_insert(p as usize, norm, align) {
-        unsafe { crate::raw_dealloc(p, layout) };
-        return null_mut();
+    if !fast_small_tracked() {
+        if !map_insert(p as usize, norm, align) {
+            unsafe { crate::raw_dealloc(p, layout) };
+            return null_mut();
+        }
+    } else {
+        match os::seg_bitmap_tag(p as usize) {
+            os::SEG_TAG_LARGE => unsafe {
+                os::large_seg_set_meta(p as usize, norm, align);
+            },
+            os::SEG_TAG_SMALL => {}
+            _ => {
+                if !map_insert(p as usize, norm, align) {
+                    unsafe { crate::raw_dealloc(p, layout) };
+                    return null_mut();
+                }
+            }
+        }
     }
     p
 }
@@ -348,10 +400,24 @@ pub unsafe fn yi_c_calloc(nmemb: usize, size: usize) -> *mut u8 {
     if p.is_null() {
         return null_mut();
     }
-    let needs_map = !fast_small_tracked() || class::class_for_layout(norm, 16, BIG_MAX).is_none();
-    if needs_map && !map_insert(p as usize, norm, 16) {
-        unsafe { crate::raw_dealloc(p, layout) };
-        return null_mut();
+    if !fast_small_tracked() {
+        if !map_insert(p as usize, norm, 16) {
+            unsafe { crate::raw_dealloc(p, layout) };
+            return null_mut();
+        }
+    } else {
+        match os::seg_bitmap_tag(p as usize) {
+            os::SEG_TAG_LARGE => unsafe {
+                os::large_seg_set_meta(p as usize, norm, 16);
+            },
+            os::SEG_TAG_SMALL => {}
+            _ => {
+                if !map_insert(p as usize, norm, 16) {
+                    unsafe { crate::raw_dealloc(p, layout) };
+                    return null_mut();
+                }
+            }
+        }
     }
     p
 }
@@ -366,10 +432,23 @@ pub unsafe fn yi_c_free(ptr: *mut u8) {
         return;
     }
     let addr = ptr as usize;
-    if fast_small_tracked() && os::seg_bitmap_contains_small_page(addr) {
-        if let Some((stride, _align, c)) = unsafe { classical::cabi_small_info(ptr) } {
-            unsafe { classical::dealloc_small(ptr, stride, c) };
-            return;
+    if fast_small_tracked() {
+        match os::seg_bitmap_tag(addr) {
+            os::SEG_TAG_SMALL => {
+                if let Some((stride, _align, c)) = unsafe { classical::cabi_small_info(ptr) } {
+                    unsafe { classical::dealloc_small(ptr, stride, c) };
+                    return;
+                }
+            }
+            os::SEG_TAG_LARGE => {
+                if let Some((size, align)) = unsafe { os::large_seg_take_meta(addr) } {
+                    if let Ok(layout) = Layout::from_size_align(size, align) {
+                        unsafe { crate::raw_dealloc(ptr, layout) };
+                    }
+                    return;
+                }
+            }
+            _ => {}
         }
     }
     if let Some((size, align)) = map_remove(addr) {
@@ -389,9 +468,19 @@ pub unsafe fn yi_c_malloc_usable_size(ptr: *mut u8) -> usize {
         return 0;
     }
     let addr = ptr as usize;
-    if fast_small_tracked() && os::seg_bitmap_contains_small_page(addr) {
-        if let Some((size, _, _)) = unsafe { classical::cabi_small_info(ptr) } {
-            return size;
+    if fast_small_tracked() {
+        match os::seg_bitmap_tag(addr) {
+            os::SEG_TAG_SMALL => {
+                if let Some((size, _, _)) = unsafe { classical::cabi_small_info(ptr) } {
+                    return size;
+                }
+            }
+            os::SEG_TAG_LARGE => {
+                if let Some(usable) = unsafe { os::large_seg_usable_size(addr) } {
+                    return usable;
+                }
+            }
+            _ => {}
         }
     }
     if let Some((size, align)) = map_get(addr) {
@@ -418,7 +507,9 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
         return null_mut();
     }
     let addr = ptr as usize;
-    if fast_small_tracked() && os::seg_bitmap_contains_small_page(addr) {
+    let tracked = fast_small_tracked();
+    let tag = if tracked { os::seg_bitmap_tag(addr) } else { 0 };
+    if tracked && tag == os::SEG_TAG_SMALL {
         if let Some((old_stride, _old_class_align, c)) = unsafe { classical::cabi_small_info(ptr) }
         {
             // Same-class fast path: returning `ptr` keeps whatever alignment
@@ -441,7 +532,17 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
             return new_ptr;
         }
     }
-    let Some((old_size, old_align)) = map_get(addr) else {
+    let (old_large, old_size, old_align) = if tracked && tag == os::SEG_TAG_LARGE {
+        if let Some((s, a)) = unsafe { os::large_seg_lookup_meta(addr) } {
+            (true, s, a)
+        } else if let Some((s, a)) = map_get(addr) {
+            (false, s, a)
+        } else {
+            return null_mut();
+        }
+    } else if let Some((s, a)) = map_get(addr) {
+        (false, s, a)
+    } else {
         return null_mut();
     };
     // `old_layout` MUST keep `old_align`: it is the alignment the block was
@@ -451,43 +552,33 @@ pub unsafe fn yi_c_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
     let Ok(old_layout) = Layout::from_size_align(old_size, old_align) else {
         return null_mut();
     };
-    // ISO C `realloc` only guarantees `max_align_t` (16) for the *new* block.
-    // Relocating at `old_align` would silently over-allocate (e.g. 32 KiB for a
-    // 100-byte `posix_memalign(32768, ...)` request grown to 32 bytes).
-    let Ok(new_layout) = Layout::from_size_align(new_size, C_REALLOC_ALIGN) else {
-        return null_mut();
-    };
-    let needs_map =
-        !fast_small_tracked() || !matches!(route(new_size, C_REALLOC_ALIGN), Route::Classical);
+    let new_small = tracked && matches!(route(new_size, C_REALLOC_ALIGN), Route::Classical);
 
     // 1) In-place resize at the exact same address: never fails metadata update.
-    if needs_map && unsafe { crate::try_realloc_in_place(ptr, old_layout, new_size) }.is_some() {
+    if !new_small && unsafe { crate::try_realloc_in_place(ptr, old_layout, new_size) }.is_some() {
         // Same block, same true alignment: `old_align` stays recorded.
-        let _ = map_update(addr, new_size, old_align);
+        if old_large {
+            unsafe { os::large_seg_set_meta(addr, new_size, old_align) };
+        } else {
+            let _ = map_update(addr, new_size, old_align);
+        }
         return ptr;
     }
 
-    // 2) Relocating path: insert new mapping BEFORE freeing `ptr` so any OOM
-    // preserves `ptr` intact as required by ISO C / POSIX `realloc`.
-    let new_ptr = if !needs_map {
-        // Transitioning back into fast `SEG_BITMAP`-tracked small class: route
-        // through `yi_c_malloc_aligned` so `stats` uses matching `stride` units.
-        unsafe { yi_c_malloc_aligned(new_size, C_REALLOC_ALIGN) }
-    } else {
-        unsafe { crate::raw_alloc(new_layout) }
-    };
+    // 2) Relocating path: allocate & register new block BEFORE freeing `ptr` so
+    // any OOM preserves `ptr` intact as required by ISO C / POSIX `realloc`.
+    let new_ptr = unsafe { yi_c_malloc_aligned(new_size, C_REALLOC_ALIGN) };
     if new_ptr.is_null() {
-        return null_mut();
-    }
-    // Record the NEW block's true alignment, which is `C_REALLOC_ALIGN`.
-    if needs_map && !map_insert(new_ptr as usize, new_size, C_REALLOC_ALIGN) {
-        unsafe { crate::raw_dealloc(new_ptr, new_layout) };
         return null_mut();
     }
     let copy = old_size.min(new_size);
     unsafe {
         core::ptr::copy_nonoverlapping(ptr, new_ptr, copy);
-        let _ = map_remove(addr);
+        if old_large {
+            let _ = os::large_seg_take_meta(addr);
+        } else {
+            let _ = map_remove(addr);
+        }
         crate::raw_dealloc(ptr, old_layout);
     }
     new_ptr
@@ -586,5 +677,67 @@ pub fn yi_c_malloc_trim(_pad: usize) -> core::ffi::c_int {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_map_shards_shrink_on_remove_and_purge() {
+        let keys: Vec<usize> = (1usize..)
+            .map(|i| i << 4)
+            .filter(|&k| shard_of(k) == 0)
+            .take(512)
+            .collect();
+        for &k in &keys {
+            assert!(map_insert(k, 4096, 16));
+        }
+        let peak_cap = {
+            let shard = lock(&LARGE_MAP[0].0);
+            shard.cap
+        };
+        assert!(peak_cap >= 512, "expected shard growth, got {peak_cap}");
+        for &k in &keys[..500] {
+            assert_eq!(map_remove(k), Some((4096, 16)));
+        }
+        let shrunk_cap = {
+            let shard = lock(&LARGE_MAP[0].0);
+            shard.cap
+        };
+        assert!(
+            shrunk_cap < peak_cap,
+            "expected shard shrink below {peak_cap}, got {shrunk_cap}"
+        );
+        for &k in &keys[500..] {
+            assert_eq!(map_remove(k), Some((4096, 16)));
+        }
+        let _ = purge_shards();
+        let final_cap = {
+            let shard = lock(&LARGE_MAP[0].0);
+            shard.cap
+        };
+        assert_eq!(final_cap, 0, "empty shard should be freed after purge");
+    }
+
+    #[test]
+    fn shard_rehash_oom_leaves_shard_intact() {
+        let k = (1usize..)
+            .map(|i| i << 4)
+            .find(|&k| shard_of(k) == 1)
+            .unwrap();
+        assert!(map_insert(k, 8192, 64));
+        {
+            let mut shard = lock(&LARGE_MAP[1].0);
+            let old_cap = shard.cap;
+            let old_entries = shard.entries;
+            // Overflow / absurd rehash size must return false without clobbering shard.
+            assert!(!shard_rehash(&mut shard, 1usize << 58));
+            assert_eq!(shard.cap, old_cap);
+            assert_eq!(shard.entries, old_entries);
+        }
+        assert_eq!(map_remove(k), Some((8192, 64)));
+        let _ = purge_shards();
     }
 }

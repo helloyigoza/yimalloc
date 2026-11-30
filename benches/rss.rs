@@ -242,6 +242,44 @@ fn main() {
     let hwm8 = yimalloc::peak_rss_bytes();
     report_phase(route, "mt_free", MT_THREADS, 0, rss8, hwm8);
 
+    // Phase 8: 4 KiB..16 KiB medium-small blowout (sensitive to page-header
+    // alignment waste: inline 16 KiB header drops capacity from 4 to 3 per page).
+    let blow_n = (blocks / 8).clamp(512, 8192);
+    let mut blow: Vec<(*mut u8, usize)> = vec![(core::ptr::null_mut(), 0); blow_n];
+    let mut blow_live = 0usize;
+    for (idx, slot) in blow.iter_mut().enumerate() {
+        let size = match idx & 3 {
+            0 => 4096,
+            1 => 8192,
+            2 => 12288,
+            _ => 16384,
+        };
+        // SAFETY: matching dealloc below.
+        let p = unsafe { do_alloc(system, size, ALIGN) };
+        assert!(!p.is_null(), "blowout allocation failed");
+        let mut off = 0usize;
+        while off < size {
+            unsafe { std::ptr::write_volatile(p.add(off), 0xB5) };
+            off += 4096;
+        }
+        *slot = (p, size);
+        blow_live += size;
+    }
+    let rss9 = yimalloc::current_rss_bytes().unwrap_or(0);
+    let hwm9 = yimalloc::peak_rss_bytes();
+    report_phase(route, "blowout_4k_16k", 1, blow_live, rss9, hwm9);
+
+    for (p, size) in blow {
+        unsafe { do_dealloc(system, p, size, ALIGN) };
+    }
+    if !system {
+        let _ = yimalloc::purge();
+    }
+    settle_if_configured();
+    let rss10 = yimalloc::current_rss_bytes().unwrap_or(0);
+    let hwm10 = yimalloc::peak_rss_bytes();
+    report_phase(route, "post_blowout_purge", 1, 0, rss10, hwm10);
+
     let stats_end = yimalloc::heap_stats();
     println!(
         "# stats_start live_bytes={} live_allocs={}",

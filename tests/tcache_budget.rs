@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::thread;
 
 const BIN_BUDGET: usize = 256 * 1024;
-const LARGE_BUDGET: usize = 256 * 1024;
-/// One class's worth of bin hysteresis (largest class cap is 16 KiB) plus the
-/// block that may be pushed into the skipped class after enforcement.
+const LARGE_BUDGET: usize = 1024 * 1024;
+/// One class's worth of bin + spare hysteresis (largest small class 16 KiB
+/// batch is 2 * 16 KiB = 32 KiB per list -> 64 KiB max).
 const SLACK: usize = 64 * 1024;
 
 fn xorshift64(state: &mut u64) -> u64 {
@@ -105,4 +105,53 @@ fn per_thread_cached_bytes_respects_budget() {
         );
     }
     assert!(all.iter().any(|&v| v > 0), "no thread cached any bytes");
+}
+
+/// Regression for the all-class batch bypass: allocating `batch(c)` blocks of
+/// every small class (`0..SMALL_CLASSES`) and then freeing `batch(c)` of each previously
+/// held block. Lazy bin arming + disarming must hold every sample within `BIN_BUDGET + SLACK`.
+#[test]
+fn all_classes_batch_bypass_cannot_exceed_budget() {
+    if cfg!(any(
+        feature = "x-slab",
+        feature = "x-freelist",
+        feature = "x-arena",
+        feature = "x-bitmap"
+    )) {
+        println!("SKIP: experimental backend owns the allocator");
+        return;
+    }
+
+    let classes: Vec<usize> = (0..yimalloc::class::SMALL_CLASSES)
+        .map(yimalloc::class::class_size)
+        .collect();
+    let num_classes = classes.len();
+
+    let peak = thread::spawn(move || {
+        let mut live = Vec::new();
+        let mut high = 0usize;
+        for &sz in &classes {
+            let batch = ((16384 / sz).clamp(4, 128)) / 2;
+            for _ in 0..batch {
+                let p = yimalloc::benchmark_alloc(sz, 16);
+                assert!(!p.is_null());
+                live.push((p, sz));
+            }
+            high = high.max(yimalloc::cached_bytes_current_thread());
+        }
+        for (p, sz) in live {
+            unsafe { yimalloc::benchmark_dealloc(p, sz, 16) };
+            high = high.max(yimalloc::cached_bytes_current_thread());
+        }
+        high
+    })
+    .join()
+    .expect("bypass worker panicked");
+
+    let bound = BIN_BUDGET + SLACK;
+    println!("all-class ({num_classes}) bypass test high-water = {peak} bytes (bound = {bound})");
+    assert!(
+        peak <= bound,
+        "all-class ({num_classes}) alloc/free burst bypassed budget: {peak} > {bound}"
+    );
 }

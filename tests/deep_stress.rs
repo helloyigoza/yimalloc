@@ -146,7 +146,7 @@ fn cross_thread_realloc_and_free_keep_contents() {
 /// clobber each other's patterns.
 #[test]
 fn every_class_full_content_canary() {
-    for c in 0..80usize {
+    for c in 0..yimalloc::class::SMALL_CLASSES {
         let size = yimalloc::class::class_size(c);
         assert!(size > 0);
         // Keep several neighbours live so an undersized stride overlaps.

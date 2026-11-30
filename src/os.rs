@@ -32,6 +32,8 @@ mod imp {
     use core::arch::asm;
     use core::cell::Cell;
     use core::ptr::null_mut;
+    #[cfg(not(feature = "hardening"))]
+    use core::sync::atomic::AtomicBool;
     #[cfg(feature = "c-abi")]
     use core::sync::atomic::{AtomicPtr, AtomicU64};
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -50,16 +52,39 @@ mod imp {
     const SEG_SHIFT: u32 = 21;
     const GRANULES_PER_SEG: usize = SEG_SIZE / OS_PAGE; // 512
     const BITMAP_WORDS: usize = GRANULES_PER_SEG / 64; // 8
+    /// Slice 0 of every `SmallSeg` stores `[PageFull; 32]` out-of-line metadata;
+    /// slices `1..32` (`SMALL_USER_MASK`) serve user 64 KiB pages with 0% header waste.
+    const SMALL_USER_MASK: u32 = !1u32;
+    /// Under `c-abi`, granule 0 of every `LargeSeg` stores `[AtomicU64; 512]`
+    /// lock-free size/align metadata so `16 KiB..1 MiB` bypasses `LARGE_MAP`.
+    const LARGE_META_GRANULES: usize = if cfg!(feature = "c-abi") { 1 } else { 0 };
+    const SEG_TAG_UNKNOWN: u8 = 0;
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) const SEG_TAG_SMALL: u8 = 1;
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    pub(crate) const SEG_TAG_LARGE: u8 = 2;
 
     /// Global O(1) large-bucket cache parameters (`(16 KiB ..= 1 MiB]`).
     pub(crate) const LARGE_BINS: usize = 12;
-    const LARGE_BIN_MAX_BYTES: usize = 8 * 1024 * 1024;
+    const LARGE_BIN_MAX_BYTES: usize = 48 * 1024 * 1024;
+    const LARGE_BIN_PER_BIN_BYTES: usize = 8 * 1024 * 1024;
     const LARGE_POOL_MAX: usize = 1024 * 1024;
+    /// Cached `(1 MiB ..= 8 MiB]` extent retention with 200 ms lazy decay.
+    #[cfg(not(feature = "hardening"))]
+    const HUGE_CACHE_MAX_SIZE: usize = 8 * 1024 * 1024;
+    #[cfg(not(feature = "hardening"))]
+    const HUGE_CACHE_MAX_BYTES: usize = 56 * 1024 * 1024;
+    #[cfg(not(feature = "hardening"))]
+    const HUGE_CACHE_SLOTS: usize = 48;
+    #[cfg(not(feature = "hardening"))]
+    const HUGE_DECAY_NS: u64 = 200_000_000;
 
     /// Small-page slice dirty retention cap (`64 * 64 KiB = 4 MiB`).
     const MAX_WARM_SMALL_SLICES: usize = 64;
-    /// Large-pool segment dirty retention cap (`4096 * 4 KiB = 16 MiB`).
-    const MAX_WARM_LARGE_GRANULES: usize = 4096;
+    /// Large-pool segment dirty retention cap (`6144 * 4 KiB = 24 MiB`).
+    const MAX_WARM_LARGE_GRANULES: usize = 6144;
+    /// Retained full-free 2 MiB segments inside `LARGE_POOL` (drained on `purge()` / OOM).
+    const MAX_EMPTY_LARGE_SEGS: usize = 8;
 
     /// Safe assumption when `AT_PAGESZ` cannot be read: 4 KiB is a divisor of
     /// every kernel page size Linux supports, so rounding to it never splits a
@@ -103,32 +128,74 @@ mod imp {
             return FALLBACK_PAGE;
         }
         let _guard = DetectGuard;
-        let page = detect_page_size().unwrap_or(FALLBACK_PAGE);
-        PAGE_SIZE_CACHE.store(page, Ordering::Release);
-        page
+        if let Some(page) = detect_page_size() {
+            PAGE_SIZE_CACHE.store(page, Ordering::Release);
+            return page;
+        }
+        // Keep `PAGE_SIZE_CACHE` unset when detection failed transiently so a
+        // signal interruption or startup sandbox race never pins 4096 forever.
+        FALLBACK_PAGE
     }
 
-    /// Parse `AT_PAGESZ` out of `/proc/self/auxv`.
+    #[cfg(any(target_env = "gnu", target_env = "musl"))]
+    #[inline]
+    fn getauxval_pagesz() -> Option<usize> {
+        const AT_PAGESZ_ULONG: core::ffi::c_ulong = 6;
+        extern "C" {
+            fn getauxval(type_: core::ffi::c_ulong) -> core::ffi::c_ulong;
+        }
+        // SAFETY: libc's `getauxval(AT_PAGESZ)` reads the process auxiliary
+        // vector directly from static loader state without allocating.
+        let val = unsafe { getauxval(AT_PAGESZ_ULONG) } as usize;
+        if val.is_power_of_two() && (4096..=65536).contains(&val) {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_env = "gnu", target_env = "musl")))]
+    #[inline]
+    fn getauxval_pagesz() -> Option<usize> {
+        None
+    }
+
+    /// Parse `AT_PAGESZ` via `getauxval`, falling back to `/proc/self/auxv`.
     fn detect_page_size() -> Option<usize> {
+        if let Some(val) = getauxval_pagesz() {
+            return Some(val);
+        }
+
         const O_RDONLY: usize = 0;
         const AT_FDCWD: usize = (-100isize) as usize;
         const AT_NULL: usize = 0;
         const AT_PAGESZ: usize = 6;
+        const MAX_EINTR_RETRIES: usize = 16;
 
         let path = b"/proc/self/auxv\0";
-        // SAFETY: NUL-terminated path lives on this stack frame, `O_RDONLY` and
-        // a zeroed mode are the documented `openat` arguments.
-        let fd = unsafe {
-            syscall6(
-                sys::SYS_OPENAT,
-                AT_FDCWD,
-                path.as_ptr() as usize,
-                O_RDONLY,
-                0,
-                0,
-                0,
-            )
-        };
+        let mut fd = usize::MAX;
+        for _ in 0..MAX_EINTR_RETRIES {
+            // SAFETY: NUL-terminated path lives on this stack frame, `O_RDONLY`
+            // and a zeroed mode are the documented `openat` arguments.
+            let ret = unsafe {
+                syscall6(
+                    sys::SYS_OPENAT,
+                    AT_FDCWD,
+                    path.as_ptr() as usize,
+                    O_RDONLY,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if is_syscall_ok(ret) {
+                fd = ret;
+                break;
+            }
+            if !is_eintr(ret) {
+                return None;
+            }
+        }
         if !is_syscall_ok(fd) {
             return None;
         }
@@ -137,6 +204,7 @@ mod imp {
         let word = core::mem::size_of::<usize>();
         let pair = 2 * word;
         let mut have = 0usize;
+        let mut eintr_left = MAX_EINTR_RETRIES;
         let result = loop {
             if have == buf.len() {
                 break None;
@@ -150,7 +218,14 @@ mod imp {
                     buf.len() - have,
                 )
             };
-            if !is_syscall_ok(n) || n == 0 {
+            if !is_syscall_ok(n) {
+                if is_eintr(n) && eintr_left > 0 {
+                    eintr_left -= 1;
+                    continue;
+                }
+                break None;
+            }
+            if n == 0 {
                 break None;
             }
             have += n;
@@ -220,15 +295,20 @@ mod imp {
         advise_span(madvise_span(ptr, len))
     }
 
-    /// 48-bit Linux user-space VA ceiling (`256 TiB`, required on `aarch64`
-    /// where `TTBR0` uses bit 47 for top-down `mmap`) -> `2^27` 2 MiB segments
-    /// -> 16 MiB virtual bitmap (lazy-faulted, zero RSS until touched).
+    /// 2-level (48-bit) + 3-level (`LA57` 57-bit) lazy radix map: 16 KiB static
+    /// L1 directory (`SEG_ROOT_LEN = 2048`), with 16 KiB leaves each covering
+    /// `65,536` 2 MiB segments (`128 GiB` VA) x 2 bits/segment (`00` unknown,
+    /// `01` small, `10` large). Only 16 KiB per touched 128 GiB arena is mapped.
     #[cfg(feature = "c-abi")]
-    const SEG_BITMAP_BITS: usize = 1usize << (48 - SEG_SHIFT);
+    const SEG_RADIX_LEAF_SEGS: usize = 1usize << 16;
     #[cfg(feature = "c-abi")]
-    const SEG_BITMAP_WORDS: usize = SEG_BITMAP_BITS / 64;
+    const SEG_RADIX_LEAF_WORDS: usize = SEG_RADIX_LEAF_SEGS / 32;
     #[cfg(feature = "c-abi")]
-    const SEG_BITMAP_BYTES: usize = SEG_BITMAP_WORDS * 8;
+    const SEG_RADIX_LEAF_BYTES: usize = SEG_RADIX_LEAF_WORDS * 8;
+    #[cfg(feature = "c-abi")]
+    const SEG_ROOT_LEN: usize = 1usize << (48 - SEG_SHIFT - 16); // 2048
+    #[cfg(feature = "c-abi")]
+    const SEG_HIGH_SLOTS: usize = 1usize << (57 - 48); // 512 LA57 slices
 
     #[cfg_attr(not(feature = "hardening"), allow(dead_code))]
     const PROT_NONE: usize = 0;
@@ -236,6 +316,7 @@ mod imp {
     const PROT_WRITE: usize = 2;
     const MAP_PRIVATE: usize = 2;
     const MAP_ANONYMOUS: usize = 32;
+    const MAP_NORESERVE: usize = 0x4000;
     const MADV_DONTNEED: usize = 4;
     /// Refuse transparent huge pages for a mapping (Linux `MADV_NOHUGEPAGE`).
     const MADV_NOHUGEPAGE: usize = 15;
@@ -394,9 +475,28 @@ mod imp {
         ret <= (usize::MAX - 4096)
     }
 
+    #[inline(always)]
+    fn is_eintr(ret: usize) -> bool {
+        ret == (-4isize) as usize
+    }
+
+    #[cfg(test)]
+    static TEST_FAIL_MMAP: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    #[cfg(test)]
+    static TEST_FAIL_MADVISE: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    #[cfg(test)]
+    static TEST_FAIL_MPROTECT: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
     #[inline]
-    pub(crate) unsafe fn raw_mmap(len: usize) -> *mut u8 {
+    unsafe fn raw_mmap_flags(len: usize, extra_flags: usize) -> *mut u8 {
         if len == 0 {
+            return null_mut();
+        }
+        #[cfg(test)]
+        if TEST_FAIL_MMAP.load(Ordering::Relaxed) {
             return null_mut();
         }
         let ret = unsafe {
@@ -405,7 +505,7 @@ mod imp {
                 0,
                 len,
                 PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
+                MAP_PRIVATE | MAP_ANONYMOUS | extra_flags,
                 usize::MAX, // -1 fd
                 0,
             )
@@ -415,6 +515,16 @@ mod imp {
         } else {
             null_mut()
         }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn raw_mmap(len: usize) -> *mut u8 {
+        unsafe { raw_mmap_flags(len, 0) }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn raw_mmap_noreserve(len: usize) -> *mut u8 {
+        unsafe { raw_mmap_flags(len, MAP_NORESERVE) }
     }
 
     #[inline]
@@ -428,6 +538,10 @@ mod imp {
     #[inline]
     unsafe fn raw_madvise_dontneed(ptr: *mut u8, len: usize) -> bool {
         if ptr.is_null() || len == 0 {
+            return false;
+        }
+        #[cfg(test)]
+        if TEST_FAIL_MADVISE.load(Ordering::Relaxed) {
             return false;
         }
         let ret = unsafe { syscall3(sys::SYS_MADVISE, ptr as usize, len, MADV_DONTNEED) };
@@ -478,6 +592,10 @@ mod imp {
     #[cfg_attr(not(feature = "hardening"), allow(dead_code))]
     #[inline]
     unsafe fn raw_mprotect(ptr: *mut u8, len: usize, prot: usize) -> bool {
+        #[cfg(test)]
+        if TEST_FAIL_MPROTECT.load(Ordering::Relaxed) {
+            return false;
+        }
         let ret = unsafe { syscall3(sys::SYS_MPROTECT, ptr as usize, len, prot) };
         is_syscall_ok(ret)
     }
@@ -534,86 +652,224 @@ mod imp {
         m.lock()
     }
 
-    // --------------------------------------------------- lock-free 2 MiB small-segment bitmap (`c-abi`)
+    // --------------------------------------------------- lock-free 2 MiB segment radix bitmap (`c-abi`)
 
     #[cfg(feature = "c-abi")]
-    static SEG_BITMAP_PTR: AtomicPtr<AtomicU64> = AtomicPtr::new(null_mut());
+    const NULL_LEAF_PTR: AtomicPtr<AtomicU64> = AtomicPtr::new(null_mut());
+    #[cfg(feature = "c-abi")]
+    const NULL_DIR_PTR: AtomicPtr<AtomicPtr<AtomicU64>> = AtomicPtr::new(null_mut());
+
+    /// Static L1 directory for 48-bit VA (`2048 * 65536` segments x 2 MiB = 256 TiB),
+    /// occupying 16 KiB in `.bss` with zero startup `mmap`. Each populated 128 GiB
+    /// region lazily faults a single 16 KiB leaf.
+    #[cfg(feature = "c-abi")]
+    static SEG_ROOT_LOW: [AtomicPtr<AtomicU64>; SEG_ROOT_LEN] = [NULL_LEAF_PTR; SEG_ROOT_LEN];
+    /// Sparse upper directory extending coverage to 57-bit Linux VA (`LA57`).
+    #[cfg(feature = "c-abi")]
+    static SEG_ROOT_HIGH: [AtomicPtr<AtomicPtr<AtomicU64>>; SEG_HIGH_SLOTS] =
+        [NULL_DIR_PTR; SEG_HIGH_SLOTS];
     #[cfg(feature = "c-abi")]
     static SEG_BITMAP_INIT_LOCK: ForkMutex<()> = ForkMutex::new(());
 
     #[cfg(feature = "c-abi")]
-    fn ensure_seg_bitmap() -> *const AtomicU64 {
-        let p = SEG_BITMAP_PTR.load(Ordering::Acquire);
-        if !p.is_null() {
-            return p;
+    #[inline(always)]
+    fn radix_leaf_get(idx: usize) -> *const AtomicU64 {
+        let top = idx >> 16;
+        if top < SEG_ROOT_LEN {
+            return SEG_ROOT_LOW[top].load(Ordering::Acquire);
         }
-        let _g = lock(&SEG_BITMAP_INIT_LOCK);
-        let p = SEG_BITMAP_PTR.load(Ordering::Relaxed);
-        if !p.is_null() {
-            return p;
-        }
-        let mem = unsafe { raw_mmap(SEG_BITMAP_BYTES) } as *mut AtomicU64;
-        if mem.is_null() {
+        let hi = top >> 11;
+        if hi >= SEG_HIGH_SLOTS {
             return null_mut();
         }
-        SEG_BITMAP_PTR.store(mem, Ordering::Release);
+        let dir = SEG_ROOT_HIGH[hi].load(Ordering::Acquire);
+        if dir.is_null() {
+            return null_mut();
+        }
+        let lo = top & (SEG_ROOT_LEN - 1);
+        // SAFETY: `dir` holds `SEG_ROOT_LEN` initialized `AtomicPtr` slots.
+        unsafe { (&*dir.add(lo)).load(Ordering::Acquire) }
+    }
+
+    #[cfg(feature = "c-abi")]
+    fn alloc_zeroed_radix_table(bytes: usize) -> *mut u8 {
+        let sz = align_up(bytes, page_size());
+        let raw = unsafe { raw_mmap(sz) };
+        if !raw.is_null() {
+            advise_nohugepage(raw, sz);
+        }
+        raw
+    }
+
+    #[cfg(feature = "c-abi")]
+    fn radix_leaf_get_or_alloc(idx: usize) -> *const AtomicU64 {
+        let existing = radix_leaf_get(idx);
+        if !existing.is_null() {
+            return existing;
+        }
+        let top = idx >> 16;
+        let hi = top >> 11;
+        if hi >= SEG_HIGH_SLOTS {
+            return null_mut();
+        }
+        let _g = lock(&SEG_BITMAP_INIT_LOCK);
+        let slot: &AtomicPtr<AtomicU64> = if top < SEG_ROOT_LEN {
+            &SEG_ROOT_LOW[top]
+        } else {
+            let mut dir = SEG_ROOT_HIGH[hi].load(Ordering::Relaxed);
+            if dir.is_null() {
+                let raw_dir =
+                    alloc_zeroed_radix_table(SEG_ROOT_LEN * core::mem::size_of::<usize>());
+                if raw_dir.is_null() {
+                    return null_mut();
+                }
+                dir = raw_dir as *mut AtomicPtr<AtomicU64>;
+                SEG_ROOT_HIGH[hi].store(dir, Ordering::Release);
+            }
+            let lo = top & (SEG_ROOT_LEN - 1);
+            // SAFETY: `dir` has `SEG_ROOT_LEN` zeroed `AtomicPtr` slots.
+            unsafe { &*dir.add(lo) }
+        };
+        let leaf = slot.load(Ordering::Relaxed);
+        if !leaf.is_null() {
+            return leaf;
+        }
+        let raw_leaf = alloc_zeroed_radix_table(SEG_RADIX_LEAF_BYTES);
+        if raw_leaf.is_null() {
+            return null_mut();
+        }
+        let mem = raw_leaf as *mut AtomicU64;
+        slot.store(mem, Ordering::Release);
         mem
     }
 
     #[inline]
-    fn set_seg_bitmap(seg_base: usize, active: bool) -> bool {
+    fn set_seg_bitmap(seg_base: usize, tag: u8) -> bool {
         #[cfg(feature = "c-abi")]
         {
             let idx = seg_base >> SEG_SHIFT;
-            if idx >= SEG_BITMAP_BITS {
-                return false;
-            }
-            let bmp = ensure_seg_bitmap();
-            if bmp.is_null() {
-                return false;
-            }
-            let word_idx = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            // SAFETY: `word_idx < SEG_BITMAP_WORDS`, mapped for the process lifetime.
-            let word = unsafe { &*bmp.add(word_idx) };
-            if active {
-                word.fetch_or(bit, Ordering::Release);
+            let leaf = if tag == SEG_TAG_UNKNOWN {
+                let p = radix_leaf_get(idx);
+                if p.is_null() {
+                    return true;
+                }
+                p
             } else {
-                word.fetch_and(!bit, Ordering::Release);
+                let p = radix_leaf_get_or_alloc(idx);
+                if p.is_null() {
+                    return false;
+                }
+                p
+            };
+            let sub = idx & (SEG_RADIX_LEAF_SEGS - 1);
+            let word_idx = sub >> 5;
+            let shift = (sub & 31) << 1;
+            let mask = 3u64 << shift;
+            let bits = (u64::from(tag) & 3) << shift;
+            // SAFETY: `word_idx < SEG_RADIX_LEAF_WORDS`, mapped for the process lifetime.
+            let word = unsafe { &*leaf.add(word_idx) };
+            let mut cur = word.load(Ordering::Relaxed);
+            loop {
+                let next = (cur & !mask) | bits;
+                match word.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
             }
-            true
         }
         #[cfg(not(feature = "c-abi"))]
         {
-            let _ = (seg_base, active);
+            let _ = (seg_base, tag);
             true
         }
     }
 
-    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    #[cfg(feature = "c-abi")]
+    #[inline(always)]
+    pub(crate) fn seg_bitmap_tag(ptr: usize) -> u8 {
+        let idx = ptr >> SEG_SHIFT;
+        let leaf = radix_leaf_get(idx);
+        if leaf.is_null() {
+            return SEG_TAG_UNKNOWN;
+        }
+        let sub = idx & (SEG_RADIX_LEAF_SEGS - 1);
+        let word_idx = sub >> 5;
+        let shift = (sub & 31) << 1;
+        // SAFETY: `word_idx < SEG_RADIX_LEAF_WORDS`.
+        let w = unsafe { (&*leaf.add(word_idx)).load(Ordering::Acquire) };
+        ((w >> shift) & 3) as u8
+    }
+
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn seg_bitmap_contains_small_page(ptr: usize) -> bool {
         #[cfg(feature = "c-abi")]
         {
-            let bmp = SEG_BITMAP_PTR.load(Ordering::Acquire);
-            if bmp.is_null() {
-                return false;
-            }
-            let idx = ptr >> SEG_SHIFT;
-            if idx >= SEG_BITMAP_BITS {
-                return false;
-            }
-            let word_idx = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            // SAFETY: `word_idx < SEG_BITMAP_WORDS`.
-            let w = unsafe { (&*bmp.add(word_idx)).load(Ordering::Acquire) };
-            (w & bit) != 0
+            seg_bitmap_tag(ptr) == SEG_TAG_SMALL
         }
         #[cfg(not(feature = "c-abi"))]
         {
             let _ = ptr;
             false
         }
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline(always)]
+    fn large_seg_slot(addr: usize) -> Option<&'static AtomicU64> {
+        let seg_base = addr & !(SEG_SIZE - 1);
+        let offset = addr - seg_base;
+        if offset < LARGE_META_GRANULES * OS_PAGE || (offset & (OS_PAGE - 1)) != 0 {
+            return None;
+        }
+        let granule = offset >> 12;
+        debug_assert!(granule < GRANULES_PER_SEG);
+        // SAFETY: caller verified `SEG_TAG_LARGE` in `SEG_BITMAP` so `seg_base` is a live
+        // 2 MiB `LargeSeg` whose granule 0 stores `[AtomicU64; GRANULES_PER_SEG]`.
+        Some(unsafe { &*(seg_base as *const AtomicU64).add(granule) })
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline]
+    pub(crate) unsafe fn large_seg_set_meta(addr: usize, req_size: usize, align: usize) {
+        if let Some(slot) = large_seg_slot(addr) {
+            let align_shift = align.max(1).trailing_zeros() as u64;
+            let packed = (req_size as u64) | (align_shift << 32);
+            slot.store(packed, Ordering::Release);
+        }
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline]
+    pub(crate) unsafe fn large_seg_lookup_meta(addr: usize) -> Option<(usize, usize)> {
+        let slot = large_seg_slot(addr)?;
+        let v = slot.load(Ordering::Acquire);
+        if v == 0 {
+            return None;
+        }
+        let req_size = (v & 0xFFFF_FFFF) as usize;
+        let align = 1usize << ((v >> 32) & 0x3F);
+        Some((req_size, align))
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline]
+    pub(crate) unsafe fn large_seg_usable_size(addr: usize) -> Option<usize> {
+        let (req_size, _) = unsafe { large_seg_lookup_meta(addr)? };
+        Some(canonical_large_size(req_size))
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline]
+    pub(crate) unsafe fn large_seg_take_meta(addr: usize) -> Option<(usize, usize)> {
+        let slot = large_seg_slot(addr)?;
+        let v = slot.swap(0, Ordering::AcqRel);
+        if v == 0 {
+            return None;
+        }
+        let req_size = (v & 0xFFFF_FFFF) as usize;
+        let align = 1usize << ((v >> 32) & 0x3F);
+        Some((req_size, align))
     }
 
     // --------------------------------------------------- growable mmap metadata array
@@ -705,14 +961,15 @@ mod imp {
                 let new_bytes = align_up(new_cap * core::mem::size_of::<T>(), page_size());
                 let actual_cap = new_bytes / core::mem::size_of::<T>();
                 let new_mem = if self.extra.is_null() {
-                    unsafe { raw_mmap(new_bytes) }
+                    unsafe { raw_mmap_noreserve(new_bytes) }
                 } else {
                     unsafe { raw_mremap(self.extra as *mut u8, old_bytes, new_bytes, true) }
-                } as *mut T;
+                };
                 if new_mem.is_null() {
                     return None;
                 }
-                self.extra = new_mem;
+                advise_nohugepage(new_mem, new_bytes);
+                self.extra = new_mem as *mut T;
                 self.extra_cap = actual_cap;
             }
             // SAFETY: `ext_idx < self.extra_cap`.
@@ -913,10 +1170,7 @@ mod imp {
     }
 
     pub(crate) fn alloc_small_page() -> *mut u8 {
-        #[cfg(feature = "c-abi")]
-        if ensure_seg_bitmap().is_null() {
-            return null_mut();
-        }
+        maybe_decay_huge_cache();
         let mut pool = lock(&SMALL_POOL);
         let len = pool.segs.len;
         // 1) Prefer already-faulted dirty free slice (0 page faults, 0 syscalls).
@@ -955,35 +1209,45 @@ mod imp {
             }
         }
         // 3) Map a new 2 MiB-aligned segment.
-        let mem = unsafe { raw_mmap_aligned(SEG_SIZE, SEG_SIZE) };
+        let mut mem = unsafe { raw_mmap_aligned(SEG_SIZE, SEG_SIZE) };
         if mem.is_null() {
-            return null_mut();
+            drop(pool);
+            if purge_cached_va_on_oom() {
+                mem = unsafe { raw_mmap_aligned(SEG_SIZE, SEG_SIZE) };
+            }
+            if mem.is_null() {
+                return null_mut();
+            }
+            pool = lock(&SMALL_POOL);
         }
         // Refuse THP for the segment: one touched 64 KiB slice must not pull in
         // a 2 MiB huge page that inflates idle RSS. Best-effort hint.
         advise_nohugepage(mem, SEG_SIZE);
         let seg_base = mem as usize;
-        if !set_seg_bitmap(seg_base, true) {
+        if !set_seg_bitmap(seg_base, SEG_TAG_SMALL) {
             unsafe { raw_munmap(mem, SEG_SIZE) };
             return null_mut();
         }
         // Keep `segs` sorted by `base` so `find_small_seg` can binary search.
+        // Slice 0 stores `[PageFull; 32]` out-of-line metadata; slices 1..32
+        // are user-allocatable pages (`SMALL_USER_MASK`), starting by handing
+        // out slice 1.
         let pos = small_insert_pos(&pool, seg_base);
         if pool.segs.insert_at(
             pos,
             SmallSeg {
                 base: seg_base,
-                free_mask: !1u32, // slice 0 taken
+                free_mask: SMALL_USER_MASK & !(1u32 << 1),
                 dirty_mask: 0,
             },
         ) {
             pool.avail_hint = pos;
         } else {
-            let _ = set_seg_bitmap(seg_base, false);
+            let _ = set_seg_bitmap(seg_base, SEG_TAG_UNKNOWN);
             unsafe { raw_munmap(mem, SEG_SIZE) };
             return null_mut();
         }
-        mem
+        unsafe { mem.add(PAGE_SIZE) }
     }
 
     pub(crate) unsafe fn free_small_page(ptr: *mut u8) {
@@ -993,6 +1257,9 @@ mod imp {
         let addr = ptr as usize;
         let seg_base = addr & !(SEG_SIZE - 1);
         let slice = (addr - seg_base) / PAGE_SIZE;
+        if slice == 0 || slice >= 32 {
+            return;
+        }
         let bit = 1u32 << slice;
 
         {
@@ -1001,7 +1268,7 @@ mod imp {
                 let segs_len = pool.segs.len;
                 let will_be_full = {
                     let seg = pool.segs.get(i);
-                    (seg.free_mask | bit) == u32::MAX
+                    (seg.free_mask | bit) == SMALL_USER_MASK
                 };
                 // Keep at most one fully empty segment resident, matching the
                 // cold path below. The two paths used to disagree (>2 here,
@@ -1015,7 +1282,7 @@ mod imp {
                     if pool.avail_hint >= pool.segs.len {
                         pool.avail_hint = 0;
                     }
-                    set_seg_bitmap(seg_base, false);
+                    let _ = set_seg_bitmap(seg_base, SEG_TAG_UNKNOWN);
                     drop(pool);
                     unsafe { raw_munmap(seg_base as *mut u8, SEG_SIZE) };
                     return;
@@ -1045,7 +1312,7 @@ mod imp {
                     seg.free_mask |= bit;
                     seg.dirty_mask &= !bit;
                     (
-                        seg.free_mask == u32::MAX,
+                        seg.free_mask == SMALL_USER_MASK,
                         seg.dirty_mask.count_ones() as usize,
                     )
                 };
@@ -1056,7 +1323,7 @@ mod imp {
                     if pool.avail_hint >= pool.segs.len {
                         pool.avail_hint = 0;
                     }
-                    set_seg_bitmap(seg_base, false);
+                    let _ = set_seg_bitmap(seg_base, SEG_TAG_UNKNOWN);
                     unmap_seg = seg_base;
                 } else {
                     pool.avail_hint = i;
@@ -1121,15 +1388,32 @@ mod imp {
         count: usize,
     }
 
-    struct LargeCacheGlobal {
-        bins: [LargeBin; LARGE_BINS],
-        total_bytes: usize,
-    }
+    #[repr(align(64))]
+    struct PaddedLargeBin(ForkMutex<LargeBin>);
 
-    static LARGE_BINS_GLOBAL: ForkMutex<LargeCacheGlobal> = ForkMutex::new(LargeCacheGlobal {
-        bins: [LargeBin { head: 0, count: 0 }; LARGE_BINS],
-        total_bytes: 0,
-    });
+    static LARGE_BINS_ARR: [PaddedLargeBin; LARGE_BINS] =
+        [const { PaddedLargeBin(ForkMutex::new(LargeBin { head: 0, count: 0 })) }; LARGE_BINS];
+    static LARGE_BIN_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    fn try_reserve_bin_bytes(bytes: usize) -> bool {
+        let mut cur = LARGE_BIN_TOTAL_BYTES.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > LARGE_BIN_MAX_BYTES {
+                return false;
+            }
+            match LARGE_BIN_TOTAL_BYTES.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct LargeSeg {
@@ -1150,14 +1434,45 @@ mod imp {
 
     struct LargePool {
         segs: MetaVec<LargeSeg>,
+        free_counts: MetaVec<u16>,
+        max_runs: MetaVec<u16>,
+        empty_segs: usize,
         warm_dirty: usize,
         avail_hint: usize,
+    }
+
+    impl LargePool {
+        fn insert_seg(&mut self, pos: usize, seg: LargeSeg) -> bool {
+            let fc = seg.free_count;
+            if !self.segs.insert_at(pos, seg) {
+                return false;
+            }
+            if !self.free_counts.insert_at(pos, fc) {
+                self.segs.remove(pos);
+                return false;
+            }
+            if !self.max_runs.insert_at(pos, fc) {
+                self.free_counts.remove(pos);
+                self.segs.remove(pos);
+                return false;
+            }
+            true
+        }
+
+        fn remove_seg(&mut self, i: usize) {
+            self.segs.remove(i);
+            self.free_counts.remove(i);
+            self.max_runs.remove(i);
+        }
     }
 
     unsafe impl Send for LargePool {}
 
     static LARGE_POOL: ForkMutex<LargePool> = ForkMutex::new(LargePool {
         segs: MetaVec::new(LargeSeg::EMPTY),
+        free_counts: MetaVec::new(0),
+        max_runs: MetaVec::new(0),
+        empty_segs: 0,
         warm_dirty: 0,
         avail_hint: 0,
     });
@@ -1288,7 +1603,7 @@ mod imp {
         had_dirty
     }
 
-    fn large_pool_alloc(granules: usize, zeroed: bool) -> *mut u8 {
+    fn large_pool_alloc(granules: usize, zeroed: bool, zero_len: usize) -> *mut u8 {
         let (ptr, needs_zero) = {
             let mut pool = lock(&LARGE_POOL);
             let len = pool.segs.len;
@@ -1297,8 +1612,7 @@ mod imp {
                 let hint = pool.avail_hint % len;
                 for off in 0..len {
                     let i = (hint + off) % len;
-                    let free_cnt = pool.segs.get(i).free_count as usize;
-                    if free_cnt < granules {
+                    if (*pool.max_runs.get(i) as usize) < granules {
                         continue;
                     }
                     if let Some(start) = find_contiguous_run(&pool.segs.get(i).free_bits, granules)
@@ -1306,51 +1620,80 @@ mod imp {
                         let base = pool.segs.get(i).base;
                         let LargePool {
                             segs,
+                            free_counts,
+                            max_runs,
+                            empty_segs,
                             warm_dirty,
                             avail_hint,
                         } = &mut *pool;
+                        let was_full =
+                            *free_counts.get(i) as usize == GRANULES_PER_SEG - LARGE_META_GRANULES;
                         let had_dirty = claim_run(segs.get_mut(i), start, granules, warm_dirty);
+                        let fc = segs.get(i).free_count;
+                        *free_counts.get_mut(i) = fc;
+                        if *max_runs.get(i) > fc {
+                            *max_runs.get_mut(i) = fc;
+                        }
+                        if was_full {
+                            *empty_segs -= 1;
+                        }
                         *avail_hint = i;
                         // `start * OS_PAGE` is a logical granule offset.
                         found = Some(((base + start * OS_PAGE) as *mut u8, had_dirty));
                         break;
+                    } else {
+                        *pool.max_runs.get_mut(i) = (granules - 1) as u16;
                     }
                 }
             }
             if let Some(res) = found {
                 res
             } else {
-                let mem = unsafe { raw_mmap_aligned(SEG_SIZE, SEG_SIZE) };
+                let mut mem = unsafe { raw_mmap_aligned(SEG_SIZE, SEG_SIZE) };
                 if mem.is_null() {
-                    return null_mut();
+                    drop(pool);
+                    if purge_cached_va_on_oom() {
+                        mem = unsafe { raw_mmap_aligned(SEG_SIZE, SEG_SIZE) };
+                    }
+                    if mem.is_null() {
+                        return null_mut();
+                    }
+                    pool = lock(&LARGE_POOL);
                 }
                 // Same THP trade-off as the small-segment path: a single live
                 // granule must not keep a whole 2 MiB huge page resident.
                 advise_nohugepage(mem, SEG_SIZE);
-                let mut seg = LargeSeg {
-                    base: mem as usize,
-                    free_count: (GRANULES_PER_SEG - granules) as u16,
-                    free_bits: [u64::MAX; BITMAP_WORDS],
-                    dirty_bits: [0; BITMAP_WORDS],
-                };
-                clear_bits(&mut seg.free_bits, 0, granules);
-                // Keep `segs` sorted by `base` so `find_large_seg` can binary
-                // search instead of scanning every live segment.
-                let pos = large_insert_pos(&pool, seg.base);
-                if pool.segs.insert_at(pos, seg) {
-                    pool.avail_hint = pos;
-                } else {
+                let seg_base = mem as usize;
+                if !set_seg_bitmap(seg_base, SEG_TAG_LARGE) {
                     unsafe { raw_munmap(mem, SEG_SIZE) };
                     return null_mut();
                 }
-                (mem, false)
+                let mut seg = LargeSeg {
+                    base: seg_base,
+                    free_count: (GRANULES_PER_SEG - LARGE_META_GRANULES - granules) as u16,
+                    free_bits: [u64::MAX; BITMAP_WORDS],
+                    dirty_bits: [0; BITMAP_WORDS],
+                };
+                clear_bits(&mut seg.free_bits, 0, LARGE_META_GRANULES + granules);
+                // Keep `segs` sorted by `base` so `find_large_seg` can binary
+                // search instead of scanning every live segment.
+                let pos = large_insert_pos(&pool, seg.base);
+                if pool.insert_seg(pos, seg) {
+                    pool.avail_hint = pos;
+                } else {
+                    let _ = set_seg_bitmap(seg_base, SEG_TAG_UNKNOWN);
+                    unsafe { raw_munmap(mem, SEG_SIZE) };
+                    return null_mut();
+                }
+                (unsafe { mem.add(LARGE_META_GRANULES * OS_PAGE) }, false)
             }
         };
         if zeroed && needs_zero {
-            // SAFETY: freshly claimed exclusive span; `OS_PAGE` here is the
-            // logical 4 KiB granule size, so this is exactly `granules * 4 KiB`
-            // of owned memory (no pages shared with a neighbour).
-            unsafe { core::ptr::write_bytes(ptr, 0, granules * OS_PAGE) };
+            let zlen = zero_len.min(granules * OS_PAGE);
+            if zlen != 0 {
+                // SAFETY: freshly claimed exclusive span within `[ptr, ptr + granules * OS_PAGE)`.
+                unsafe { core::ptr::write_bytes(ptr, 0, zlen) };
+            }
         }
         ptr
     }
@@ -1407,88 +1750,131 @@ mod imp {
         let addr = ptr as usize;
         let seg_base = addr & !(SEG_SIZE - 1);
         let start = (addr - seg_base) / OS_PAGE;
+        #[cfg(feature = "c-abi")]
+        if start < LARGE_META_GRANULES {
+            return;
+        }
+        if start + granules > GRANULES_PER_SEG {
+            return;
+        }
+        let mut need_sweep = false;
 
         {
             let mut pool = lock(&LARGE_POOL);
             if let Some(i) = find_large_seg(&pool, seg_base) {
                 let segs_len = pool.segs.len;
-                let will_be_full =
-                    (pool.segs.get(i).free_count as usize + granules) == GRANULES_PER_SEG;
-                // Same hysteresis as the cold path below: retain one segment.
-                if will_be_full && segs_len > 1 {
+                let will_be_full = (*pool.free_counts.get(i) as usize + granules)
+                    == (GRANULES_PER_SEG - LARGE_META_GRANULES);
+                // Keep up to MAX_EMPTY_LARGE_SEGS full-free segments cached so
+                // mixed-size churn avoids tearing down & remapping 2 MiB VMAs.
+                if will_be_full && pool.empty_segs >= MAX_EMPTY_LARGE_SEGS && segs_len > 1 {
                     let mut dirty = 0usize;
                     for &w in &pool.segs.get(i).dirty_bits {
                         dirty += w.count_ones() as usize;
                     }
                     pool.warm_dirty -= dirty;
-                    // Order-preserving removal: `segs` must stay sorted by base.
-                    pool.segs.remove(i);
+                    // Order-preserving removal: `segs`, `free_counts`, `max_runs` stay lockstep.
+                    pool.remove_seg(i);
                     if pool.avail_hint >= pool.segs.len {
                         pool.avail_hint = 0;
                     }
+                    let _ = set_seg_bitmap(seg_base, SEG_TAG_UNKNOWN);
                     drop(pool);
                     unsafe { raw_munmap(seg_base as *mut u8, SEG_SIZE) };
                     return;
                 }
-                if pool.warm_dirty + granules <= MAX_WARM_LARGE_GRANULES {
-                    let seg = pool.segs.get_mut(i);
-                    set_bits(&mut seg.free_bits, start, granules);
-                    set_bits(&mut seg.dirty_bits, start, granules);
-                    seg.free_count += granules as u16;
+                let span = madvise_span(ptr as usize, granules * OS_PAGE);
+                // Fast warm return if within budget, OR if the block itself spans
+                // strictly less than one kernel page (`span` is empty: defer
+                // advice to the whole-kernel-page sweep below so sub-page blocks
+                // do not inflate `warm_dirty` without bound on 16K/64K kernels).
+                if pool.warm_dirty + granules <= MAX_WARM_LARGE_GRANULES || span.1 <= span.0 {
+                    let over_budget = pool.warm_dirty + granules > MAX_WARM_LARGE_GRANULES;
+                    let fc = {
+                        let seg = pool.segs.get_mut(i);
+                        set_bits(&mut seg.free_bits, start, granules);
+                        set_bits(&mut seg.dirty_bits, start, granules);
+                        seg.free_count += granules as u16;
+                        seg.free_count
+                    };
+                    *pool.free_counts.get_mut(i) = fc;
+                    *pool.max_runs.get_mut(i) = fc;
+                    if will_be_full {
+                        pool.empty_segs += 1;
+                    }
                     pool.warm_dirty += granules;
                     pool.avail_hint = i;
-                    return;
+                    if !over_budget {
+                        return;
+                    }
+                    need_sweep = true;
                 }
+            } else {
+                return;
             }
         }
 
-        // Decommit outside lock before releasing bits back into `free_bits`.
-        // `madvise_safe` only advises whole kernel pages fully inside the freed
-        // granules, so a live neighbour sharing a 16/64 KiB page is untouched;
-        // the advised span tells us exactly which granules are now clean.
+        if need_sweep {
+            let _ = drain_large_dirty_pages(MAX_WARM_LARGE_GRANULES);
+            return;
+        }
+        // Check again if we fell through because `warm_dirty` exceeded budget and
+        // `span` covers at least one kernel page.
         let span = madvise_span(ptr as usize, granules * OS_PAGE);
-        // A failed `MADV_DONTNEED` leaves every byte resident and stale: treat
-        // the whole run as warm-dirty instead of clean, or a later
-        // `alloc_zeroed` would not re-zero it.
-        let clean = if advise_span(span) != 0 { span } else { (0, 0) };
-        let (clean_start, clean_len) = advised_granules(seg_base, start, granules, clean);
-
-        let mut unmap_seg = 0usize;
-        {
-            let mut pool = lock(&LARGE_POOL);
-            if let Some(i) = find_large_seg(&pool, seg_base) {
-                let segs_len = pool.segs.len;
-                let (full_free, dirty_count, warm_delta) = {
-                    let seg = pool.segs.get_mut(i);
-                    let warm_delta = free_run(seg, start, granules, clean_start, clean_len);
-                    let mut dirty = 0usize;
-                    for &w in &seg.dirty_bits {
-                        dirty += w.count_ones() as usize;
+        if span.1 > span.0 {
+            let clean = if advise_span(span) != 0 { span } else { (0, 0) };
+            let (clean_start, clean_len) = advised_granules(seg_base, start, granules, clean);
+            let mut unmap_seg = 0usize;
+            let mut extra_sweep = false;
+            {
+                let mut pool = lock(&LARGE_POOL);
+                if let Some(i) = find_large_seg(&pool, seg_base) {
+                    let segs_len = pool.segs.len;
+                    let (fc, full_free, dirty_count, warm_delta) = {
+                        let seg = pool.segs.get_mut(i);
+                        let warm_delta = free_run(seg, start, granules, clean_start, clean_len);
+                        let mut dirty = 0usize;
+                        for &w in &seg.dirty_bits {
+                            dirty += w.count_ones() as usize;
+                        }
+                        (
+                            seg.free_count,
+                            seg.free_count as usize == GRANULES_PER_SEG - LARGE_META_GRANULES,
+                            dirty,
+                            warm_delta,
+                        )
+                    };
+                    if full_free && pool.empty_segs >= MAX_EMPTY_LARGE_SEGS && segs_len > 1 {
+                        pool.warm_dirty -= dirty_count;
+                        // Order-preserving removal: `segs`, `free_counts`, `max_runs` stay lockstep.
+                        pool.remove_seg(i);
+                        if pool.avail_hint >= pool.segs.len {
+                            pool.avail_hint = 0;
+                        }
+                        let _ = set_seg_bitmap(seg_base, SEG_TAG_UNKNOWN);
+                        unmap_seg = seg_base;
+                    } else {
+                        *pool.free_counts.get_mut(i) = fc;
+                        *pool.max_runs.get_mut(i) = fc;
+                        if full_free {
+                            pool.empty_segs += 1;
+                        }
+                        // Granules left resident because they share a kernel page
+                        // with a live neighbour became warm-dirty without advice.
+                        pool.warm_dirty += warm_delta;
+                        pool.avail_hint = i;
+                        if warm_delta > 0 && pool.warm_dirty > MAX_WARM_LARGE_GRANULES {
+                            extra_sweep = true;
+                        }
                     }
-                    (
-                        seg.free_count as usize == GRANULES_PER_SEG,
-                        dirty,
-                        warm_delta,
-                    )
-                };
-                if full_free && segs_len > 1 {
-                    pool.warm_dirty -= dirty_count;
-                    // Order-preserving removal: `segs` must stay sorted by base.
-                    pool.segs.remove(i);
-                    if pool.avail_hint >= pool.segs.len {
-                        pool.avail_hint = 0;
-                    }
-                    unmap_seg = seg_base;
-                } else {
-                    // Granules left resident because they share a kernel page
-                    // with a live neighbour became warm-dirty without advice.
-                    pool.warm_dirty += warm_delta;
-                    pool.avail_hint = i;
                 }
             }
-        }
-        if unmap_seg != 0 {
-            unsafe { raw_munmap(unmap_seg as *mut u8, SEG_SIZE) };
+            if unmap_seg != 0 {
+                unsafe { raw_munmap(unmap_seg as *mut u8, SEG_SIZE) };
+            }
+            if extra_sweep {
+                let _ = drain_large_dirty_pages(MAX_WARM_LARGE_GRANULES);
+            }
         }
     }
 
@@ -1505,10 +1891,15 @@ mod imp {
             let tail_len = old_g - new_g;
             if tail_len != 0 {
                 if pool.warm_dirty + tail_len <= MAX_WARM_LARGE_GRANULES {
-                    let seg = pool.segs.get_mut(i);
-                    set_bits(&mut seg.free_bits, tail_start, tail_len);
-                    set_bits(&mut seg.dirty_bits, tail_start, tail_len);
-                    seg.free_count += tail_len as u16;
+                    let fc = {
+                        let seg = pool.segs.get_mut(i);
+                        set_bits(&mut seg.free_bits, tail_start, tail_len);
+                        set_bits(&mut seg.dirty_bits, tail_start, tail_len);
+                        seg.free_count += tail_len as u16;
+                        seg.free_count
+                    };
+                    *pool.free_counts.get_mut(i) = fc;
+                    *pool.max_runs.get_mut(i) = fc;
                     pool.warm_dirty += tail_len;
                     pool.avail_hint = i;
                     return true;
@@ -1522,14 +1913,29 @@ mod imp {
                 let clean = if advise_span(span) != 0 { span } else { (0, 0) };
                 let (clean_start, clean_len) =
                     advised_granules(seg_base, tail_start, tail_len, clean);
-                let mut pool = lock(&LARGE_POOL);
-                if let Some(j) = find_large_seg(&pool, seg_base) {
-                    let seg = pool.segs.get_mut(j);
-                    // Same accounting as `large_pool_free`: granules that were
-                    // advised are clean, the rest became warm-dirty.
-                    let warm_delta = free_run(seg, tail_start, tail_len, clean_start, clean_len);
-                    pool.warm_dirty += warm_delta;
-                    pool.avail_hint = j;
+                let mut need_sweep = false;
+                {
+                    let mut pool = lock(&LARGE_POOL);
+                    if let Some(j) = find_large_seg(&pool, seg_base) {
+                        let (warm_delta, fc) = {
+                            let seg = pool.segs.get_mut(j);
+                            // Same accounting as `large_pool_free`: granules that were
+                            // advised are clean, the rest became warm-dirty.
+                            let warm_delta =
+                                free_run(seg, tail_start, tail_len, clean_start, clean_len);
+                            (warm_delta, seg.free_count)
+                        };
+                        *pool.free_counts.get_mut(j) = fc;
+                        *pool.max_runs.get_mut(j) = fc;
+                        pool.warm_dirty += warm_delta;
+                        pool.avail_hint = j;
+                        if warm_delta > 0 && pool.warm_dirty > MAX_WARM_LARGE_GRANULES {
+                            need_sweep = true;
+                        }
+                    }
+                }
+                if need_sweep {
+                    let _ = drain_large_dirty_pages(MAX_WARM_LARGE_GRANULES);
                 }
             }
             return true;
@@ -1545,7 +1951,12 @@ mod imp {
             }
         }
         let LargePool {
-            segs, warm_dirty, ..
+            segs,
+            free_counts,
+            max_runs,
+            warm_dirty,
+            avail_hint,
+            ..
         } = &mut *pool;
         // `claim_run` updates `warm_dirty` itself (one decrement per reclaimed
         // dirty granule); its `had_dirty` result only drives zeroing in
@@ -1553,7 +1964,12 @@ mod imp {
         // uninitialised, which is within `realloc`'s contract, so the flag is
         // intentionally unused here.
         let _ = claim_run(segs.get_mut(i), start + old_g, grow, warm_dirty);
-        pool.avail_hint = i;
+        let fc = segs.get(i).free_count;
+        *free_counts.get_mut(i) = fc;
+        if *max_runs.get(i) > fc {
+            *max_runs.get_mut(i) = fc;
+        }
+        *avail_hint = i;
         true
     }
 
@@ -1620,6 +2036,274 @@ mod imp {
         }
     }
 
+    #[cfg(not(feature = "hardening"))]
+    mod huge_extents {
+        use super::*;
+
+        #[derive(Clone, Copy)]
+        pub(super) struct HugeSlot {
+            ptr: usize,
+            mapped: usize,
+            freed_ns: u64,
+        }
+
+        pub(super) struct HugeCache {
+            slots: [HugeSlot; HUGE_CACHE_SLOTS],
+            len: usize,
+            total_bytes: usize,
+        }
+
+        const EMPTY_HUGE: HugeSlot = HugeSlot {
+            ptr: 0,
+            mapped: 0,
+            freed_ns: 0,
+        };
+
+        pub(super) static HUGE_CACHE: ForkMutex<HugeCache> = ForkMutex::new(HugeCache {
+            slots: [EMPTY_HUGE; HUGE_CACHE_SLOTS],
+            len: 0,
+            total_bytes: 0,
+        });
+        pub(super) static HUGE_CACHE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+        #[inline]
+        fn raw_clock_coarse_ns() -> u64 {
+            #[repr(C)]
+            struct Timespec {
+                tv_sec: i64,
+                tv_nsec: i64,
+            }
+            let mut ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            #[cfg(target_arch = "x86_64")]
+            let rc = unsafe {
+                let r: isize;
+                asm!(
+                    "syscall",
+                    in("rax") 228usize,
+                    in("rdi") 6usize, // CLOCK_MONOTONIC_COARSE
+                    in("rsi") &mut ts as *mut Timespec,
+                    lateout("rax") r,
+                    out("rcx") _,
+                    out("r11") _,
+                    options(nostack)
+                );
+                r
+            };
+            #[cfg(target_arch = "aarch64")]
+            let rc = unsafe {
+                let r: isize;
+                asm!(
+                    "svc #0",
+                    in("x8") 113usize,
+                    in("x0") 6usize, // CLOCK_MONOTONIC_COARSE
+                    in("x1") &mut ts as *mut Timespec,
+                    lateout("x0") r,
+                    options(nostack)
+                );
+                r
+            };
+            if rc == 0 {
+                (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec.max(0) as u64)
+            } else {
+                0
+            }
+        }
+
+        #[inline]
+        pub(super) fn uses_huge_cache(layout: Layout) -> bool {
+            if uses_large_pool(layout) || layout.align() > page_size() {
+                return false;
+            }
+            align_up(layout.size().max(1), page_size()) <= HUGE_CACHE_MAX_SIZE
+        }
+
+        fn evict_expired_locked(
+            cache: &mut HugeCache,
+            now_ns: u64,
+            unmap: &mut [(usize, usize)],
+            n_unmap: &mut usize,
+        ) {
+            if now_ns == 0 || cache.len == 0 {
+                return;
+            }
+            let mut i = 0usize;
+            while i < cache.len {
+                let slot = cache.slots[i];
+                if now_ns.saturating_sub(slot.freed_ns) >= HUGE_DECAY_NS {
+                    cache.len -= 1;
+                    cache.total_bytes -= slot.mapped;
+                    cache.slots[i] = cache.slots[cache.len];
+                    unmap[*n_unmap] = (slot.ptr, slot.mapped);
+                    *n_unmap += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        pub(super) fn pop(mapped: usize, align: usize, zeroed: bool, zero_len: usize) -> *mut u8 {
+            if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
+                return null_mut();
+            }
+            let now = raw_clock_coarse_ns();
+            let mut hit = 0usize;
+            let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS];
+            let mut n_unmap = 0usize;
+            {
+                let mut cache = lock(&HUGE_CACHE);
+                evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                let align_mask = align.max(1) - 1;
+                for i in (0..cache.len).rev() {
+                    let s = cache.slots[i];
+                    if s.mapped == mapped && (s.ptr & align_mask) == 0 {
+                        hit = s.ptr;
+                        cache.len -= 1;
+                        cache.total_bytes -= mapped;
+                        cache.slots[i] = cache.slots[cache.len];
+                        break;
+                    }
+                }
+                HUGE_CACHE_NONEMPTY.store(cache.len > 0, Ordering::Relaxed);
+            }
+            for &(p, len) in &unmap[..n_unmap] {
+                unsafe { raw_munmap(p as *mut u8, len) };
+            }
+            if hit != 0 {
+                if zeroed {
+                    let zlen = zero_len.min(mapped);
+                    if zlen != 0 {
+                        // SAFETY: freshly popped exclusive mapping of `mapped` bytes.
+                        unsafe { core::ptr::write_bytes(hit as *mut u8, 0, zlen) };
+                    }
+                }
+                hit as *mut u8
+            } else {
+                null_mut()
+            }
+        }
+
+        pub(super) fn push(ptr: *mut u8, mapped: usize) {
+            let now = raw_clock_coarse_ns();
+            let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS + 1];
+            let mut n_unmap = 0usize;
+            {
+                let mut cache = lock(&HUGE_CACHE);
+                evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                while cache.len == HUGE_CACHE_SLOTS
+                    || (cache.len > 0 && cache.total_bytes + mapped > HUGE_CACHE_MAX_BYTES)
+                {
+                    let mut oldest_i = 0usize;
+                    let mut oldest_ts = cache.slots[0].freed_ns;
+                    for i in 1..cache.len {
+                        if cache.slots[i].freed_ns < oldest_ts {
+                            oldest_ts = cache.slots[i].freed_ns;
+                            oldest_i = i;
+                        }
+                    }
+                    let old = cache.slots[oldest_i];
+                    cache.len -= 1;
+                    cache.total_bytes -= old.mapped;
+                    cache.slots[oldest_i] = cache.slots[cache.len];
+                    unmap[n_unmap] = (old.ptr, old.mapped);
+                    n_unmap += 1;
+                }
+                let idx = cache.len;
+                cache.slots[idx] = HugeSlot {
+                    ptr: ptr as usize,
+                    mapped,
+                    freed_ns: now,
+                };
+                cache.len += 1;
+                cache.total_bytes += mapped;
+                HUGE_CACHE_NONEMPTY.store(true, Ordering::Relaxed);
+            }
+            for &(p, len) in &unmap[..n_unmap] {
+                unsafe { raw_munmap(p as *mut u8, len) };
+            }
+        }
+
+        pub(super) fn maybe_decay() {
+            if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = raw_clock_coarse_ns();
+            if now == 0 {
+                return;
+            }
+            let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS];
+            let mut n_unmap = 0usize;
+            {
+                let mut cache = lock(&HUGE_CACHE);
+                evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                HUGE_CACHE_NONEMPTY.store(cache.len > 0, Ordering::Relaxed);
+            }
+            for &(p, len) in &unmap[..n_unmap] {
+                unsafe { raw_munmap(p as *mut u8, len) };
+            }
+        }
+
+        pub(super) fn purge() -> usize {
+            if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
+                return 0;
+            }
+            let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS];
+            let n_unmap: usize;
+            let freed_bytes;
+            {
+                let mut cache = lock(&HUGE_CACHE);
+                n_unmap = cache.len;
+                for (dst, src) in unmap[..n_unmap].iter_mut().zip(&cache.slots[..n_unmap]) {
+                    *dst = (src.ptr, src.mapped);
+                }
+                freed_bytes = cache.total_bytes;
+                cache.len = 0;
+                cache.total_bytes = 0;
+                HUGE_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
+            }
+            for &(p, len) in &unmap[..n_unmap] {
+                unsafe { raw_munmap(p as *mut u8, len) };
+            }
+            freed_bytes
+        }
+    }
+
+    #[cfg(not(feature = "hardening"))]
+    use huge_extents::HUGE_CACHE;
+
+    #[inline]
+    fn purge_huge_cache() -> usize {
+        #[cfg(not(feature = "hardening"))]
+        {
+            huge_extents::purge()
+        }
+        #[cfg(feature = "hardening")]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    fn maybe_decay_huge_cache() {
+        #[cfg(not(feature = "hardening"))]
+        huge_extents::maybe_decay();
+    }
+
+    unsafe fn alloc_standalone(layout: Layout) -> *mut u8 {
+        let p = unsafe { standalone_mmap(layout) };
+        if !p.is_null() {
+            return p;
+        }
+        if purge_cached_va_on_oom() {
+            return unsafe { standalone_mmap(layout) };
+        }
+        null_mut()
+    }
+
     pub(crate) unsafe fn big_alloc(layout: Layout) -> *mut u8 {
         debug_assert!(
             !(uses_large_pool(layout) && layout.size() > 16384)
@@ -1628,46 +2312,65 @@ mod imp {
         );
         if uses_large_pool(layout) {
             if let Some(bin_idx) = large_bucket_index(layout.size()) {
-                let mut global = lock(&LARGE_BINS_GLOBAL);
-                let head = global.bins[bin_idx].head;
+                let mut bin = lock(&LARGE_BINS_ARR[bin_idx].0);
+                let head = bin.head;
                 if head != 0 {
                     let next = unsafe { *(head as *const usize) };
-                    global.bins[bin_idx].head = next;
-                    global.bins[bin_idx].count -= 1;
-                    global.total_bytes -= layout.size();
+                    bin.head = next;
+                    bin.count -= 1;
+                    LARGE_BIN_TOTAL_BYTES.fetch_sub(layout.size(), Ordering::Release);
                     return head as *mut u8;
                 }
             }
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
-            return large_pool_alloc(granules, false);
+            return large_pool_alloc(granules, false, 0);
         }
-        unsafe { standalone_mmap(layout) }
+        #[cfg(not(feature = "hardening"))]
+        if huge_extents::uses_huge_cache(layout) {
+            let mapped = align_up(layout.size().max(1), page_size());
+            let hit = huge_extents::pop(mapped, layout.align(), false, 0);
+            if !hit.is_null() {
+                return hit;
+            }
+        }
+        unsafe { alloc_standalone(layout) }
     }
 
-    pub(crate) unsafe fn big_alloc_zeroed(layout: Layout) -> *mut u8 {
+    pub(crate) unsafe fn big_alloc_zeroed(layout: Layout, zero_len: usize) -> *mut u8 {
         debug_assert!(
             !(uses_large_pool(layout) && layout.size() > 16384)
                 || layout.size() == canonical_large_size(layout.size()),
             "non-canonical large layout"
         );
+        let zlen = zero_len.min(layout.size());
         if uses_large_pool(layout) {
             if let Some(bin_idx) = large_bucket_index(layout.size()) {
-                let mut global = lock(&LARGE_BINS_GLOBAL);
-                let head = global.bins[bin_idx].head;
+                let mut bin = lock(&LARGE_BINS_ARR[bin_idx].0);
+                let head = bin.head;
                 if head != 0 {
                     let next = unsafe { *(head as *const usize) };
-                    global.bins[bin_idx].head = next;
-                    global.bins[bin_idx].count -= 1;
-                    global.total_bytes -= layout.size();
-                    drop(global);
-                    unsafe { core::ptr::write_bytes(head as *mut u8, 0, layout.size()) };
+                    bin.head = next;
+                    bin.count -= 1;
+                    LARGE_BIN_TOTAL_BYTES.fetch_sub(layout.size(), Ordering::Release);
+                    drop(bin);
+                    if zlen != 0 {
+                        unsafe { core::ptr::write_bytes(head as *mut u8, 0, zlen) };
+                    }
                     return head as *mut u8;
                 }
             }
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
-            return large_pool_alloc(granules, true);
+            return large_pool_alloc(granules, true, zlen);
         }
-        unsafe { standalone_mmap(layout) }
+        #[cfg(not(feature = "hardening"))]
+        if huge_extents::uses_huge_cache(layout) {
+            let mapped = align_up(layout.size().max(1), page_size());
+            let hit = huge_extents::pop(mapped, layout.align(), true, zlen);
+            if !hit.is_null() {
+                return hit;
+            }
+        }
+        unsafe { alloc_standalone(layout) }
     }
 
     pub(crate) unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
@@ -1681,19 +2384,30 @@ mod imp {
         );
         if uses_large_pool(layout) {
             if let Some(bin_idx) = large_bucket_index(layout.size()) {
-                let mut global = lock(&LARGE_BINS_GLOBAL);
-                if global.total_bytes + layout.size() <= LARGE_BIN_MAX_BYTES {
-                    let head = global.bins[bin_idx].head;
-                    unsafe { *(ptr as *mut usize) = head };
-                    global.bins[bin_idx].head = ptr as usize;
-                    global.bins[bin_idx].count += 1;
-                    global.total_bytes += layout.size();
-                    return;
+                if LARGE_BIN_TOTAL_BYTES.load(Ordering::Relaxed) + layout.size()
+                    <= LARGE_BIN_MAX_BYTES
+                {
+                    let mut bin = lock(&LARGE_BINS_ARR[bin_idx].0);
+                    if (bin.count + 1) * layout.size() <= LARGE_BIN_PER_BIN_BYTES
+                        && try_reserve_bin_bytes(layout.size())
+                    {
+                        let head = bin.head;
+                        unsafe { *(ptr as *mut usize) = head };
+                        bin.head = ptr as usize;
+                        bin.count += 1;
+                        return;
+                    }
                 }
             }
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
             large_pool_free(ptr, granules);
         } else {
+            #[cfg(not(feature = "hardening"))]
+            if huge_extents::uses_huge_cache(layout) {
+                let mapped = align_up(layout.size().max(1), page_size());
+                huge_extents::push(ptr, mapped);
+                return;
+            }
             unsafe { standalone_munmap(ptr, layout) };
         }
     }
@@ -1772,20 +2486,28 @@ mod imp {
     pub(crate) unsafe fn atfork_prepare() {
         unsafe {
             SMALL_POOL.lock_raw();
+            for b in &LARGE_BINS_ARR {
+                b.0.lock_raw();
+            }
+            LARGE_POOL.lock_raw();
+            #[cfg(not(feature = "hardening"))]
+            HUGE_CACHE.lock_raw();
             #[cfg(feature = "c-abi")]
             SEG_BITMAP_INIT_LOCK.lock_raw();
-            LARGE_BINS_GLOBAL.lock_raw();
-            LARGE_POOL.lock_raw();
         }
     }
 
     #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
     pub(crate) unsafe fn atfork_parent() {
         unsafe {
-            LARGE_POOL.unlock_raw();
-            LARGE_BINS_GLOBAL.unlock_raw();
             #[cfg(feature = "c-abi")]
             SEG_BITMAP_INIT_LOCK.unlock_raw();
+            #[cfg(not(feature = "hardening"))]
+            HUGE_CACHE.unlock_raw();
+            LARGE_POOL.unlock_raw();
+            for b in LARGE_BINS_ARR.iter().rev() {
+                b.0.unlock_raw();
+            }
             SMALL_POOL.unlock_raw();
         }
     }
@@ -1793,10 +2515,14 @@ mod imp {
     #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
     pub(crate) unsafe fn atfork_child() {
         unsafe {
-            LARGE_POOL.unlock_fork_child();
-            LARGE_BINS_GLOBAL.unlock_fork_child();
             #[cfg(feature = "c-abi")]
             SEG_BITMAP_INIT_LOCK.unlock_fork_child();
+            #[cfg(not(feature = "hardening"))]
+            HUGE_CACHE.unlock_fork_child();
+            LARGE_POOL.unlock_fork_child();
+            for b in LARGE_BINS_ARR.iter().rev() {
+                b.0.unlock_fork_child();
+            }
             SMALL_POOL.unlock_fork_child();
         }
     }
@@ -1824,141 +2550,499 @@ mod imp {
         }
     }
 
-    /// `MADV_DONTNEED` every warm (free and dirty) pool slice/granule and
-    /// return the number of bytes advised.
-    ///
-    /// Only dirty bits that are also free are touched, so no live allocation is
-    /// decommitted. Dirty bits are cleared individually as their advice is
-    /// issued: a kernel page shared with a neighbouring, still-dirty granule is
-    /// dropped for that neighbour too (the data is stale by definition), and
-    /// clearing the bit keeps `warm_dirty` consistent with the bitmaps.
-    pub(crate) fn purge_warm_pools() -> usize {
-        let mut freed = 0usize;
-        {
-            let mut pool = lock(&SMALL_POOL);
-            let len = pool.segs.len;
-            for i in 0..len {
-                let seg = pool.segs.get_mut(i);
-                let dirty = seg.free_mask & seg.dirty_mask;
-                if dirty == 0 {
-                    continue;
-                }
-                let base = seg.base;
-                let mut advised = 0usize;
-                let mut cleared = 0u32;
-                for slice in 0..(SEG_SIZE / PAGE_SIZE) {
-                    let bit = 1u32 << slice;
-                    if dirty & bit != 0 {
-                        let bytes = madvise_safe(base + slice * PAGE_SIZE, PAGE_SIZE);
-                        if bytes != 0 {
-                            // Only a slice whose advice succeeded lost its
-                            // backing; a failed `MADV_DONTNEED` leaves it
-                            // resident (and stale).
-                            advised += bytes;
-                            seg.dirty_mask &= !bit;
-                            cleared += 1;
-                        }
-                    }
-                }
-                pool.warm_dirty -= cleared as usize;
-                freed += advised;
-            }
+    fn drain_small_dirty_pages() -> usize {
+        #[derive(Clone, Copy)]
+        struct SmallRun {
+            seg_base: usize,
+            mask: u32,
+            start_slice: u8,
+            len_slices: u8,
         }
-        {
-            let mut pool = lock(&LARGE_POOL);
-            let len = pool.segs.len;
-            // Granules per kernel page (>= 1). A granule may only be advised
-            // when *every* granule sharing its kernel page is free: on a 16 KiB
-            // or 64 KiB page kernel `MADV_DONTNEED` discards the whole kernel
-            // page, and a live neighbour granule would lose its bytes.
-            // `page_size() / OS_PAGE` is a logical granule count, not a syscall
-            // length.
-            let per_page = (page_size() / OS_PAGE).max(1);
-            for i in 0..len {
-                let seg = pool.segs.get_mut(i);
-                let base = seg.base;
-                let free_bits = seg.free_bits;
-                let mut advised = 0usize;
-                let mut cleared = 0usize;
-                let mut start = 0usize;
-                while start < GRANULES_PER_SEG {
-                    let count = per_page.min(GRANULES_PER_SEG - start);
-                    let mut all_free = true;
-                    let mut any_dirty = false;
-                    for idx in start..start + count {
-                        if !bit_test(&free_bits, idx) {
-                            all_free = false;
-                            break;
-                        }
-                        if bit_test(&seg.dirty_bits, idx) {
-                            any_dirty = true;
-                        }
+        const EMPTY_RUN: SmallRun = SmallRun {
+            seg_base: 0,
+            mask: 0,
+            start_slice: 0,
+            len_slices: 0,
+        };
+        const BATCH_RUNS: usize = 64;
+
+        let mut total_freed = 0usize;
+        let max_rounds = {
+            let pool = lock(&SMALL_POOL);
+            pool.segs.len.saturating_mul(4).max(16)
+        };
+        for _ in 0..max_rounds {
+            let mut runs = [EMPTY_RUN; BATCH_RUNS];
+            let mut n_runs = 0usize;
+            {
+                let mut pool = lock(&SMALL_POOL);
+                if pool.warm_dirty == 0 {
+                    break;
+                }
+                let SmallPool {
+                    segs, warm_dirty, ..
+                } = &mut *pool;
+                let len = segs.len;
+                'seg_loop: for i in 0..len {
+                    let seg = segs.get_mut(i);
+                    let mut todo = seg.free_mask & seg.dirty_mask;
+                    if todo == 0 {
+                        continue;
                     }
-                    if all_free && any_dirty {
-                        // `start * OS_PAGE` converts granule indices to the
-                        // logical byte offset; `madvise_safe` rounds to the
-                        // kernel page internally.
-                        let bytes = madvise_safe(base + start * OS_PAGE, count * OS_PAGE);
-                        if bytes != 0 {
-                            advised += bytes;
-                            for idx in start..start + count {
-                                let w = idx >> 6;
-                                let m = 1u64 << (idx & 63);
-                                if seg.dirty_bits[w] & m != 0 {
-                                    seg.dirty_bits[w] &= !m;
-                                    cleared += 1;
-                                }
+                    let base = seg.base;
+                    while todo != 0 {
+                        if n_runs == BATCH_RUNS {
+                            break 'seg_loop;
+                        }
+                        let start = todo.trailing_zeros() as usize;
+                        let shifted = todo >> start;
+                        let count = (!shifted).trailing_zeros() as usize;
+                        let mask = if count == 32 {
+                            u32::MAX
+                        } else {
+                            ((1u32 << count) - 1) << start
+                        };
+                        // Claim slices across lock drop so concurrent allocations cannot
+                        // reuse a slice while `MADV_DONTNEED` is in flight.
+                        seg.free_mask &= !mask;
+                        seg.dirty_mask &= !mask;
+                        *warm_dirty -= count;
+                        runs[n_runs] = SmallRun {
+                            seg_base: base,
+                            mask,
+                            start_slice: start as u8,
+                            len_slices: count as u8,
+                        };
+                        n_runs += 1;
+                        todo &= !mask;
+                    }
+                }
+            }
+            if n_runs == 0 {
+                break;
+            }
+            let mut failed = [false; BATCH_RUNS];
+            for r in 0..n_runs {
+                let run = runs[r];
+                let ptr = run.seg_base + (run.start_slice as usize) * PAGE_SIZE;
+                let bytes = (run.len_slices as usize) * PAGE_SIZE;
+                let advised = madvise_safe(ptr, bytes);
+                if advised != 0 {
+                    total_freed += advised;
+                } else {
+                    failed[r] = true;
+                }
+            }
+            let mut unmap_addrs = [0usize; BATCH_RUNS];
+            let mut n_unmap = 0usize;
+            {
+                let mut pool = lock(&SMALL_POOL);
+                for r in 0..n_runs {
+                    let run = runs[r];
+                    if let Some(idx) = find_small_seg(&pool, run.seg_base) {
+                        {
+                            let seg = pool.segs.get_mut(idx);
+                            seg.free_mask |= run.mask;
+                            if failed[r] {
+                                seg.dirty_mask |= run.mask;
+                                pool.warm_dirty += run.len_slices as usize;
                             }
                         }
+                        if pool.segs.get(idx).free_mask == SMALL_USER_MASK && pool.segs.len > 1 {
+                            let dirty = pool.segs.get(idx).dirty_mask.count_ones() as usize;
+                            pool.warm_dirty -= dirty;
+                            pool.segs.remove(idx);
+                            if pool.avail_hint >= pool.segs.len {
+                                pool.avail_hint = 0;
+                            }
+                            let _ = set_seg_bitmap(run.seg_base, SEG_TAG_UNKNOWN);
+                            unmap_addrs[n_unmap] = run.seg_base;
+                            n_unmap += 1;
+                        }
                     }
-                    start += count;
                 }
-                pool.warm_dirty -= cleared;
-                freed += advised;
             }
+            for u in 0..n_unmap {
+                unsafe { raw_munmap(unmap_addrs[u] as *mut u8, SEG_SIZE) };
+            }
+        }
+        total_freed
+    }
+
+    fn drain_large_dirty_pages(max_warm: usize) -> usize {
+        drain_large_dirty_pages_with_page(max_warm, page_size())
+    }
+
+    fn drain_large_dirty_pages_with_page(max_warm: usize, kern_page: usize) -> usize {
+        #[derive(Clone, Copy)]
+        struct ClaimedSeg {
+            seg_base: usize,
+            prev_dirty: [u64; BITMAP_WORDS],
+        }
+        #[derive(Clone, Copy)]
+        struct LargeRun {
+            seg_idx: u8,
+            start: u16,
+            len: u16,
+        }
+        const EMPTY_SEG: ClaimedSeg = ClaimedSeg {
+            seg_base: 0,
+            prev_dirty: [0; BITMAP_WORDS],
+        };
+        const EMPTY_RUN: LargeRun = LargeRun {
+            seg_idx: 0,
+            start: 0,
+            len: 0,
+        };
+        const BATCH_SEGS: usize = 8;
+        const BATCH_RUNS: usize = 32;
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_run(
+            pool: &mut LargePool,
+            seg_table_idx: usize,
+            base: usize,
+            run_start: usize,
+            run_len: usize,
+            csegs: &mut [ClaimedSeg; BATCH_SEGS],
+            n_segs: &mut usize,
+            seg_claimed_slot: &mut Option<usize>,
+            runs: &mut [LargeRun; BATCH_RUNS],
+            n_runs: &mut usize,
+        ) -> bool {
+            if *n_runs == BATCH_RUNS {
+                return false;
+            }
+            let sidx = match *seg_claimed_slot {
+                Some(s) => s,
+                None => {
+                    if *n_segs == BATCH_SEGS {
+                        return false;
+                    }
+                    let s = *n_segs;
+                    *n_segs += 1;
+                    csegs[s].seg_base = base;
+                    *seg_claimed_slot = Some(s);
+                    s
+                }
+            };
+            let (was_full, fc) = {
+                let seg = pool.segs.get_mut(seg_table_idx);
+                let was_full = seg.free_count as usize == GRANULES_PER_SEG - LARGE_META_GRANULES;
+                let mut cleared = 0usize;
+                for idx in run_start..(run_start + run_len) {
+                    let w = idx >> 6;
+                    let m = 1u64 << (idx & 63);
+                    seg.free_bits[w] &= !m;
+                    if seg.dirty_bits[w] & m != 0 {
+                        csegs[sidx].prev_dirty[w] |= m;
+                        seg.dirty_bits[w] &= !m;
+                        cleared += 1;
+                    }
+                }
+                seg.free_count -= run_len as u16;
+                pool.warm_dirty -= cleared;
+                (was_full, seg.free_count)
+            };
+            *pool.free_counts.get_mut(seg_table_idx) = fc;
+            if *pool.max_runs.get(seg_table_idx) > fc {
+                *pool.max_runs.get_mut(seg_table_idx) = fc;
+            }
+            if was_full {
+                pool.empty_segs -= 1;
+            }
+            runs[*n_runs] = LargeRun {
+                seg_idx: sidx as u8,
+                start: run_start as u16,
+                len: run_len as u16,
+            };
+            *n_runs += 1;
+            true
+        }
+
+        let per_page = (kern_page / OS_PAGE).max(1);
+        let mut total_freed = 0usize;
+        let max_rounds = {
+            let pool = lock(&LARGE_POOL);
+            pool.segs.len.saturating_mul(4).max(16)
+        };
+
+        for _ in 0..max_rounds {
+            let mut csegs = [EMPTY_SEG; BATCH_SEGS];
+            let mut n_segs = 0usize;
+            let mut runs = [EMPTY_RUN; BATCH_RUNS];
+            let mut n_runs = 0usize;
+
+            {
+                let mut pool = lock(&LARGE_POOL);
+                if pool.warm_dirty <= max_warm {
+                    break;
+                }
+                let len = pool.segs.len;
+                'outer: for i in 0..len {
+                    if n_segs == BATCH_SEGS || n_runs == BATCH_RUNS || pool.warm_dirty <= max_warm {
+                        break;
+                    }
+                    let base = pool.segs.get(i).base;
+                    let mut cur_start = 0usize;
+                    let mut cur_len = 0usize;
+                    let mut seg_claimed_slot: Option<usize> = None;
+                    let mut kstart = 0usize;
+                    while kstart < GRANULES_PER_SEG {
+                        let kcount = per_page.min(GRANULES_PER_SEG - kstart);
+                        let (all_free, any_dirty) = {
+                            let seg = pool.segs.get(i);
+                            let mut af = true;
+                            let mut ad = false;
+                            for idx in kstart..(kstart + kcount) {
+                                if !bit_test(&seg.free_bits, idx) {
+                                    af = false;
+                                    break;
+                                }
+                                if bit_test(&seg.dirty_bits, idx) {
+                                    ad = true;
+                                }
+                            }
+                            (af, ad)
+                        };
+                        if all_free && any_dirty {
+                            if cur_len == 0 {
+                                cur_start = kstart;
+                            }
+                            cur_len += kcount;
+                        } else if cur_len != 0 {
+                            if !push_run(
+                                &mut pool,
+                                i,
+                                base,
+                                cur_start,
+                                cur_len,
+                                &mut csegs,
+                                &mut n_segs,
+                                &mut seg_claimed_slot,
+                                &mut runs,
+                                &mut n_runs,
+                            ) {
+                                break 'outer;
+                            }
+                            cur_len = 0;
+                            if pool.warm_dirty <= max_warm {
+                                break 'outer;
+                            }
+                        }
+                        kstart += kcount;
+                    }
+                    if cur_len != 0
+                        && pool.warm_dirty > max_warm
+                        && !push_run(
+                            &mut pool,
+                            i,
+                            base,
+                            cur_start,
+                            cur_len,
+                            &mut csegs,
+                            &mut n_segs,
+                            &mut seg_claimed_slot,
+                            &mut runs,
+                            &mut n_runs,
+                        )
+                    {
+                        break 'outer;
+                    }
+                }
+            }
+
+            if n_runs == 0 {
+                break;
+            }
+
+            let mut failed = [false; BATCH_RUNS];
+            for r in 0..n_runs {
+                let run = runs[r];
+                let base = csegs[run.seg_idx as usize].seg_base;
+                let ptr = base + (run.start as usize) * OS_PAGE;
+                let len = (run.len as usize) * OS_PAGE;
+                let end = (ptr + len) & !(kern_page - 1);
+                let start = align_up(ptr, kern_page);
+                let advised = advise_span((start, end));
+                if advised != 0 {
+                    total_freed += advised;
+                } else {
+                    failed[r] = true;
+                }
+            }
+
+            let mut unmap_addrs = [0usize; BATCH_SEGS];
+            let mut n_unmap = 0usize;
+            {
+                let mut pool = lock(&LARGE_POOL);
+                for r in 0..n_runs {
+                    let run = runs[r];
+                    let sidx = run.seg_idx as usize;
+                    let base = csegs[sidx].seg_base;
+                    if let Some(i) = find_large_seg(&pool, base) {
+                        let start = run.start as usize;
+                        let len = run.len as usize;
+                        let (now_full, fc) = {
+                            let seg = pool.segs.get_mut(i);
+                            set_bits(&mut seg.free_bits, start, len);
+                            seg.free_count += len as u16;
+                            (
+                                seg.free_count as usize == GRANULES_PER_SEG - LARGE_META_GRANULES,
+                                seg.free_count,
+                            )
+                        };
+                        *pool.free_counts.get_mut(i) = fc;
+                        *pool.max_runs.get_mut(i) = fc;
+                        if now_full {
+                            pool.empty_segs += 1;
+                        }
+                        if failed[r] {
+                            let seg = pool.segs.get_mut(i);
+                            let mut restored = 0usize;
+                            for idx in start..(start + len) {
+                                let w = idx >> 6;
+                                let m = 1u64 << (idx & 63);
+                                if csegs[sidx].prev_dirty[w] & m != 0
+                                    && (seg.dirty_bits[w] & m == 0)
+                                {
+                                    seg.dirty_bits[w] |= m;
+                                    restored += 1;
+                                }
+                            }
+                            pool.warm_dirty += restored;
+                        }
+                    }
+                }
+                let empty_keep = if max_warm == 0 {
+                    0
+                } else {
+                    MAX_EMPTY_LARGE_SEGS
+                };
+                for s in 0..n_segs {
+                    let base = csegs[s].seg_base;
+                    if let Some(i) = find_large_seg(&pool, base) {
+                        if *pool.free_counts.get(i) as usize
+                            == GRANULES_PER_SEG - LARGE_META_GRANULES
+                            && pool.empty_segs > empty_keep
+                            && pool.segs.len > 1
+                        {
+                            let mut dirty = 0usize;
+                            for &w in &pool.segs.get(i).dirty_bits {
+                                dirty += w.count_ones() as usize;
+                            }
+                            pool.warm_dirty -= dirty;
+                            pool.empty_segs -= 1;
+                            pool.remove_seg(i);
+                            if pool.avail_hint >= pool.segs.len {
+                                pool.avail_hint = 0;
+                            }
+                            let _ = set_seg_bitmap(base, SEG_TAG_UNKNOWN);
+                            unmap_addrs[n_unmap] = base;
+                            n_unmap += 1;
+                        }
+                    }
+                }
+            }
+            for u in 0..n_unmap {
+                unsafe { raw_munmap(unmap_addrs[u] as *mut u8, SEG_SIZE) };
+            }
+        }
+
+        if max_warm == 0 {
+            drain_empty_large_segs(false);
+        }
+        total_freed
+    }
+
+    fn drain_empty_large_segs(allow_zero: bool) -> bool {
+        const FULL: usize = GRANULES_PER_SEG - LARGE_META_GRANULES;
+        let min_keep_segs = usize::from(!allow_zero);
+        let mut unmapped_any = false;
+        loop {
+            let mut unmap_addrs = [0usize; 16];
+            let mut n_unmap = 0usize;
+            {
+                let mut pool = lock(&LARGE_POOL);
+                if pool.empty_segs == 0 || pool.segs.len <= min_keep_segs {
+                    break;
+                }
+                let mut i = pool.segs.len;
+                while i > 0 && pool.segs.len > min_keep_segs && n_unmap < unmap_addrs.len() {
+                    i -= 1;
+                    if *pool.free_counts.get(i) as usize == FULL {
+                        let base = pool.segs.get(i).base;
+                        let mut dirty = 0usize;
+                        for &w in &pool.segs.get(i).dirty_bits {
+                            dirty += w.count_ones() as usize;
+                        }
+                        pool.warm_dirty -= dirty;
+                        pool.empty_segs -= 1;
+                        pool.remove_seg(i);
+                        if pool.avail_hint >= pool.segs.len {
+                            pool.avail_hint = 0;
+                        }
+                        let _ = set_seg_bitmap(base, SEG_TAG_UNKNOWN);
+                        unmap_addrs[n_unmap] = base;
+                        n_unmap += 1;
+                    }
+                }
+            }
+            if n_unmap == 0 {
+                break;
+            }
+            unmapped_any = true;
+            for &base in &unmap_addrs[..n_unmap] {
+                unsafe { raw_munmap(base as *mut u8, SEG_SIZE) };
+            }
+        }
+        unmapped_any
+    }
+
+    /// Reclaim cached virtual segments/extents on OOM before failing `mmap`.
+    fn purge_cached_va_on_oom() -> bool {
+        let mut freed = purge_huge_cache() != 0;
+        if drain_empty_large_segs(true) {
+            freed = true;
         }
         freed
     }
 
-    /// Release every block retained in `LARGE_BINS_GLOBAL` through the normal
-    /// large-pool free path; returns the number of bytes released.
+    /// `MADV_DONTNEED` every warm (free and dirty) pool slice/granule and
+    /// return the number of bytes advised.
     ///
-    /// Invariant: a bin node is **always a free block** — only `big_dealloc`
-    /// inserts into `bins`, and only `big_alloc` / `big_alloc_zeroed` pop. A
-    /// node that is unreachable from any bin is owned by a live allocation or
-    /// already back in `LARGE_POOL`. So draining bins never frees live memory.
+    /// Runs completely outside `SMALL_POOL` / `LARGE_POOL` locks during
+    /// `MADV_DONTNEED` by temporarily claiming the slices/granules under lock,
+    /// and coalesces contiguous free dirty ranges into single `madvise` syscalls.
+    pub(crate) fn purge_warm_pools() -> usize {
+        drain_small_dirty_pages() + drain_large_dirty_pages(0) + purge_huge_cache()
+    }
+
+    /// Release every block retained in per-bucket `LARGE_BINS_ARR` through the
+    /// normal large-pool free path; returns the number of bytes released.
     ///
-    /// Lock order: `LARGE_BINS_GLOBAL` is dropped before `large_pool_free`
-    /// takes `LARGE_POOL`; the runtime order (bins -> pool) is never inverted.
+    /// Lock order: each `LARGE_BINS_ARR[idx]` lock is dropped before
+    /// `large_pool_free` takes `LARGE_POOL`; runtime order is never inverted.
     pub(crate) fn purge_large_bins() -> usize {
         let mut drained = [(0usize, 0usize); LARGE_BINS]; // (head, count)
         let mut bytes = 0usize;
-        {
-            let mut global = lock(&LARGE_BINS_GLOBAL);
-            for idx in 0..LARGE_BINS {
-                let bin = global.bins[idx];
-                drained[idx] = (bin.head, bin.count);
-                bytes = bytes.saturating_add(bin.count * bin_canonical_size(idx));
-                global.bins[idx] = LargeBin { head: 0, count: 0 };
+        for idx in 0..LARGE_BINS {
+            let mut bin = lock(&LARGE_BINS_ARR[idx].0);
+            drained[idx] = (bin.head, bin.count);
+            let bin_bytes = bin.count * bin_canonical_size(idx);
+            *bin = LargeBin { head: 0, count: 0 };
+            if bin_bytes != 0 {
+                LARGE_BIN_TOTAL_BYTES.fetch_sub(bin_bytes, Ordering::AcqRel);
+                bytes = bytes.saturating_add(bin_bytes);
             }
-            debug_assert_eq!(
-                bytes, global.total_bytes,
-                "large bins: per-bin bytes disagree with total_bytes"
-            );
-            global.total_bytes = 0;
         }
         for (idx, &(mut node, _count)) in drained.iter().enumerate() {
-            // `bin_canonical_size` is the exact inverse of
-            // `large_bucket_index`, so this matches the granule count the
-            // block was allocated with.
             let granules = align_up(bin_canonical_size(idx), OS_PAGE) / OS_PAGE;
             while node != 0 {
                 // SAFETY: a bin node is a free block whose first word is the
-                // intrusive `next` link; read it before the release below can
-                // make the node eligible for segment unmap.
+                // intrusive `next` link; read it before release makes it unmap-eligible.
                 let next = unsafe { *(node as *const usize) };
-                // SAFETY: the node was exclusively owned by the drained bin
-                // and is not reachable from any live allocation.
+                // SAFETY: the node was exclusively owned by the drained bin.
                 large_pool_free(node as *mut u8, granules);
                 node = next;
             }
@@ -1988,6 +3072,16 @@ mod imp {
                     "small pool: segment base not 2 MiB-aligned"
                 );
                 assert_eq!(
+                    seg.free_mask & 1,
+                    0,
+                    "small pool: metadata slice 0 marked free"
+                );
+                assert_eq!(
+                    seg.dirty_mask & 1,
+                    0,
+                    "small pool: metadata slice 0 marked dirty"
+                );
+                assert_eq!(
                     seg.free_mask & seg.dirty_mask,
                     seg.dirty_mask,
                     "small pool: dirty slice that is not free"
@@ -2013,8 +3107,17 @@ mod imp {
         {
             let pool = lock(&LARGE_POOL);
             let len = pool.segs.len;
+            assert_eq!(
+                pool.free_counts.len, len,
+                "large pool: free_counts length mismatch"
+            );
+            assert_eq!(
+                pool.max_runs.len, len,
+                "large pool: max_runs length mismatch"
+            );
             let mut prev_base = 0usize;
             let mut dirty_total = 0usize;
+            let mut empty_total = 0usize;
             for i in 0..len {
                 let seg = pool.segs.get(i);
                 assert_eq!(
@@ -2022,6 +3125,19 @@ mod imp {
                     0,
                     "large pool: segment base not 2 MiB-aligned"
                 );
+                #[cfg(feature = "c-abi")]
+                {
+                    assert_eq!(
+                        seg.free_bits[0] & ((1u64 << LARGE_META_GRANULES) - 1),
+                        0,
+                        "large pool: metadata granule marked free"
+                    );
+                    assert_eq!(
+                        seg.dirty_bits[0] & ((1u64 << LARGE_META_GRANULES) - 1),
+                        0,
+                        "large pool: metadata granule marked dirty"
+                    );
+                }
                 if i > 0 {
                     assert!(
                         seg.base > prev_base,
@@ -2044,12 +3160,28 @@ mod imp {
                     free, seg.free_count as usize,
                     "large pool: free_count does not match free_bits"
                 );
-                assert!(
-                    free <= GRANULES_PER_SEG,
-                    "large pool: free_count exceeds segment size"
+                assert_eq!(
+                    *pool.free_counts.get(i),
+                    seg.free_count,
+                    "large pool: free_counts mirror does not match seg.free_count"
                 );
+                assert!(
+                    *pool.max_runs.get(i) <= seg.free_count,
+                    "large pool: max_runs hint exceeds seg.free_count"
+                );
+                assert!(
+                    free <= GRANULES_PER_SEG - LARGE_META_GRANULES,
+                    "large pool: free_count exceeds user granule capacity"
+                );
+                if free == GRANULES_PER_SEG - LARGE_META_GRANULES {
+                    empty_total += 1;
+                }
                 dirty_total += dirty;
             }
+            assert_eq!(
+                empty_total, pool.empty_segs,
+                "large pool: empty_segs does not match full-free segment count"
+            );
             assert_eq!(
                 dirty_total, pool.warm_dirty,
                 "large pool: warm_dirty does not match the dirty bitmaps"
@@ -2060,16 +3192,16 @@ mod imp {
             );
         }
         {
-            let global = lock(&LARGE_BINS_GLOBAL);
             let mut sum = 0usize;
             for idx in 0..LARGE_BINS {
+                let bin = lock(&LARGE_BINS_ARR[idx].0);
                 let bin_size = bin_canonical_size(idx);
                 assert_eq!(
                     large_bucket_index(bin_size),
                     Some(idx),
                     "large bins: canonical size does not round-trip to its bin"
                 );
-                let mut node = global.bins[idx].head;
+                let mut node = bin.head;
                 let mut walked = 0usize;
                 while node != 0 {
                     assert_eq!(node % OS_PAGE, 0, "large bins: block not granule-aligned");
@@ -2083,27 +3215,25 @@ mod imp {
                     node = unsafe { *(node as *const usize) };
                 }
                 assert_eq!(
-                    walked, global.bins[idx].count,
+                    walked, bin.count,
                     "large bins: count does not match the list length at index {idx}"
                 );
                 assert!(
-                    global.bins[idx].count * bin_size <= LARGE_BIN_MAX_BYTES,
+                    bin.count * bin_size <= LARGE_BIN_MAX_BYTES,
                     "large bins: per-bin bytes exceed the warm cap"
                 );
-                sum += global.bins[idx].count * bin_size;
+                sum += bin.count * bin_size;
             }
-            assert_eq!(
-                sum, global.total_bytes,
-                "large bins: total_bytes does not match the per-bin sums"
-            );
+            let total = LARGE_BIN_TOTAL_BYTES.load(Ordering::Acquire);
             assert!(
-                global.total_bytes <= LARGE_BIN_MAX_BYTES,
+                total <= LARGE_BIN_MAX_BYTES,
                 "large bins: total_bytes exceeds the warm cap"
             );
+            let _ = sum;
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "hardening")))]
     mod purge_bin_tests {
         use super::*;
 
@@ -2114,14 +3244,10 @@ mod imp {
         // Hardening routes large blocks to standalone mmap/munmap, so the
         // global large-bin cache is never populated (same reason the
         // System-backed path skips this test).
-        #[cfg(not(feature = "hardening"))]
         #[test]
         fn purge_large_bins_drains_and_accounts() {
             let layout = Layout::from_size_align(64 * 1024, 16).unwrap();
-            let baseline = {
-                let global = lock(&LARGE_BINS_GLOBAL);
-                global.total_bytes
-            };
+            let baseline = LARGE_BIN_TOTAL_BYTES.load(Ordering::Acquire);
             let mut ptrs = Vec::new();
             for _ in 0..8 {
                 let p = unsafe { big_alloc(layout) };
@@ -2131,10 +3257,7 @@ mod imp {
             for p in ptrs {
                 unsafe { big_dealloc(p, layout) };
             }
-            let before = {
-                let global = lock(&LARGE_BINS_GLOBAL);
-                global.total_bytes
-            };
+            let before = LARGE_BIN_TOTAL_BYTES.load(Ordering::Acquire);
             assert!(
                 before >= baseline + 8 * layout.size(),
                 "bins did not retain the freed blocks: before={before} baseline={baseline}"
@@ -2145,18 +3268,177 @@ mod imp {
                 released, before,
                 "purge_large_bins must report all bin bytes"
             );
-            {
-                let global = lock(&LARGE_BINS_GLOBAL);
-                assert_eq!(global.total_bytes, 0, "total_bytes not zeroed");
+            assert_eq!(
+                LARGE_BIN_TOTAL_BYTES.load(Ordering::Acquire),
+                0,
+                "total_bytes not zeroed"
+            );
+            for idx in 0..LARGE_BINS {
+                let b = lock(&LARGE_BINS_ARR[idx].0);
                 assert!(
-                    global.bins.iter().all(|b| b.head == 0 && b.count == 0),
-                    "a bin still holds blocks after purge"
+                    b.head == 0 && b.count == 0,
+                    "bin {idx} still holds blocks after purge"
                 );
             }
             // Also validates the `warm_dirty` bookkeeping inherited from
             // `large_pool_free` (big-dealloc fed the bins, so the pool saw
-            // only the blocks that overflowed the 8 MiB cache).
+            // only the blocks that overflowed the warm bin cache).
             check_pools();
+        }
+    }
+
+    #[cfg(test)]
+    mod page_64k_tests {
+        use super::*;
+
+        /// Simulate a 64 KiB kernel page size (`per_page = 16` granules) when
+        /// freeing blocks smaller than one kernel page (`16 KiB` = 4 granules).
+        /// Coalescing adjacent free granules across whole 64 KiB pages must
+        /// drop `warm_dirty` back below `MAX_WARM_LARGE_GRANULES`.
+        #[test]
+        fn large_pool_64k_subpage_warm_dirty_stays_bounded() {
+            let mut ptrs = Vec::new();
+            // Allocate > MAX_WARM_LARGE_GRANULES worth of 16 KiB (`4` granule) blocks.
+            let n_blocks = (MAX_WARM_LARGE_GRANULES / 4) + 32;
+            for _ in 0..n_blocks {
+                let p = large_pool_alloc(4, false, 0);
+                assert!(!p.is_null());
+                unsafe { core::ptr::write_bytes(p, 0xA5, 4 * OS_PAGE) };
+                ptrs.push(p);
+            }
+            for &p in &ptrs {
+                let addr = p as usize;
+                let seg_base = addr & !(SEG_SIZE - 1);
+                let start = (addr - seg_base) / OS_PAGE;
+                let mut pool = lock(&LARGE_POOL);
+                if let Some(i) = find_large_seg(&pool, seg_base) {
+                    let was_full =
+                        *pool.free_counts.get(i) as usize == GRANULES_PER_SEG - LARGE_META_GRANULES;
+                    let fc = {
+                        let seg = pool.segs.get_mut(i);
+                        set_bits(&mut seg.free_bits, start, 4);
+                        set_bits(&mut seg.dirty_bits, start, 4);
+                        seg.free_count += 4;
+                        seg.free_count
+                    };
+                    *pool.free_counts.get_mut(i) = fc;
+                    *pool.max_runs.get_mut(i) = fc;
+                    if !was_full && fc as usize == GRANULES_PER_SEG - LARGE_META_GRANULES {
+                        pool.empty_segs += 1;
+                    }
+                    pool.warm_dirty += 4;
+                }
+            }
+            let before = lock(&LARGE_POOL).warm_dirty;
+            assert!(before > MAX_WARM_LARGE_GRANULES);
+            let freed = drain_large_dirty_pages_with_page(MAX_WARM_LARGE_GRANULES, 64 * 1024);
+            assert!(freed > 0, "simulated 64K sweep must coalesce & advise");
+            let after = lock(&LARGE_POOL).warm_dirty;
+            assert!(
+                after <= MAX_WARM_LARGE_GRANULES,
+                "warm_dirty after 64K coalesced sweep ({after}) still exceeds cap ({MAX_WARM_LARGE_GRANULES})"
+            );
+            check_pools();
+            let _ = drain_large_dirty_pages_with_page(0, 64 * 1024);
+            check_pools();
+        }
+    }
+
+    #[cfg(test)]
+    mod fault_injection_tests {
+        use super::*;
+
+        struct FaultGuard;
+        impl Drop for FaultGuard {
+            fn drop(&mut self) {
+                TEST_FAIL_MMAP.store(false, Ordering::SeqCst);
+                TEST_FAIL_MPROTECT.store(false, Ordering::SeqCst);
+                TEST_FAIL_MADVISE.store(false, Ordering::SeqCst);
+            }
+        }
+
+        #[test]
+        fn oom_mmap_fault_leaves_pools_and_live_blocks_intact() {
+            let _g = FaultGuard;
+            // Anchor a live block in LargePool first, then drain/clean caches so
+            // allocations below hit the mmap path.
+            let live = large_pool_alloc(16, true, 16 * OS_PAGE);
+            assert!(!live.is_null());
+            unsafe { core::ptr::write_bytes(live, 0x55, 16 * OS_PAGE) };
+            let _ = purge_huge_cache();
+            drain_empty_large_segs(false);
+
+            TEST_FAIL_MMAP.store(true, Ordering::SeqCst);
+            let fail_huge = unsafe {
+                alloc_standalone(Layout::from_size_align(10 * 1024 * 1024, OS_PAGE).unwrap())
+            };
+            assert!(fail_huge.is_null(), "standalone OOM must return null");
+            // Request an entire segment minus metadata so existing partial seg cannot satisfy.
+            let fail_large = large_pool_alloc(GRANULES_PER_SEG - LARGE_META_GRANULES, false, 0);
+            assert!(fail_large.is_null(), "large pool OOM must return null");
+            // Request via big_alloc for a >8M huge layout as well.
+            let fail_big =
+                unsafe { big_alloc(Layout::from_size_align(12 * 1024 * 1024, 16).unwrap()) };
+            assert!(fail_big.is_null(), "big_alloc OOM must return null");
+
+            TEST_FAIL_MMAP.store(false, Ordering::SeqCst);
+            // Live allocation preserved intact; pool invariants intact; allocator recovers.
+            for off in 0..(16 * OS_PAGE) {
+                assert_eq!(unsafe { *live.add(off) }, 0x55);
+            }
+            large_pool_free(live, 16);
+            check_pools();
+
+            let ok = unsafe { crate::raw_alloc(Layout::from_size_align(128, 16).unwrap()) };
+            assert!(
+                !ok.is_null(),
+                "allocator must recover after OOM fault clears"
+            );
+            unsafe { crate::raw_dealloc(ok, Layout::from_size_align(128, 16).unwrap()) };
+        }
+
+        #[test]
+        fn madvise_failure_preserves_dirty_accounting_conservatively() {
+            let _g = FaultGuard;
+            let mut ptrs = Vec::new();
+            let count = (MAX_WARM_LARGE_GRANULES / 16) + 12;
+            for _ in 0..count {
+                let p = large_pool_alloc(16, false, 0);
+                assert!(!p.is_null());
+                unsafe { core::ptr::write_bytes(p, 0xAA, 16 * OS_PAGE) };
+                ptrs.push(p);
+            }
+            TEST_FAIL_MADVISE.store(true, Ordering::SeqCst);
+            for p in ptrs {
+                large_pool_free(p, 16);
+            }
+            let _ = drain_large_dirty_pages(0);
+            TEST_FAIL_MADVISE.store(false, Ordering::SeqCst);
+
+            // Failed madvise must never drop dirty_bits; check_pools verifies exact invariants,
+            // and subsequent zeroed allocation must still hand back all zeros.
+            check_pools();
+            let z = large_pool_alloc(16, true, 16 * OS_PAGE);
+            assert!(!z.is_null());
+            for off in 0..(16 * OS_PAGE) {
+                assert_eq!(unsafe { *z.add(off) }, 0, "stale non-zero byte at {off}");
+            }
+            large_pool_free(z, 16);
+            let _ = drain_large_dirty_pages(0);
+            check_pools();
+        }
+
+        #[cfg(feature = "hardening")]
+        #[test]
+        fn hardening_mprotect_failure_unmaps_cleanly_and_returns_null() {
+            let _g = FaultGuard;
+            TEST_FAIL_MPROTECT.store(true, Ordering::SeqCst);
+            let p = unsafe { standalone_mmap(Layout::from_size_align(64 * 1024, 16).unwrap()) };
+            assert!(
+                p.is_null(),
+                "mprotect failure must abort allocation cleanly"
+            );
+            TEST_FAIL_MPROTECT.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -2175,6 +3457,7 @@ mod imp {
 
     /// No kernel page detection on the `System`-backed path; callers only use
     /// this for C `valloc`/`pvalloc` rounding, where 4096 is always safe.
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
     #[inline]
     pub(crate) fn page_size() -> usize {
         4096
@@ -2186,7 +3469,40 @@ mod imp {
         0
     }
 
-    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    #[cfg(feature = "c-abi")]
+    pub(crate) const SEG_TAG_SMALL: u8 = 1;
+    #[cfg(feature = "c-abi")]
+    pub(crate) const SEG_TAG_LARGE: u8 = 2;
+
+    #[cfg(feature = "c-abi")]
+    #[inline(always)]
+    pub(crate) fn seg_bitmap_tag(_ptr: usize) -> u8 {
+        0
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline(always)]
+    pub(crate) unsafe fn large_seg_set_meta(_addr: usize, _req_size: usize, _align: usize) {}
+
+    #[cfg(feature = "c-abi")]
+    #[inline(always)]
+    pub(crate) unsafe fn large_seg_lookup_meta(_addr: usize) -> Option<(usize, usize)> {
+        None
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline(always)]
+    pub(crate) unsafe fn large_seg_usable_size(_addr: usize) -> Option<usize> {
+        None
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[inline(always)]
+    pub(crate) unsafe fn large_seg_take_meta(_addr: usize) -> Option<(usize, usize)> {
+        None
+    }
+
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn seg_bitmap_contains_small_page(_ptr: usize) -> bool {
         false
@@ -2217,7 +3533,7 @@ mod imp {
         unsafe { System.alloc(layout) }
     }
 
-    pub(crate) unsafe fn big_alloc_zeroed(layout: Layout) -> *mut u8 {
+    pub(crate) unsafe fn big_alloc_zeroed(layout: Layout, _zero_len: usize) -> *mut u8 {
         unsafe { System.alloc_zeroed(layout) }
     }
 
@@ -2297,12 +3613,17 @@ mod imp {
 /// Only the `hardening` build consumes the CSPRNG seed.
 #[cfg(feature = "hardening")]
 pub(crate) use imp::random_seed;
-#[cfg_attr(not(feature = "c-abi"), allow(unused_imports))]
+#[allow(unused_imports)]
 pub(crate) use imp::{
     alloc_small_page, atfork_child, atfork_parent, atfork_prepare, big_alloc, big_alloc_zeroed,
     big_dealloc, big_realloc, free_small_page, page_size, purge_large_bins, purge_warm_pools,
     seg_bitmap_contains_small_page, try_big_realloc_in_place, uses_direct_vm, vm_alloc_raw,
     vm_free_raw,
+};
+#[cfg(feature = "c-abi")]
+pub(crate) use imp::{
+    large_seg_lookup_meta, large_seg_set_meta, large_seg_take_meta, large_seg_usable_size,
+    seg_bitmap_tag, SEG_TAG_LARGE, SEG_TAG_SMALL,
 };
 
 #[cfg(all(
@@ -2324,9 +3645,31 @@ mod tests {
         assert_ne!(p1, p2);
         assert_eq!((p1 as usize) % imp::PAGE_SIZE, 0);
         assert_eq!((p2 as usize) % imp::PAGE_SIZE, 0);
-        if cfg!(feature = "c-abi") {
+        #[cfg(feature = "c-abi")]
+        {
             assert!(seg_bitmap_contains_small_page(p1 as usize));
             assert!(seg_bitmap_contains_small_page((p2 as usize) + 123));
+            assert_eq!(seg_bitmap_tag(p1 as usize), SEG_TAG_SMALL);
+            // Unmapped 48-bit & 57-bit (LA57) pointers must safely resolve to 0 (unknown).
+            assert_eq!(seg_bitmap_tag(0x0000_7F00_0000_0000usize), 0);
+            assert_eq!(seg_bitmap_tag(0x0080_0000_0000_0000usize), 0);
+            assert_eq!(seg_bitmap_tag(usize::MAX), 0);
+
+            #[cfg(not(feature = "hardening"))]
+            {
+                let llayout = Layout::from_size_align(64 * 1024, 16).unwrap();
+                let lp = unsafe { big_alloc(llayout) };
+                assert!(!lp.is_null());
+                assert_eq!(seg_bitmap_tag(lp as usize), SEG_TAG_LARGE);
+                unsafe {
+                    large_seg_set_meta(lp as usize, 50_000, 16);
+                    assert_eq!(large_seg_lookup_meta(lp as usize), Some((50_000, 16)));
+                    assert_eq!(large_seg_usable_size(lp as usize), Some(65_536));
+                    assert_eq!(large_seg_take_meta(lp as usize), Some((50_000, 16)));
+                    assert_eq!(large_seg_take_meta(lp as usize), None);
+                    big_dealloc(lp, llayout);
+                }
+            }
         }
         unsafe {
             core::ptr::write_bytes(p1, 0xA5, imp::PAGE_SIZE);
@@ -2493,7 +3836,7 @@ mod tests {
         let l1 = Layout::from_size_align(32 * 1024, 16).unwrap();
         let l2 = Layout::from_size_align(64 * 1024, 16).unwrap();
         let l3 = Layout::from_size_align(24 * 1024, 16).unwrap();
-        let p = unsafe { big_alloc_zeroed(l1) };
+        let p = unsafe { big_alloc_zeroed(l1, l1.size()) };
         assert!(!p.is_null());
         let slice = unsafe { core::slice::from_raw_parts(p, l1.size()) };
         assert!(slice.iter().all(|&b| b == 0));

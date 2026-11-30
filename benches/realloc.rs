@@ -193,12 +193,46 @@ fn run_round(pattern: &str, ops: usize, system: bool) -> (u64, bool) {
     }
 }
 
+#[inline(never)]
+unsafe fn sys_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    std::hint::black_box(unsafe {
+        sys_alloc(std::hint::black_box(size), std::hint::black_box(align))
+    })
+}
+
+#[inline(never)]
+unsafe fn sys_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        sys_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+#[inline(never)]
+unsafe fn sys_realloc_ni(p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
+    let layout = std::alloc::Layout::from_size_align(old, align).unwrap();
+    std::hint::black_box(unsafe {
+        std::alloc::realloc(
+            std::hint::black_box(p),
+            std::hint::black_box(layout),
+            std::hint::black_box(new),
+        )
+    })
+}
+
 /// Write `min(old, new)` bytes after a realloc-like step. Full write for sizes
 /// <= `FULL_WRITE_MAX`; otherwise a documented 1-in-`SAMPLE_STRIDE` byte sample.
+/// Forces an observable readback + `black_box` so LLVM cannot DCE away writes or
+/// `std::alloc` calls as dead stores.
 ///
 /// SAFETY: `p` must point to at least `new` writable bytes and the block must
 /// have been valid for `old` bytes before the reallocation that produced it.
+#[inline(never)]
 unsafe fn write_after_realloc(p: *mut u8, old: usize, new: usize, byte: u8) {
+    let p = std::hint::black_box(p);
     let n = old.min(new);
     debug_assert!(p as usize != 0);
     if n == 0 {
@@ -207,6 +241,8 @@ unsafe fn write_after_realloc(p: *mut u8, old: usize, new: usize, byte: u8) {
     if n <= FULL_WRITE_MAX {
         // SAFETY: caller guarantees `new >= n` writable bytes at `p`.
         unsafe { std::ptr::write_bytes(p, byte, n) };
+        let tail = unsafe { std::ptr::read_volatile(p.add(n - 1)) };
+        std::hint::black_box(tail);
     } else {
         let mut off = 0usize;
         while off < n {
@@ -215,6 +251,7 @@ unsafe fn write_after_realloc(p: *mut u8, old: usize, new: usize, byte: u8) {
             off += SAMPLE_STRIDE;
         }
     }
+    std::hint::black_box(p);
 }
 
 /// One complete grow+shrink ladder timed with a single `Instant`; returns total
@@ -225,7 +262,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
         let mut size = LADDER[0];
         // SAFETY: non-zero sizes, alignment 16; all pointers freed exactly once.
         let mut p = if system {
-            unsafe { sys_alloc(size, ALIGN) }
+            unsafe { sys_alloc_ni(size, ALIGN) }
         } else {
             yimalloc::benchmark_alloc(size, ALIGN)
         };
@@ -235,13 +272,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
         for &next in &LADDER[1..] {
             let q = if system {
                 // SAFETY: p from sys_alloc(size,16); new size non-zero.
-                unsafe {
-                    std::alloc::realloc(
-                        p,
-                        std::alloc::Layout::from_size_align(size, ALIGN).unwrap(),
-                        next,
-                    )
-                }
+                unsafe { sys_realloc_ni(p, size, ALIGN, next) }
             } else {
                 // SAFETY: p came from benchmark_alloc(size,16), next > 0.
                 let q = unsafe { yimalloc::benchmark_realloc(p, size, ALIGN, next) };
@@ -259,13 +290,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
         for &prev in LADDER[..LADDER.len() - 1].iter().rev() {
             let q = if system {
                 // SAFETY: p from realloc with layout (size,16); new size non-zero.
-                unsafe {
-                    std::alloc::realloc(
-                        p,
-                        std::alloc::Layout::from_size_align(size, ALIGN).unwrap(),
-                        prev,
-                    )
-                }
+                unsafe { sys_realloc_ni(p, size, ALIGN, prev) }
             } else {
                 // SAFETY: p came from benchmark_alloc/realloc(size,16), prev > 0.
                 let q = unsafe { yimalloc::benchmark_realloc(p, size, ALIGN, prev) };
@@ -282,7 +307,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
         }
         if system {
             // SAFETY: p from sys_alloc/realloc with final layout (64,16).
-            unsafe { sys_dealloc(p, size, ALIGN) };
+            unsafe { sys_dealloc_ni(p, size, ALIGN) };
         } else {
             // SAFETY: p from benchmark_alloc(size,16).
             unsafe { yimalloc::benchmark_dealloc(p, size, ALIGN) };

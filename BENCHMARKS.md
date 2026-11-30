@@ -1,13 +1,18 @@
 # Benchmark Results
 
-Environment & Methodology:
+This document records two measured platforms cleanly separated:
+
+- **Platform A (Sections §1–§10, plus Campaign v2 / Rust-App / Idle-RSS 0.1.x):** AMD Ryzen 9 9950X (`8` vCPUs online `0-7`, `taskset -c 0-7`), Linux `7.0.0-43-generic` / `7.0.0-44-generic`, Ubuntu 26.04 `glibc 2.43`, measured on `0.1.0` / `0.1.1` (`cargo bench --no-default-features`).
+- **Platform B ([`v0.2.0` on 2-vCPU Intel Xeon VM](#platform-b-2-vcpu-intel-xeon--230-ghz-vm-v020-2026-11-30)):** Intel Xeon @ 2.30 GHz (`2` vCPUs, `Linux 6.18.57 #1-NixOS`, Ubuntu 24.04 `glibc 2.39-0ubuntu8.12`, `libmimalloc2.0 2.1.2+ds-2`), measured cleanly unloaded on the current **`v0.2.0`** tree (`2026-11-30`) against both `glibc 2.39` and `libmimalloc 2.1.2` across all Rust suites, `12`-thread idle-RSS, 7 pure-Rust apps, C-ABI `LD_PRELOAD`, and `--features hardening`/`stats`.
+
+### Platform A Environment & Methodology (`0.1.x`, Ryzen 9 9950X)
 - **CPU / Pinning:** AMD Ryzen 9 9950X (8 vCPUs online `0-7`, `taskset -c 0-7`), Linux `7.0.0-43-generic`
 - **Compiler:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`
 - **Baseline Build:** `cargo bench --no-default-features` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `stats` and `hardening` disabled, portable `x86-64` baseline)
 - **Methodology Controls:**
   - `alloc_churn` and `micro` measure standard **`align = 16 B`** allocations as their primary suites and report over-aligned (`align = size`) in separate `*_aligned` suites.
   - All timed allocation loops use `#[inline(never)]` anti-DCE wrappers and `std::hint::black_box`.
-  - `large` `mixed_live_32` cycles across 24 randomized distinct sizes (`128..1600 KiB`, ~20.25 MiB live span) decoupled from slot eviction order so it genuinely stresses cache misses past `Tcache.large` (`4 MiB`).
+  - `large` `mixed_live_32` cycles across 24 randomized distinct sizes (`128..1600 KiB`, ~20.25 MiB live span) decoupled from slot eviction order so it genuinely stresses cache misses past `Tcache.large` (`4 MiB` in `0.1.x`).
   - `latency` warms 10,000 samples before measuring 100k–200k pairs (note: Linux `Instant::now()` resolution floors p50 readings near 20 ns).
 - **System Allocators Compared (`LD_PRELOAD` on `alloc=system`):**
   - `glibc` (`std::alloc::System` default)
@@ -15,16 +20,16 @@ Environment & Methodology:
   - `mimalloc v3.7.1` (upstream tag `v3.7.1` compiled from `src/static.c` with `-O3 -fvisibility=hidden -ftls-model=initial-exec -fno-builtin-malloc`: both `base` and `-march=x86-64-v3 -DMI_OPT_SIMD=1`)
   - `jemalloc 5.3` (`/usr/lib/x86_64-linux-gnu/libjemalloc.so.2`)
 
-Unless noted otherwise, `yimalloc` (`baseline`) and `glibc` Rust numbers come from `taskset -c 0-7 bash benches/run_all.sh --no-default-features --full`, and `LD_PRELOAD` comparisons run against those exact compiled binaries under `taskset -c 0-7`.
+Unless noted otherwise, Platform A `yimalloc` (`baseline`) and `glibc` Rust numbers come from `taskset -c 0-7 bash benches/run_all.sh --no-default-features --full`, and `LD_PRELOAD` comparisons run against those exact compiled binaries under `taskset -c 0-7`.
 
 ### Methodology caveats
 
-- Harness: each suite performs an unmeasured warmup pass (10% of iterations in `common::time_ops`, 10% in `micro`) and reports the **median of 3** measured A/B-interleaved rounds (`ROUNDS = 3` in `benches/*.rs`); a separate warmup round is not run, so treat ±few-% differences as noise.
-- Op counts are equalized between `yimalloc` and `System` inside each binary, but not across build variants: §4 and §5 rows marked with `*` or a note were collected with `YIMALLOC_BENCH_OPS=200000` while `base` rows used the `--full` defaults. Those footnotes are retained; no re-run was performed for this document.
-- Latency: Linux `Instant::now()` quantization is ~10 ns on this host, which floors p50/p99 latency readings near 20/30 ns; the `latency` table cannot resolve differences below that.
-- Cross-thread handoff: §3's `yimalloc cross-thread free` column and §4's `procon` measure the handoff protocol (ring/atomic traffic) separately from same-thread allocator cost; they are not comparable to the single-thread `ns/op` tables.
-- RSS: the `rss` figures include the harness's own bookkeeping arrays (`Vec<(*mut u8, usize)>` of live pointers), so allocator-only retention is a few MiB lower than the printed absolute values. `free_all`/`small_churn_done` values are `VmRSS` snapshots, not a sum of the allocator's bounded caches (see the ≈15.2 MiB static arithmetic in `docs/internals.md`).
-- None of the tables in this file were re-measured for the current uncommitted tree; they are the historical runs named in each section.
+- Harness: each suite performs an unmeasured warmup pass (10% of iterations in `common::time_ops`, 10% in `micro`) and reports the **median of 3** measured A/B-interleaved rounds (`ROUNDS = 3` in `benches/*.rs`); treat ±few-% differences as noise.
+- Op counts are equalized between `yimalloc` and `System` inside each binary, but not across hosts or build variants: Platform A (`8` vCPU) multithread/procon tests scale up to `8` threads whereas Platform B (`2` vCPU) scales automatically to `2` threads (`available_parallelism()`). Thread counts are listed in every table.
+- Latency: `Instant::now()` quantization (~10–15 ns on Linux) floors hot/slow `p50` readings near 20–40 ns; compare shapes rather than timer floors.
+- Cross-thread handoff: `multithread` cross-thread free and `procon` measure SPSC handoff alongside allocation cost; they are not comparable to single-thread `ns/op` tables.
+- RSS: `rss` (`benches/rss.rs`) includes the harness's own pre-faulted bookkeeping `Vec`; allocator-only idle comparisons are measured cleanly by the standalone `12`-thread idle-RSS harness under Platform B and `reports/2026-11-29/rss/`.
+- Platform A tables (§1–§10, v2, rust-app, idle-RSS 0.1.x) remain verbatim historical runs; **`v0.2.0` current-tree measurements are in the [Platform B section](#platform-b-2-vcpu-intel-xeon--230-ghz-vm-v020-2026-11-30) below.**
 
 ## 1. Alloc Churn (`alloc_churn`, 200k ops, 256 live slots, median of 3 rounds)
 
@@ -389,14 +394,14 @@ which yimalloc leads mimalloc.
 
 | bench | vs glibc | vs mimalloc | vs jemalloc | metrics |
 |---|---|---|---|---|
-| alloc_churn | nan | nan | nan | 10 |
-| micro | nan | nan | nan | 5 |
-| mixed | nan | nan | nan | 3 |
-| large | nan | nan | nan | 5 |
-| multithread | nan | nan | nan | 4 |
-| procon | nan | nan | nan | 3 |
-| realloc | nan | nan | nan | 1 |
-| latency | nan | nan | nan | 20 |
+| alloc_churn | 0.925 | 0.738 | 0.902 | 10 |
+| micro | 0.773 | 0.818 | 1.117 | 5 |
+| mixed | 1.009 | 0.860 | 0.925 | 3 |
+| large | 0.088 | 0.316 | 1.731 | 5 |
+| multithread | 2.212 | 0.667 | 0.754 | 4 |
+| procon | 2.639 | 1.563 | 1.369 | 3 |
+| realloc | 1.010 | 0.878 | 1.347 | 1 |
+| latency | 0.830 | 1.120 | 1.090 | 20 |
 
 ### Where yimalloc loses (real magnitudes)
 
@@ -704,3 +709,160 @@ the extra 8 MiB returned (`24.00` vs `16.00` MiB, i.e. the
 either build — their retention is per-thread `Tcache`, which is design and is
 released only at thread exit. Byte-level evidence:
 `reports/2026-11-29/rss/REPORT.md`.
+
+---
+
+## Platform B: 2-vCPU Intel Xeon @ 2.30 GHz VM (`v0.2.0`, 2026-11-30)
+
+All measurements in this section ran cleanly unloaded on **Host B** (`v0.2.0` release tree) after all verification gates completed (`rustc 1.100.0`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `--no-default-features`).
+
+### Host B Hardware & Environment Summary (paired alongside Host A 9950X)
+
+| Property | Host A (`0.1.x` Campaign) | Host B (`v0.2.0` Campaign, current) |
+|---|---|---|
+| CPU Model | `AMD Ryzen 9 9950X 16-Core Processor` | `Intel(R) Xeon(R) CPU @ 2.30GHz` (`family 6, model 63`) |
+| Online vCPUs | **8** (`0-7`, `1` thread/core) | **2** (`0-1`, `2` cores/socket, `1` thread/core) |
+| Cache Hierarchy | Hidden in VMware guest | L1d `32 KiB`, L1i `32 KiB`, L2 `256 KiB`, L3 `45 MiB` |
+| RAM / Swap / THP | `15 GiB` / `9.9 GiB` / `always [madvise] never` | `7.8 GiB` / `8.0 GiB` / `always [madvise] never` |
+| Kernel / OS | `Linux 7.0.0-43/44` (Ubuntu 26.04) | `Linux 6.18.57 #1-NixOS` (Ubuntu 24.04.5 LTS) |
+| `glibc` baseline | `2.43` | `2.39-0ubuntu8.12` |
+| `mimalloc` rival | `3.2.8` & custom `3.7.1` (`v3+SIMD`) | `libmimalloc2.0 2.1.2+ds-2` (`LD_PRELOAD` `/usr/lib/x86_64-linux-gnu/libmimalloc.so.2`) |
+| Multithread sweep | Scales automatically up to **8 threads** | Scales automatically up to **2 threads** (`available_parallelism()`) |
+
+### Overall Geomean Scorecard (32 throughput/latency medians across 7 interleaved suites)
+
+Each suite uses interleaved A/B rounds inside the same binary process (median of 3 measured rounds after warmup), testing `yimalloc v0.2.0` once directly against `glibc 2.39` (`std::alloc::System`) and once against `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2` (`2.1.2+ds-2`). Values **`> 1.0x` mean `yimalloc v0.2.0` is faster**:
+
+| Suite | Metrics (`n`) | `yimalloc v0.2.0` vs `glibc 2.39` | `yimalloc v0.2.0` vs `libmimalloc 2.1.2` |
+|---|---:|---:|---:|
+| `alloc_churn` (`16..1024` + aligned) | 10 | **`1.996x`** | **`1.016x`** |
+| `micro` (`16/64/1024` + aligned) | 5 | **`1.665x`** | **`1.481x`** |
+| `mixed` (`short` / `long` / `mixed`) | 3 | **`1.722x`** | **`1.630x`** |
+| `large` (`64K..8M` + `mixed_live_32`) | 5 | `0.965x` | **`1.257x`** |
+| `realloc` (`grow_shrink`, `fragmented_rotate`) | 2 | `0.790x` | **`1.085x`** |
+| `multithread` (`1T`/`2T` scratch + cross-thread) | 4 | **`2.590x`** | **`1.277x`** |
+| `procon` (`procon`, `larson`, `vec_grow`, `2T`) | 3 | **`3.729x`** | **`1.621x`** |
+| **Overall Geomean** | **32** | **`1.766x`** | **`1.257x`** |
+
+---
+
+### B.1 Single-Thread Churn & Micro (`alloc_churn`, `micro`, ns/op — lower is better)
+
+| Suite / Workload | `yimalloc` (vs glibc run) | `glibc 2.39` | `ym / glibc` | `yimalloc` (vs mi run) | `libmimalloc 2.1.2` | `ym / mi` |
+|---|---:|---:|---:|---:|---:|---:|
+| `alloc_churn 16 B` (`align=16`) | 15.777 ns | 25.435 ns | **1.612x** | 14.990 ns | **13.163 ns** | 0.878x |
+| `alloc_churn 32 B` (`align=16`) | 15.307 ns | 25.140 ns | **1.642x** | 14.963 ns | **13.585 ns** | 0.908x |
+| `alloc_churn 64 B` (`align=16`) | 14.992 ns | 24.057 ns | **1.605x** | 15.023 ns | **13.643 ns** | 0.908x |
+| `alloc_churn 128 B` (`align=16`) | 14.975 ns | 23.958 ns | **1.600x** | 14.809 ns | **14.297 ns** | 0.965x |
+| `alloc_churn 256 B` (`align=16`) | 15.044 ns | 23.919 ns | **1.590x** | 14.756 ns | **13.761 ns** | 0.933x |
+| `alloc_churn 512 B` (`align=16`) | 15.334 ns | 24.028 ns | **1.567x** | 14.954 ns | **14.002 ns** | 0.936x |
+| `alloc_churn 1024 B` (`align=16`) | **15.069 ns** | 24.159 ns | **1.603x** | **14.886 ns** | 15.201 ns | **1.021x** |
+| `alloc_churn_aligned 64/64` | **15.372 ns** | 29.267 ns | **1.904x** | **14.987 ns** | 17.809 ns | **1.188x** |
+| `alloc_churn_aligned 256/256` | **15.467 ns** | 29.060 ns | **1.879x** | **14.847 ns** | 18.322 ns | **1.234x** |
+| `alloc_churn_aligned 1024/1024` | **15.121 ns** | 156.580 ns | **10.355x** | **14.980 ns** | 19.234 ns | **1.284x** |
+| `micro 16 B` (`align=16`) | **14.106 ns** | 21.067 ns | **1.493x** | **14.064 ns** | 20.748 ns | **1.475x** |
+| `micro 64 B` (`align=16`) | **14.017 ns** | 20.989 ns | **1.497x** | **14.013 ns** | 21.110 ns | **1.506x** |
+| `micro 1024 B` (`align=16`) | **13.971 ns** | 21.033 ns | **1.505x** | **13.928 ns** | 16.483 ns | **1.183x** |
+| `micro_aligned 64/64` | **14.020 ns** | 27.435 ns | **1.957x** | **14.158 ns** | 26.004 ns | **1.837x** |
+| `micro_aligned 1024/1024` | **14.001 ns** | 27.226 ns | **1.945x** | **14.175 ns** | 20.887 ns | **1.474x** |
+
+---
+
+### B.2 Mixed, Large, and Realloc (`ns/op` — lower is better)
+
+| Suite / Case | `yimalloc` (vs glibc run) | `glibc 2.39` | `ym / glibc` | `yimalloc` (vs mi run) | `libmimalloc 2.1.2` | `ym / mi` |
+|---|---:|---:|---:|---:|---:|---:|
+| `mixed short` (`0` live) | **37.270 ns** | 44.779 ns | **1.201x** | **40.240 ns** | 102.235 ns | **2.541x** |
+| `mixed long` (`4096` live, `2.75 MiB` vs `6.15 MiB` RSS delta) | **39.521 ns** | 72.572 ns | **1.836x** | **43.417 ns** | 55.933 ns | **1.288x** |
+| `mixed mixed` (`4096` live, `2.40 MiB` vs `12.63 MiB` RSS delta) | **62.150 ns** | 143.768 ns | **2.313x** | **77.687 ns** | 102.842 ns | **1.324x** |
+| `large 64 KiB` | **73.084 ns** | 90.854 ns | **1.243x** | **73.039 ns** | 88.173 ns | **1.207x** |
+| `large 256 KiB` | **212.675 ns** | 248.716 ns | **1.169x** | **225.065 ns** | 537.393 ns | **2.388x** |
+| `large 1 MiB` | **1,142.208 ns** | 1,168.584 ns | **1.023x** | **1,208.989 ns** | 1,887.016 ns | **1.561x** |
+| `large 8 MiB` | 28,645.920 ns | **25,805.585 ns** | 0.901x | 32,887.210 ns | **29,872.955 ns** | 0.908x |
+| `large mixed_live_32` | 4,823.214 ns | **3,005.934 ns** | 0.623x | 5,084.829 ns | **3,910.240 ns** | 0.769x |
+| `realloc grow_shrink` | 3,787.412 ns | **2,314.482 ns** | 0.611x | **4,154.630 ns** | 5,222.343 ns | **1.257x** |
+| `realloc fragmented_rotate` | **1,053.429 ns** | 1,075.459 ns | **1.021x** | 1,071.112 ns | **1,003.349 ns** | 0.937x |
+
+---
+
+### B.3 Multithreaded Scaling & Cross-Thread Producer-Consumer (`2` vCPUs on Host B, higher is better)
+
+*(Thread counts automatically match `available_parallelism() = 2` on Host B vs `8` on Host A.)*
+
+| Suite / Scenario | `yimalloc` | `glibc 2.39` | `ym / glibc` | `yimalloc` (vs mi run) | `libmimalloc 2.1.2` | `ym / mi` |
+|---|---:|---:|---:|---:|---:|---:|
+| `multithread` `scratch` `1T` (`ops/s`) | **63.14M** | 21.54M | **2.932x** | **62.85M** | 61.30M | **1.025x** |
+| `multithread` `scratch` `2T` (`ops/s`) | **126.57M** (`2.005x` scaling) | 43.02M | **2.942x** | **124.78M** (`1.985x` scaling) | 117.08M | **1.066x** |
+| `multithread` `cross_thread_free` `1T` (`ops/s`) | **51.89M** | 29.93M | **1.734x** | **51.10M** | 34.80M | **1.468x** |
+| `multithread` `cross_thread_free` `2T` (`ops/s`) | **12.64M** | 4.20M | **3.008x** | **12.96M** | 7.82M | **1.656x** |
+| `procon` (`2T`, Mops/s) | **34.125** | 4.522 | **7.546x** | **36.296** | 17.098 | **2.123x** |
+| `larson` (`2T`, Mops/s) | **64.242** | 27.122 | **2.369x** | **56.733** | 46.293 | **1.226x** |
+| `vec_grow` (`2T`, Mops/s) | **45.741** | 15.771 | **2.900x** | **44.424** | 27.156 | **1.636x** |
+
+---
+
+### B.4 Latency (`latency`, ns) & Self-RSS Phases (`rss`, MiB)
+
+| Size / Mode | Allocator | `p50` | `p99` | `p999` | `p9999` | `max` |
+|---:|---|---:|---:|---:|---:|---:|
+| `64 B` (`hot`) | `yimalloc v0.2.0` | **42 ns** | **44 ns** | **52 ns** | **186 ns** | 313,273 ns |
+| `64 B` (`hot`) | `glibc 2.39` | 46 ns | 50 ns | 67 ns | 5,185 ns | **39,077 ns** |
+| `64 B` (`slow`) | `yimalloc v0.2.0` | **40 ns** | **44 ns** | **53 ns** | **333 ns** | **36,104 ns** |
+| `64 B` (`slow`) | `glibc 2.39` | 50 ns | 53 ns | 68 ns | 5,542 ns | 58,341 ns |
+| `1024 B` (`hot`) | `yimalloc v0.2.0` | **42 ns** | **44 ns** | **51 ns** | 5,133 ns | 58,535 ns |
+| `1024 B` (`hot`) | `glibc 2.39` | 46 ns | 65 ns | 90 ns | **4,586 ns** | **55,808 ns** |
+| `1024 B` (`slow`) | `yimalloc v0.2.0` | **40 ns** | **42 ns** | **52 ns** | **207 ns** | **38,893 ns** |
+| `1024 B` (`slow`) | `glibc 2.39` | 51 ns | 69 ns | 135 ns | 5,793 ns | 39,291 ns |
+
+`benches/rss.rs` (`100k` LCG blocks, `mt_threads = 4`, MiB = `bytes / 1048576`):
+`allocate`: live `196.09 MiB` / RSS `216.14 MiB` (`1.102x`) -> `free_all`: `10.44 MiB` -> `mt_allocate (4T)`: `98.04 MiB` live / `109.40 MiB` RSS (`1.116x`) -> `mt_free`: `15.03 MiB` -> `blowout_4k_16k`: `80.00 MiB` live / `90.67 MiB` RSS -> **`post_blowout_purge` (`live = 0`): `4.65 MiB`** (`4,874,240 B`, peak `VmHWM = 216.23 MiB`).
+
+---
+
+### B.5 3-Way 12-Thread Idle-RSS Comparison (`MiB`, median of 3 runs)
+
+Reproduces the 12-thread mixed-churn idle-RSS protocol (`small = 20000`, `medium = 2000`, `large = 200 × 64 KiB`, park -> `purge()` -> join -> `purge()` -> final idle, `/proc/self/status` KiB / `1024`):
+
+| Allocator | `pre_purge` | `purge()` returned | `post_purge` | `after_join` | `final_purge` | **`final` RSS** | **Peak `VmHWM`** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`yimalloc v0.2.0`** | **248.45 MiB** | **38.50 MiB** | **221.81 MiB** | 44.29 MiB | 27.28 MiB | **2.14 MiB** (`2,196 KiB`) | **248.45 MiB** |
+| `libmimalloc 2.1.2` | 323.06 MiB | 0.00 MiB | 323.06 MiB | 321.94 MiB | 0.00 MiB | **1.45 MiB** (`1,484 KiB`) | 323.06 MiB |
+| `glibc 2.39` | 295.52 MiB | 0.00 MiB | 295.53 MiB | **2.82 MiB** | 0.00 MiB | 2.82 MiB (`2,888 KiB`) | 296.09 MiB |
+
+Compared against the historical Host A `0.1.0` (`41.30 MiB`) and `0.1.1` (`23.11 MiB`) runs, **`v0.2.0` drops final idle RSS to `2.14 MiB`** (**`19.3x`** lower than `0.1.0`, **`10.8x`** lower than `0.1.1`) while holding peak `VmHWM` **74.6 MiB below `libmimalloc 2.1.2`** and **47.6 MiB below `glibc 2.39`**. *(Note: `libmimalloc 2.1.2` on thread exit drops to `1.45 MiB` at the cost of holding `321.94 MiB` resident while parked and peaking at `323.06 MiB` `VmHWM`.)*
+
+---
+
+### B.6 7-App Pure-Rust Benchmark (`YVA_SCALE = 3`, ms — lower is better, median of 3 runs)
+
+| App (`threads_reduce = 2T`) | `yimalloc v0.2.0` | `libmimalloc 2.1.2` | `glibc 2.39` | `ym` vs `mi` | `ym` vs `glibc` |
+|---|---:|---:|---:|---:|---:|
+| `hashmap_strings` | 42.79 ms | **39.41 ms** | 49.24 ms | 0.921x | **1.150x** |
+| `vec_churn` | 21.50 ms | **15.15 ms** | 27.78 ms | 0.705x | **1.292x** |
+| `json_build` | 13.65 ms | **13.17 ms** | 16.46 ms | 0.964x | **1.205x** |
+| `btreemap_order` | 22.12 ms | **20.52 ms** | 24.43 ms | 0.928x | **1.104x** |
+| `sort_strings` | 15.06 ms | **14.10 ms** | 19.36 ms | 0.937x | **1.285x** |
+| `threads_reduce` (`2T`) | **3.70 ms** | 5.53 ms | 4.53 ms | **1.495x** | **1.224x** |
+| `live_eviction` | 24.53 ms | **20.36 ms** | 30.88 ms | 0.830x | **1.259x** |
+| **`TOTAL` / 7-App Geomean** | **142.67 ms** | **132.30 ms** | 175.04 ms | **`0.945x`** | **`1.215x`** |
+
+---
+
+### B.7 C-ABI `LD_PRELOAD` Benchmark (`cabi_bench`, median of 3 runs, ns/op) & Hardening/Stats Cost
+
+Verified with `LD_DEBUG=bindings` confirming symbol binding (`malloc`, `calloc`, `realloc`, `free`) to both `libyimalloc_preload.so` and `libmimalloc.so.2`:
+
+| C-ABI Churn Size | `yimalloc v0.2.0` (`LD_PRELOAD`) | `libmimalloc 2.1.2` (`LD_PRELOAD`) | `glibc 2.39` | `ym` vs `mi` | `ym` vs `glibc` |
+|---|---:|---:|---:|---:|---:|
+| `64 B` | **21.06 ns** | 25.52 ns | 21.25 ns | **1.212x** | **1.009x** |
+| `1024 B` | **21.00 ns** | 25.66 ns | 21.18 ns | **1.222x** | **1.009x** |
+| `64 KiB` | 45.86 ns | **30.80 ns** | 47.12 ns | 0.672x | **1.027x** |
+| `256 KiB` | **48.89 ns** | 291.22 ns | 199.62 ns | **5.957x** | **4.083x** |
+
+Opt-in feature costs on Host B (`alloc_churn`, median of 3 rounds, ns/op):
+
+| Profile | `16 B` | `64 B` | `256 B` | `1024 B` | `1024 B` (`align=1024`) |
+|---|---:|---:|---:|---:|---:|
+| Default (`--no-default-features`) | **15.777 ns** | **14.992 ns** | **15.044 ns** | **15.069 ns** | **15.121 ns** |
+| `--features hardening` (`alloc_bits` + XOR + `0xDF` UAF poison sweep) | 47.046 ns | 52.663 ns | 91.190 ns | 254.518 ns | 254.559 ns |
+| `--features stats` (atomic counters) | 62.183 ns | 62.298 ns | 62.194 ns | 62.104 ns | 62.071 ns |

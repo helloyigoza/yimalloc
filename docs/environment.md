@@ -139,3 +139,93 @@ taskset from util-linux 2.41.3
 ```
 
 `taskset` is available; pinning with `taskset -c 0-7 <command>` is possible. The benchmark harness does not pin threads itself — any pinned run must be recorded explicitly as pinned vs unpinned.
+
+---
+
+## 5. Host B — 2-vCPU Intel Xeon @ 2.30 GHz VM (`2026-11-30`, `v0.2.0`)
+
+Captured verbatim on the unloaded VM used for all `v0.2.0` verification gates (`Miri`, `ASan`, `TSan`, 21-config Cargo matrix, `fuzz_diff`, `preload`, `cargo package`) and the second-platform `v0.2.0` benchmark suite against `glibc 2.39` and `libmimalloc 2.1.2`.
+
+```console
+$ uname -a
+Linux devbox 6.18.57 #1-NixOS SMP PREEMPT_DYNAMIC @1792058300 x86_64 x86_64 x86_64 GNU/Linux
+
+$ nproc
+2
+
+$ cat /etc/os-release
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.5 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+```
+
+`lscpu` (key lines, verbatim):
+
+```console
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           46 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  2
+On-line CPU(s) list:                     0,1
+Vendor ID:                               GenuineIntel
+Model name:                              Intel(R) Xeon(R) CPU @ 2.30GHz
+CPU family:                              6
+Model:                                   63
+Thread(s) per core:                      1
+Core(s) per socket:                      2
+Socket(s):                               1
+Stepping:                                0
+BogoMIPS:                                4599.99
+Hypervisor vendor:                       KVM
+Virtualization type:                     full
+L1d cache:                               32 KiB (1 instance)
+L1i cache:                               32 KiB (1 instance)
+L2 cache:                                256 KiB (1 instance)
+L3 cache:                                45 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0,1
+```
+
+Memory, THP, system allocator packages, and Rust/Miri toolchain:
+
+```console
+$ free -h
+               total        used        free      shared  buff/cache   available
+Mem:           7.8Gi       650Mi       2.0Gi       2.7Mi       5.5Gi       7.1Gi
+Swap:          8.0Gi       4.0Ki       8.0Gi
+
+$ grep -E '^(MemTotal|MemAvailable|SwapTotal):' /proc/meminfo
+MemTotal:        8150016 kB
+MemAvailable:    7484064 kB
+SwapTotal:       8388604 kB
+
+$ cat /sys/kernel/mm/transparent_hugepage/enabled
+always [madvise] never
+
+$ dpkg-query -W -f='${Package}\t${Version}\n' libc6 libmimalloc2.0 libmimalloc-dev
+libc6	2.39-0ubuntu8.12
+libmimalloc-dev	2.1.2+ds-2
+libmimalloc2.0	2.1.2+ds-2
+
+$ rustc --version --verbose
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: x86_64-unknown-linux-gnu
+release: 1.100.0
+LLVM version: 23.1.5
+
+$ rustc +nightly --version
+rustc 1.102.0-nightly (2be539647 2026-11-29)
+
+$ cargo +nightly miri --version
+miri 0.1.0 (2be539647f 2026-11-29)
+```
+
+**Topology note for cross-host reading:** Host A (`Ryzen 9 9950X`) provides 8 vCPUs for multithreaded scaling (`multithread`, `procon`, `threads_reduce`), while Host B provides 2 vCPUs (`available_parallelism() = 2`). Thread-agnostic single-thread loops, C-ABI `LD_PRELOAD`, and the `12`-thread idle-RSS harness (which explicitly spawns 12 workers regardless of CPU count) are directly comparable across hosts alongside each host's own `glibc` and `mimalloc` baselines (`mimalloc v3.2.8`/`v3.7.1` on Host A; `libmimalloc 2.1.2` on Host B).

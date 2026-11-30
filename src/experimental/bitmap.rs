@@ -39,6 +39,8 @@ const PAGE_SIZE: usize = 64 * 1024;
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 const MAX_WORDS: usize = 64; // 4096 bits
 const MAX_PAGES_PER_CLASS: usize = 32;
+const NUM_CLASSES: usize = crate::class::NUM_CLASSES;
+const SMALL_CLASSES: usize = crate::class::SMALL_CLASSES;
 const MAGIC: u64 = 0x5949_4254_4D41_5030; // "YIBITMAP0", distinct per module
 
 /// Page lifecycle state, stored in `PageHdr::state`.
@@ -89,7 +91,7 @@ struct PageHdr {
     words: [AtomicU64; MAX_WORDS],
 }
 
-static ABANDONED_LOCK: Mutex<[usize; 88]> = Mutex::new([0; 88]);
+static ABANDONED_LOCK: Mutex<[usize; NUM_CLASSES]> = Mutex::new([0; NUM_CLASSES]);
 
 struct ThreadExitGuard;
 impl Drop for ThreadExitGuard {
@@ -128,7 +130,7 @@ const fn initial_word(w: usize, nblocks: usize) -> u64 {
 unsafe fn page_has_free(page: *mut u8) -> bool {
     // SAFETY: caller guarantees a live page with a valid header at its base.
     let hdr = &*(page as *const PageHdr);
-    if hdr.magic != MAGIC || hdr.class >= 88 {
+    if hdr.magic != MAGIC || usize::from(hdr.class) >= NUM_CLASSES {
         return false;
     }
     let nblocks = hdr.nblocks as usize;
@@ -172,7 +174,7 @@ unsafe fn page_state(page: *mut u8) -> u8 {
 ///
 /// # Safety
 /// `heads` is the guarded abandoned-list array and `page` is a live page.
-unsafe fn link_abandoned_locked(heads: &mut [usize; 88], idx: usize, page: usize) -> bool {
+unsafe fn link_abandoned_locked(heads: &mut [usize; NUM_CLASSES], idx: usize, page: usize) -> bool {
     // SAFETY: `page` is a live `new_page` result whose header we own.
     let hdr = unsafe { &*(page as *const PageHdr) };
     debug_assert_eq!(usize::from(hdr.class), idx);
@@ -247,7 +249,7 @@ unsafe fn park_page(page: *mut u8) -> bool {
 ///
 /// # Safety
 /// `page` is a live page whose block was just freed; `idx` is its class.
-unsafe fn promote_parked_locked(heads: &mut [usize; 88], idx: usize, page: usize) -> bool {
+unsafe fn promote_parked_locked(heads: &mut [usize; NUM_CLASSES], idx: usize, page: usize) -> bool {
     // A page with no free block cannot serve another thread: leave it parked,
     // the next returned block retries.
     // SAFETY: live page, no shard references it (a parked page is exclusive).
@@ -270,7 +272,11 @@ unsafe fn promote_parked_locked(heads: &mut [usize; 88], idx: usize, page: usize
 /// # Safety
 /// `page` is exclusively owned by the caller (fresh, popped and unpublished,
 /// or just removed from a shard) and has a valid header.
-unsafe fn abandon_exclusive_locked(heads: &mut [usize; 88], idx: usize, page: usize) -> bool {
+unsafe fn abandon_exclusive_locked(
+    heads: &mut [usize; NUM_CLASSES],
+    idx: usize,
+    page: usize,
+) -> bool {
     // SAFETY: live page, exclusively owned.
     unsafe { park_page(page as *mut u8) };
     // SAFETY: live page, exclusive and unreachable; the CAS inside only links
@@ -278,43 +284,59 @@ unsafe fn abandon_exclusive_locked(heads: &mut [usize; 88], idx: usize, page: us
     unsafe { promote_parked_locked(heads, idx, page) }
 }
 
-fn drain_thread_shards() {
-    let mut drained = [0usize; 88 * MAX_PAGES_PER_CLASS];
-    let mut has_any = false;
-    let _ = SHARDS.try_with(|cell| {
-        let shards = unsafe { &mut *cell.get() };
-        for i in 0..shards.pages.len() {
-            let p = shards.pages[i];
-            if p != 0 {
-                drained[i] = p;
-                shards.pages[i] = 0;
-                has_any = true;
+fn drain_shard_set(shards: &mut ShardSet) {
+    for idx in 0..NUM_CLASSES {
+        if shards.count[idx] == 0 {
+            continue;
+        }
+        let mut cls = [0usize; MAX_PAGES_PER_CLASS];
+        let base = idx * MAX_PAGES_PER_CLASS;
+        cls.copy_from_slice(&shards.pages[base..base + MAX_PAGES_PER_CLASS]);
+        shards.pages[base..base + MAX_PAGES_PER_CLASS].fill(0);
+        shards.count[idx] = 0;
+        shards.next[idx] = 0;
+        let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for page in cls {
+            if page != 0 {
+                // SAFETY: the page was owned by this exiting thread's shards
+                // and is not reachable by anyone else.
+                unsafe { abandon_exclusive_locked(&mut heads, idx, page) };
             }
         }
-        shards.count = [0; 88];
-        shards.next = [0; 88];
-    });
-    if !has_any {
-        return;
     }
-    let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for idx in 0..88 {
-        let base = idx * MAX_PAGES_PER_CLASS;
-        for slot in 0..MAX_PAGES_PER_CLASS {
-            let page = drained[base + slot];
-            if page == 0 {
-                continue;
+}
+
+fn drain_thread_shards() {
+    for idx in 0..NUM_CLASSES {
+        let mut cls = [0usize; MAX_PAGES_PER_CLASS];
+        let mut has_class = false;
+        let _ = SHARDS.try_with(|cell| {
+            let shards = unsafe { &mut *cell.get() };
+            if shards.count[idx] == 0 {
+                return;
             }
-            // Park FIRST, then test for a free block. A concurrent `dealloc`
-            // clears a bit and then reads the state: parking before the test
-            // guarantees that either it observes PARKED and promotes the page,
-            // or this test observes its cleared bit and links the page.
-            // SAFETY: the page was owned by this exiting thread's shards and
-            // is not reachable by anyone else.
-            unsafe { abandon_exclusive_locked(&mut heads, idx, page) };
-            // A page with no free block stays parked on purpose: all of its
-            // blocks are live, so unmapping it would be a use-after-free.
-            // The first block that returns promotes it (see `promote_parked`).
+            let base = idx * MAX_PAGES_PER_CLASS;
+            for slot in 0..MAX_PAGES_PER_CLASS {
+                let p = shards.pages[base + slot];
+                if p != 0 {
+                    cls[slot] = p;
+                    shards.pages[base + slot] = 0;
+                    has_class = true;
+                }
+            }
+            shards.count[idx] = 0;
+            shards.next[idx] = 0;
+        });
+        if !has_class {
+            continue;
+        }
+        let mut heads = ABANDONED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for page in cls {
+            if page != 0 {
+                // SAFETY: the page was owned by this exiting thread's shards and
+                // is not reachable by anyone else.
+                unsafe { abandon_exclusive_locked(&mut heads, idx, page) };
+            }
         }
     }
 }
@@ -442,18 +464,24 @@ const DATA_OFFSET: usize = align_up_const(core::mem::size_of::<PageHdr>(), 16);
 
 struct ShardSet {
     // Flattened [class][slot] page bases; 0 means unused.
-    pages: [usize; 88 * MAX_PAGES_PER_CLASS],
-    count: [u8; 88],
-    next: [u8; 88],
+    pages: [usize; NUM_CLASSES * MAX_PAGES_PER_CLASS],
+    count: [u8; NUM_CLASSES],
+    next: [u8; NUM_CLASSES],
 }
 
 impl ShardSet {
     const fn new() -> Self {
         Self {
-            pages: [0; 88 * MAX_PAGES_PER_CLASS],
-            count: [0; 88],
-            next: [0; 88],
+            pages: [0; NUM_CLASSES * MAX_PAGES_PER_CLASS],
+            count: [0; NUM_CLASSES],
+            next: [0; NUM_CLASSES],
         }
+    }
+}
+
+impl Drop for ShardSet {
+    fn drop(&mut self) {
+        drain_shard_set(self);
     }
 }
 
@@ -555,7 +583,7 @@ unsafe fn new_page(idx: u8, stride: usize) -> *mut u8 {
 unsafe fn take_from_page(page: *mut u8) -> *mut u8 {
     // SAFETY: caller guarantees a live page with a valid header at its base.
     let hdr = &*(page as *const PageHdr);
-    if hdr.magic != MAGIC || hdr.class >= 88 {
+    if hdr.magic != MAGIC || usize::from(hdr.class) >= NUM_CLASSES {
         debug_assert!(false, "bitmap page magic mismatch");
         return core::ptr::null_mut();
     }
@@ -597,9 +625,9 @@ unsafe fn take_from_page(page: *mut u8) -> *mut u8 {
 ///
 /// # Safety
 /// `layout` must describe the live request and `idx` must be its size class;
-/// the dispatcher guarantees `layout.align() <= 16` and `idx < 88`.
+/// the dispatcher guarantees `layout.align() <= 16` and `idx < NUM_CLASSES`.
 pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
-    if layout.align() > 16 || idx as usize >= 88 || layout.size() == 0 {
+    if layout.align() > 16 || idx as usize >= NUM_CLASSES || layout.size() == 0 {
         return core::ptr::null_mut();
     }
     let stride = class_size(idx as usize);
@@ -626,9 +654,12 @@ pub(crate) unsafe fn alloc(layout: Layout, idx: u8) -> *mut u8 {
     let _guard = ReentrancyGuard;
 
     // `try_with` (not `with`): after this thread's TLS has been destroyed the
-    // dispatcher must fall back to `classical` instead of panicking.
+    // dispatcher must fall back to `classical` instead of panicking or installing
+    // new pages into `SHARDS` after `EXIT_GUARD` has already drained.
+    if EXIT_GUARD.try_with(|_| {}).is_err() {
+        return core::ptr::null_mut();
+    }
     let p = match SHARDS.try_with(|cell| {
-        let _ = EXIT_GUARD.try_with(|_| {});
         // SAFETY: `IN_ALLOC` guarantees single non-re-entrant mutable access
         // to this thread's `ShardSet` on this thread.
         unsafe { alloc_with_shards(Some(&mut *cell.get()), layout, idx) }
@@ -775,7 +806,7 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
         debug_assert!(false, "bitmap dealloc: registered page with bad magic");
         return;
     }
-    if hdr.class >= 88 {
+    if usize::from(hdr.class) >= NUM_CLASSES {
         debug_assert!(false, "bitmap dealloc: page has invalid class");
         return;
     }
@@ -849,7 +880,7 @@ mod tests {
     #[test]
     fn round_trip_all_classes_align_8_and_16() {
         let _g = lock();
-        for idx in 0..80usize {
+        for idx in 0..SMALL_CLASSES {
             let size = class_size(idx);
             for align in [8usize, 16] {
                 let layout = Layout::from_size_align(size, align).unwrap();
@@ -917,11 +948,11 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             let alloc_round = state & 1 == 0;
             if alloc_round || live.is_empty() {
-                let idx = ((state >> 8) % 88) as usize;
+                let idx = (state >> 8) as usize % NUM_CLASSES;
                 let size = class_size(idx);
                 let align = if state >> 16 & 1 == 0 { 8 } else { 16 };
                 let layout = Layout::from_size_align(size, align).unwrap();
-                // SAFETY: idx < 88, align <= 16, size matches class.
+                // SAFETY: idx < NUM_CLASSES, align <= 16, size matches class.
                 let p = unsafe { alloc(layout, idx as u8) };
                 if p.is_null() {
                     continue; // cap reached; no accounting happened
@@ -996,7 +1027,7 @@ mod tests {
     #[test]
     fn nblocks_never_exceeds_bitmap_capacity() {
         let _g = lock();
-        for idx in 0..80usize {
+        for idx in 0..SMALL_CLASSES {
             let stride = class_size(idx).max(16);
             // SAFETY: valid class stride; new_page is a private constructor
             // that only allocates a System page and writes its own header.
@@ -1132,10 +1163,10 @@ mod tests {
                             .wrapping_mul(6364136223846793005)
                             .wrapping_add(1442695040888963407);
                         if state & 1 == 0 || live.is_empty() {
-                            let idx = ((state >> 8) % 88) as usize;
+                            let idx = (state >> 8) as usize % NUM_CLASSES;
                             let size = class_size(idx);
                             let layout = Layout::from_size_align(size, 16).unwrap();
-                            // SAFETY: idx < 88, align 16, size matches class.
+                            // SAFETY: idx < NUM_CLASSES, align 16, size matches class.
                             let p = unsafe { alloc(layout, idx as u8) };
                             if p.is_null() {
                                 continue;
@@ -1502,7 +1533,10 @@ mod tests {
                 // SAFETY: list entries are live pages.
                 cur = unsafe { (*(cur as *const PageHdr)).next_abandoned };
                 guard += 1;
-                assert!(guard <= 88 * MAX_PAGES_PER_CLASS, "list cycle detected");
+                assert!(
+                    guard <= NUM_CLASSES * MAX_PAGES_PER_CLASS,
+                    "list cycle detected"
+                );
             }
             n
         };
@@ -1522,5 +1556,46 @@ mod tests {
         // SAFETY: test-owned page; park it so no other test adopts it.
         assert!(unsafe { park_page(again) });
         assert!(unsafe { park_page(again) }, "park_page not idempotent");
+    }
+
+    #[test]
+    fn alloc_after_exit_guard_teardown_returns_null_without_leaking() {
+        let _g = lock();
+        struct LateAllocInDtor;
+        impl Drop for LateAllocInDtor {
+            fn drop(&mut self) {
+                let layout = Layout::from_size_align(64, 16).unwrap();
+                let idx = crate::class::size_class(64).unwrap();
+                // EXIT_GUARD has already dropped in LIFO order before LateAllocInDtor.
+                let p = unsafe { super::alloc(layout, idx) };
+                assert!(
+                    p.is_null(),
+                    "bitmap::alloc must fail closed (null -> classical fallback) after EXIT_GUARD teardown"
+                );
+            }
+        }
+        thread_local! {
+            static LATE: LateAllocInDtor = const { LateAllocInDtor };
+        }
+        let run = || {
+            std::thread::spawn(|| {
+                // Touch LATE first so EXIT_GUARD registers later and drops first.
+                LATE.with(|_| {});
+                let layout = Layout::from_size_align(64, 16).unwrap();
+                let idx = crate::class::size_class(64).unwrap();
+                let p = unsafe { super::alloc(layout, idx) };
+                assert!(!p.is_null());
+                unsafe { super::dealloc(p, layout) };
+            })
+            .join()
+            .unwrap();
+        };
+        run();
+        let before = ALLOCATED_PAGES.load(Ordering::Relaxed);
+        for _ in 0..8 {
+            run();
+        }
+        let after = ALLOCATED_PAGES.load(Ordering::Relaxed);
+        assert_eq!(before, after, "bitmap teardown alloc leaked pages");
     }
 }

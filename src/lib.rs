@@ -59,12 +59,10 @@ pub use stats::{
 ///
 /// Explicitly NOT drained by this function:
 /// - per-thread allocator caches: the classical `Tcache` bins/spares and its
-///   8-slot large-block cache (`TCACHE_LARGE_BUDGET = 256 KiB`) — live threads
+///   8-slot large-block cache (`TCACHE_LARGE_BUDGET = 1 MiB`) — live threads
 ///   keep these by design and release them only on thread exit. Retention is
 ///   bounded by the per-thread budgets (`TCACHE_BIN_BUDGET` / large budget),
 ///   observable via [`cached_bytes_current_thread`],
-/// - the lock-free `TRANSFER` rings (cross-thread batch handoff), which may
-///   hold blocks parked by threads that are still running,
 /// - any state owned by the experimental modules (`x-freelist`, `x-transfer`,
 ///   `x-slab`, `x-arena`, `x-bitmap`): they expose no page-return hook, so no
 ///   purge is attempted for them rather than faking one,
@@ -74,8 +72,11 @@ pub use stats::{
 ///   of the allocator's working set,
 /// - standalone `mmap`ed huge allocations, which are already returned on free.
 ///
-/// Because per-thread caches and rings keep their contents, a single call may
-/// return less than the process's total cached bytes.
+/// The lock-free `TRANSFER` rings, `central.chains`, `central.loose`, and
+/// `central.empty_page` *are* drained back to their owning 64 KiB pages, so
+/// pages pinned by post-burst ring/central blocks return promptly to the OS.
+/// Because live per-thread caches keep their contents, a single call while
+/// threads stay parked may return less than the process's total cached bytes.
 pub fn purge() -> usize {
     // Highest-level caches first: pages they release fall back into the `os`
     // warm pools, which the final stage advises/unmaps in this same call. The
@@ -85,6 +86,10 @@ pub fn purge() -> usize {
     // granules it just returned to the warm pool, in this same call.
     freed += crate::os::purge_large_bins();
     freed += crate::os::purge_warm_pools();
+    #[cfg(feature = "c-abi")]
+    {
+        freed += crate::cabi::purge_shards();
+    }
     freed
 }
 
@@ -93,9 +98,9 @@ pub fn purge() -> usize {
 /// allocator cache is not armed, and is panic-free during TLS teardown.
 ///
 /// Per-thread retention is bounded by `TCACHE_BIN_BUDGET` (256 KiB) for small
-/// blocks and `TCACHE_LARGE_BUDGET` (256 KiB) for large blocks; the value may
-/// briefly exceed the small-block budget by the class currently being freed
-/// into.
+/// blocks and `TCACHE_LARGE_BUDGET` (1 MiB) for large blocks; the value may
+/// briefly exceed the small-block budget by the active class currently being
+/// freed into (at most one batch spare).
 #[doc(hidden)]
 pub fn cached_bytes_current_thread() -> usize {
     classical::cached_bytes_current_thread()
@@ -134,20 +139,22 @@ pub fn fork_handlers_installed() -> bool {
 mod fork_support {
     use core::cell::Cell;
     use core::ffi::c_int;
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
     use std::thread_local;
 
     const UNINSTALLED: u8 = 0;
-    /// Some thread is inside `pthread_atfork` right now. A thread that hits
-    /// this state waits for the installer to finish (bounded spin + yield)
-    /// instead of proceeding unregistered; see `install`.
+    /// Some thread is inside `pthread_atfork` right now. Waiting threads yield
+    /// boundedly and recover orphaned child states; see `install`.
     const INSTALLING: u8 = 1;
     const INSTALLED: u8 = 2;
 
-    /// Bounded spin before yielding while waiting for another installer.
+    /// Bounded spin + yield budget before backing off uncached to avoid AB-BA
+    /// deadlocks against glibc's internal atfork / dynamic-linker locks.
     const SPIN_LIMIT: u32 = 64;
+    const YIELD_LIMIT: u32 = 256;
 
     static STATE: AtomicU8 = AtomicU8::new(UNINSTALLED);
+    static INSTALLER_PID: AtomicU32 = AtomicU32::new(0);
 
     // True only on the thread currently inside `pthread_atfork`. `pthread_atfork`
     // is allowed to allocate internally; such a re-entrant `malloc` must return
@@ -253,26 +260,46 @@ mod fork_support {
         // `pthread_atfork`: `maybe_install` runs before the first lock in
         // `big_alloc`, `big_alloc_zeroed` and `try_arm`, the `.init_array` entry
         // runs before `main` and any allocation, and preload's `ensure_atfork`
-        // runs before allocation as well. So a fork during registration cannot
-        // observe the atfork prepare path deadlocking against this thread.
+        // runs before allocation as well.
         if in_install() {
             // Re-entrant `malloc` from inside `pthread_atfork` on the installing
             // thread. Never block or register again: run uncached and let the
             // outer call finish.
             return false;
         }
+        let my_pid = std::process::id();
         let mut spins = 0u32;
+        let mut yields = 0u32;
         loop {
             match STATE.load(Ordering::Acquire) {
                 INSTALLED => return true,
-                // Another thread is registering. Wait for it: proceeding
-                // unregistered would leave this thread's `fork()` uncovered.
+                // Another thread (or a pre-fork parent thread whose child
+                // inherited stale `INSTALLING`) owns registration.
                 INSTALLING => {
+                    let owner = INSTALLER_PID.load(Ordering::Acquire);
+                    if owner != 0 && owner != my_pid {
+                        // A fork child cannot resume the parent's installer
+                        // thread; reset `INSTALLING` and re-register safely.
+                        let _ = STATE.compare_exchange(
+                            INSTALLING,
+                            UNINSTALLED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        continue;
+                    }
                     if spins < SPIN_LIMIT {
                         spins += 1;
                         core::hint::spin_loop();
-                    } else {
+                    } else if yields < YIELD_LIMIT {
+                        yields += 1;
                         std::thread::yield_now();
+                    } else {
+                        // Timed out waiting on `INSTALLING`: this thread may hold
+                        // an internal libc lock (e.g. `atfork_lock` or loader lock)
+                        // that `pthread_atfork` needs. Back off uncached (`DEAD`)
+                        // instead of deadlocking.
+                        return false;
                     }
                     continue;
                 }
@@ -282,6 +309,7 @@ mod fork_support {
                 .compare_exchange(UNINSTALLED, INSTALLING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                INSTALLER_PID.store(my_pid, Ordering::Release);
                 // Registration window: mark this thread re-entrant so a `malloc`
                 // performed inside `pthread_atfork` returns immediately instead
                 // of waiting on its own `INSTALLING` state. The guard also
@@ -291,6 +319,7 @@ mod fork_support {
                     // TLS disappeared during thread teardown between the check
                     // and the CAS: undo and let the caller run uncached.
                     None => {
+                        INSTALLER_PID.store(0, Ordering::Release);
                         STATE.store(UNINSTALLED, Ordering::Release);
                         return false;
                     }
@@ -300,6 +329,7 @@ mod fork_support {
                 // run before libc's atfork list is ready on some loaders, and a
                 // later allocator slow path should be able to retry.
                 let rc = unsafe { pthread_atfork(Some(prepare), Some(parent), Some(child)) };
+                INSTALLER_PID.store(0, Ordering::Release);
                 // The guard lives until this block ends, i.e. after the state
                 // store below: a re-entrant malloc must still see IN_INSTALL.
                 if rc == 0 {
@@ -402,13 +432,14 @@ pub(crate) enum Route {
 pub(crate) const BIG_MAX: usize = 16384;
 
 pub(crate) const fn has_experiment() -> bool {
-    cfg!(any(
-        feature = "x-freelist",
-        feature = "x-transfer",
-        feature = "x-slab",
-        feature = "x-arena",
-        feature = "x-bitmap"
-    ))
+    !cfg!(feature = "hardening")
+        && cfg!(any(
+            feature = "x-freelist",
+            feature = "x-transfer",
+            feature = "x-slab",
+            feature = "x-arena",
+            feature = "x-bitmap"
+        ))
 }
 
 /// Feature-precedence route selection.
@@ -482,6 +513,12 @@ fn big_sys_layout(layout: Layout) -> Option<Layout> {
         let bits = usize::BITS - 1 - (size - 1).leading_zeros();
         let step = 1usize << (bits - 1);
         (size + step - 1) & !(step - 1)
+    } else if size > 1024 * 1024 && size <= 8 * 1024 * 1024 && align <= 4096 {
+        // Four sub-buckets per power of two in (1 MiB ..= 8 MiB]: 12 buckets
+        // total (1.25M..8M), <= 25% internal slack, exact MiB boundaries unchanged.
+        let bits = usize::BITS - 1 - (size - 1).leading_zeros();
+        let step = 1usize << (bits - 2);
+        (size + step - 1) & !(step - 1)
     } else {
         size
     };
@@ -530,7 +567,7 @@ unsafe fn big_alloc_zeroed(layout: Layout) -> *mut u8 {
     }
     // SAFETY: non-empty size, power-of-two align; os::big_alloc_zeroed preserves
     // OS clean zero pages when un-dirtied.
-    let p = unsafe { os::big_alloc_zeroed(sys_layout) };
+    let p = unsafe { os::big_alloc_zeroed(sys_layout, layout.size()) };
     if !p.is_null() {
         stats::note_alloc(layout.size());
     }
@@ -607,6 +644,10 @@ unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *
         stats::note_realloc(old_norm, new_size);
         return ptr;
     }
+    if unsafe { os::try_big_realloc_in_place(ptr, old_sys, new_sys) } {
+        stats::note_realloc(old_norm, new_size);
+        return ptr;
+    }
     let copy = layout.size().min(new_size);
     // Relocation: prefer a matching TLS-cached large block, reusing the old
     // block in the cache instead of returning it to the OS. Same
@@ -638,6 +679,7 @@ unsafe fn big_realloc_system(ptr: *mut u8, layout: Layout, new_size: usize) -> *
     feature = "x-arena",
     feature = "x-bitmap"
 ))]
+#[cfg_attr(feature = "hardening", allow(dead_code))]
 unsafe fn experiment_alloc(layout: Layout, idx: u8) -> *mut u8 {
     #[cfg(feature = "x-freelist")]
     {
@@ -683,6 +725,7 @@ unsafe fn experiment_alloc(layout: Layout, idx: u8) -> *mut u8 {
     feature = "x-arena",
     feature = "x-bitmap"
 ))]
+#[cfg_attr(feature = "hardening", allow(dead_code))]
 unsafe fn experiment_dealloc(ptr: *mut u8, layout: Layout) {
     #[cfg(feature = "x-freelist")]
     {
@@ -1056,5 +1099,43 @@ mod tests {
         assert!(!p.is_null());
         // SAFETY: `p` came from `benchmark_alloc(128, 16)`.
         unsafe { benchmark_dealloc(p, 128, 16) };
+    }
+
+    #[test]
+    fn big_realloc_prefers_in_place_over_large_cache() {
+        // Populate the thread's large cache with a 128 KiB block, then allocate
+        // a fresh standalone 2 MiB block (> LARGE_POOL_MAX so mremap grows/shrinks
+        // strictly in place at identical addresses when direct Linux VM is active
+        // and hardening relocation is disabled).
+        let cached_layout = Layout::from_size_align(128 * 1024, 16).unwrap();
+        let cached = unsafe { Yimalloc.alloc(cached_layout) };
+        assert!(!cached.is_null());
+        unsafe { Yimalloc.dealloc(cached, cached_layout) };
+
+        let big_layout = Layout::from_size_align(2 * 1024 * 1024, 16).unwrap();
+        let big = unsafe { Yimalloc.alloc(big_layout) };
+        assert!(!big.is_null());
+        unsafe { core::ptr::write_bytes(big, 0x42, 4096) };
+        let standalone_big = Layout::from_size_align(3 * 1024 * 1024, 16).unwrap();
+        let sb = unsafe { Yimalloc.alloc(standalone_big) };
+        assert!(!sb.is_null());
+        unsafe { core::ptr::write_bytes(sb, 0x5A, 4096) };
+        let cached_2m_layout = Layout::from_size_align(2 * 1024 * 1024, 16).unwrap();
+        // SAFETY: `sb` came from Yimalloc::alloc; shrinking 3 MiB -> 2 MiB stays
+        // in place even when TLS cache or bins hold 2 MiB blocks (except under
+        // hardening or system-backing where standalone blocks relocate).
+        let shrunk = unsafe { Yimalloc.realloc(sb, standalone_big, cached_2m_layout.size()) };
+        assert!(!shrunk.is_null());
+        assert_eq!(
+            unsafe { core::slice::from_raw_parts(shrunk, 4096) },
+            &[0x5A; 4096]
+        );
+        if os::uses_direct_vm() && !cfg!(feature = "hardening") {
+            assert_eq!(shrunk, sb, "standalone shrink must stay in place");
+        }
+        unsafe {
+            Yimalloc.dealloc(shrunk, cached_2m_layout);
+            Yimalloc.dealloc(big, big_layout);
+        }
     }
 }

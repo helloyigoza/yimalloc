@@ -16,16 +16,23 @@ fn main() {
     let route = alloc_name();
     println!("# suite=large alloc={route} ops={ops} rounds={ROUNDS}");
     println!(
-        "# method: touch first byte of every block; interleaved A/B rounds, median of {ROUNDS}"
+        "# method: touch every 4 KiB page of every block; interleaved A/B rounds, median of {ROUNDS}"
     );
     let mut rows = Vec::new();
 
     for &size in &SIZES {
+        let size_ops = if size >= 4 * 1024 * 1024 {
+            ops.min(400)
+        } else if size >= 1024 * 1024 {
+            ops.min(10_000)
+        } else {
+            ops
+        };
         let mut yi_r = Vec::new();
         let mut sys_r = Vec::new();
         for round_idx in 0..ROUNDS {
-            let yi = one_round(size, ops, false);
-            let sys = one_round(size, ops, true);
+            let yi = one_round(size, size_ops, false);
+            let sys = one_round(size, size_ops, true);
             yi_r.push(yi);
             sys_r.push(sys);
             bench_line(
@@ -174,18 +181,31 @@ unsafe fn sys_dealloc_ni(p: *mut u8, size: usize, align: usize) {
     }
 }
 
+#[inline]
+unsafe fn touch_pages(p: *mut u8, size: usize, val: u8) {
+    let mut off = 0usize;
+    while off < size {
+        // SAFETY: `off < size`, inside the allocated block.
+        unsafe { std::ptr::write_volatile(p.add(off), val) };
+        off += 4096;
+    }
+    if size > 0 {
+        unsafe { std::ptr::write_volatile(p.add(size - 1), val) };
+    }
+}
+
 fn one_round(size: usize, ops: usize, system: bool) -> f64 {
     common::time_ops("large", ops as u64, || {
         let p = if system {
             // SAFETY: valid layout, deallocated immediately below.
             unsafe { sys_alloc_ni(size, 16) }
         } else {
-            // SAFETY: matching dealloc below; > 4 MiB bypasses Tcache.large directly to OS VM.
+            // SAFETY: matching dealloc below; > cached threshold bypasses Tcache.large.
             yi_alloc_ni(size, 16)
         };
         assert!(!p.is_null(), "large allocation failed");
-        // SAFETY: allocation has at least `size` writable bytes; first byte touched.
-        unsafe { std::ptr::write_volatile(p, 0x11) };
+        // SAFETY: allocation has at least `size` writable bytes; touch every 4 KiB page.
+        unsafe { touch_pages(p, size, 0x11) };
         if system {
             // SAFETY: pointer from sys_alloc(size,16).
             unsafe { sys_dealloc_ni(p, size, 16) };
@@ -199,7 +219,7 @@ fn one_round(size: usize, ops: usize, system: bool) -> f64 {
 fn mixed_live_round(ops: usize, system: bool) -> f64 {
     // 24 distinct sizes spanning 128 KiB..1600 KiB (~20.25 MiB across distinct sizes)
     // with decoupled slot-eviction vs size selection so requests exceed both Tcache.large
-    // (8 slots / 4 MiB) and lockstep FIFO hits, forcing real LargeBins/LargePool/mmap churn.
+    // and lockstep FIFO hits, forcing real LargeBins/LargePool/mmap churn.
     const DISTINCT: usize = 24;
     const LIVE: usize = 32;
     let size_of_k = |k: usize| -> usize { (128 + (k % DISTINCT) * 64) * 1024 };
@@ -213,7 +233,7 @@ fn mixed_live_round(ops: usize, system: bool) -> f64 {
             yi_alloc_ni(size, 16)
         };
         assert!(!p.is_null(), "large mixed pre-fill failed");
-        unsafe { std::ptr::write_volatile(p, 0x22) };
+        unsafe { touch_pages(p, size, 0x22) };
         slots.push((p, size));
     }
     let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -229,7 +249,7 @@ fn mixed_live_round(ops: usize, system: bool) -> f64 {
             yi_alloc_ni(new_size, 16)
         };
         assert!(!p.is_null(), "large mixed allocation failed");
-        unsafe { std::ptr::write_volatile(p, 0x22) };
+        unsafe { touch_pages(p, new_size, 0x22) };
         let (old_p, old_size) = slots[slot_idx];
         slots[slot_idx] = (p, new_size);
         if system {

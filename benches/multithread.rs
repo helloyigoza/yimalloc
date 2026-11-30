@@ -141,49 +141,57 @@ fn main() {
             yi.median.truncated.to_string(),
         ]);
 
-        let cross = run_rounds(|_| run_cross_free(t, total_cycles * SET_SIZE, wall_budget));
-        for (i, r) in cross.rounds.iter().enumerate() {
+        for (alloc, imp, system) in [(route, "yimalloc", false), ("system", "system", true)] {
+            let cross =
+                run_rounds(|_| run_cross_free(t, total_cycles * SET_SIZE, wall_budget, system));
+            for (i, r) in cross.rounds.iter().enumerate() {
+                bench_line(
+                    "multithread",
+                    alloc,
+                    &[
+                        ("scenario", "cross_thread_free".into()),
+                        ("threads", t.to_string()),
+                        ("impl", imp.into()),
+                        ("round", (i + 1).to_string()),
+                        ("achieved_ops", r.achieved_ops.to_string()),
+                        ("elapsed_ns", r.elapsed_ns.to_string()),
+                        ("ops_per_s", fmt3(r.ops_per_s)),
+                        ("median_ops_per_s", fmt3(cross.median.ops_per_s)),
+                        ("truncated", r.truncated.to_string()),
+                        ("handoff_spins", r.handoff_spins.to_string()),
+                    ],
+                );
+            }
             bench_line(
                 "multithread",
-                route,
+                alloc,
                 &[
                     ("scenario", "cross_thread_free".into()),
                     ("threads", t.to_string()),
-                    ("impl", "yimalloc".into()),
-                    ("round", (i + 1).to_string()),
-                    ("achieved_ops", r.achieved_ops.to_string()),
-                    ("elapsed_ns", r.elapsed_ns.to_string()),
-                    ("ops_per_s", fmt3(r.ops_per_s)),
+                    ("impl", imp.into()),
+                    ("achieved_ops", cross.median.achieved_ops.to_string()),
+                    ("elapsed_ns", cross.median.elapsed_ns.to_string()),
+                    ("ops_per_s", fmt3(cross.median.ops_per_s)),
                     ("median_ops_per_s", fmt3(cross.median.ops_per_s)),
-                    ("truncated", r.truncated.to_string()),
-                    ("handoff_spins", r.handoff_spins.to_string()),
+                    ("truncated", cross.median.truncated.to_string()),
+                    ("handoff_spins", cross.median.handoff_spins.to_string()),
+                    ("handoff", "spsc_ring_no_global_lock".into()),
+                    ("stat", "median".into()),
                 ],
             );
+            if !system {
+                cross_rows.push(vec![
+                    t.to_string(),
+                    cross.median.achieved_ops.to_string(),
+                    cross.median.elapsed_ns.to_string(),
+                    fmt3(cross.median.ops_per_s),
+                    String::new(),
+                    cross.median.truncated.to_string(),
+                ]);
+            } else if let Some(last) = cross_rows.last_mut() {
+                last[4] = fmt3(cross.median.ops_per_s);
+            }
         }
-        bench_line(
-            "multithread",
-            route,
-            &[
-                ("scenario", "cross_thread_free".into()),
-                ("threads", t.to_string()),
-                ("impl", "yimalloc".into()),
-                ("achieved_ops", cross.median.achieved_ops.to_string()),
-                ("elapsed_ns", cross.median.elapsed_ns.to_string()),
-                ("ops_per_s", fmt3(cross.median.ops_per_s)),
-                ("median_ops_per_s", fmt3(cross.median.ops_per_s)),
-                ("truncated", cross.median.truncated.to_string()),
-                ("handoff_spins", cross.median.handoff_spins.to_string()),
-                ("handoff", "spsc_ring_no_global_lock".into()),
-                ("stat", "median".into()),
-            ],
-        );
-        cross_rows.push(vec![
-            t.to_string(),
-            cross.median.achieved_ops.to_string(),
-            cross.median.elapsed_ns.to_string(),
-            fmt3(cross.median.ops_per_s),
-            cross.median.truncated.to_string(),
-        ]);
     }
 
     println!();
@@ -203,7 +211,14 @@ fn main() {
     println!();
     println!("# cross-thread free: achieved allocations with cross-thread deallocation, lock-free SPSC handoff; median of {ROUNDS} rounds");
     table(
-        &["threads", "achieved_ops", "elapsed_ns", "yi_ops/s", "trunc"],
+        &[
+            "threads",
+            "achieved_ops",
+            "elapsed_ns",
+            "yi_ops/s",
+            "sys_ops/s",
+            "trunc",
+        ],
         &cross_rows,
     );
 }
@@ -439,7 +454,12 @@ impl SpscRing {
 ///
 /// Blocks still queued at timeout stay allocated until the process exits (bench
 /// processes may leak; this is not an allocator test).
-fn run_cross_free(threads: usize, total_blocks: usize, wall_budget: Duration) -> ScenarioResult {
+fn run_cross_free(
+    threads: usize,
+    total_blocks: usize,
+    wall_budget: Duration,
+    system: bool,
+) -> ScenarioResult {
     let per_thread = (total_blocks / threads).max(SET_SIZE);
     let rings: Vec<SpscRing> = (0..threads).map(|_| SpscRing::new()).collect();
     let ready_barrier = Barrier::new(threads + 1);
@@ -470,7 +490,11 @@ fn run_cross_free(threads: usize, total_blocks: usize, wall_budget: Duration) ->
                             Some(addr) => {
                                 // SAFETY: pointer allocated by the predecessor with
                                 // matching layout; each pointer is popped exactly once.
-                                unsafe { yi_dealloc_ni(addr as *mut u8, BLOCK_SIZE, 16) };
+                                if system {
+                                    unsafe { sys_dealloc_ni(addr as *mut u8, BLOCK_SIZE, 16) };
+                                } else {
+                                    unsafe { yi_dealloc_ni(addr as *mut u8, BLOCK_SIZE, 16) };
+                                }
                                 freed += 1;
                                 drained += 1;
                             }
@@ -480,7 +504,11 @@ fn run_cross_free(threads: usize, total_blocks: usize, wall_budget: Duration) ->
                     if produced < per_thread {
                         // SAFETY: freed by the successor thread (or by this thread
                         // when `threads == 1`) via the matching layout below.
-                        let p = yi_alloc_ni(BLOCK_SIZE, 16);
+                        let p = if system {
+                            unsafe { sys_alloc_ni(BLOCK_SIZE, 16) }
+                        } else {
+                            yi_alloc_ni(BLOCK_SIZE, 16)
+                        };
                         assert!(!p.is_null(), "allocation failed");
                         // SAFETY: block has >= BLOCK_SIZE writable bytes.
                         unsafe { std::ptr::write_bytes(p, 0xa5, BLOCK_SIZE) };
@@ -495,7 +523,11 @@ fn run_cross_free(threads: usize, total_blocks: usize, wall_budget: Duration) ->
                             // (our predecessor) can complete its push.
                             while let Some(addr) = inc.pop() {
                                 // SAFETY: as above.
-                                unsafe { yi_dealloc_ni(addr as *mut u8, BLOCK_SIZE, 16) };
+                                if system {
+                                    unsafe { sys_dealloc_ni(addr as *mut u8, BLOCK_SIZE, 16) };
+                                } else {
+                                    unsafe { yi_dealloc_ni(addr as *mut u8, BLOCK_SIZE, 16) };
+                                }
                                 freed += 1;
                             }
                             if worker_start.elapsed() >= wall_budget {

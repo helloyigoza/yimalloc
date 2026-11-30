@@ -433,4 +433,33 @@ mod hardening_tests {
             "double-free panic carried unexpected message: {msg:?}"
         );
     }
+
+    #[test]
+    fn write_after_free_panics_under_hardening() {
+        use core::alloc::{GlobalAlloc, Layout};
+
+        let layout = Layout::from_size_align(64, 16).unwrap();
+        let h = std::thread::spawn(move || {
+            let p = unsafe { yimalloc::Yimalloc.alloc(layout) };
+            assert!(!p.is_null(), "alloc(64) failed");
+            unsafe { yimalloc::Yimalloc.dealloc(p, layout) };
+            // Simulate a UAF write into the poisoned region [16..64).
+            unsafe { *p.add(24) = 0x41 };
+            let _reused = unsafe { yimalloc::Yimalloc.alloc(layout) };
+        });
+
+        let err = match h.join() {
+            Ok(()) => panic!("write-after-free did not panic under --features hardening"),
+            Err(payload) => payload,
+        };
+        let msg = err
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| err.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            msg.contains("write-after-free"),
+            "write-after-free panic carried unexpected message: {msg:?}"
+        );
+    }
 }

@@ -4,8 +4,8 @@ This report records what was changed in response to the read-only audit
 ([`audit-verification.md`](audit-verification.md)), what was verified, and what
 was deliberately left alone. Baseline commit: `c961951`. The remediation work
 **is committed** (`c961951..fec54ff`), and the crate was published to
-crates.io as **0.1.0** on 2026-11-29T05:28:49Z. **0.1.1** is an unpublished
-release candidate whose additional production-RSS fixes are described in
+crates.io as **0.1.0** on 2026-11-29T05:28:49Z and **0.1.1** on
+2026-11-29T10:12:17Z. Additional production-RSS fixes in 0.1.1 are described in
 ["0.1.1 — production RSS remediation"](#011--production-rss-remediation-2026-11-29)
 below.
 
@@ -287,3 +287,26 @@ MetaVec straddling copy), not throughput. Allocator *choice* is the only sizeabl
 median CV 9.08 %). TLS is worth ~0: the PIE pure-Rust binary has **0 calls to `__tls_get_addr`**.
 Details: `reports/2026-11-28/rust-app/REPORT.md`; condensed tables in `BENCHMARKS.md`
 §"Pure-Rust applications (end-to-end, 2026-11-28)".
+
+---
+
+## 0.2.0 — release candidate & second-host verification (`2026-11-30`)
+
+`0.2.0` resolves the `0.1.x` idle-RSS and large-object bottlenecks while expanding hardening, C++17 `preload` coverage, and Miri/ASan/TSan safety verification on **Host B** (`Intel Xeon @ 2.30 GHz`, 2 vCPU, Linux `6.18.57`, Ubuntu 24.04 `glibc 2.39-0ubuntu8.12`, `libmimalloc 2.1.2+ds-2`):
+
+### Architectural changes in `0.2.0`
+- **Compact small classes + out-of-line metadata (`src/class.rs`, `src/classical.rs`):** Reduced to **36 geometric small classes (`<= 16 KiB`) / 44 total classes** with a **256 B `SMALL_LUT`**, paired with **out-of-line slice-0 `PageFull` metadata** and a strict **256 KiB per-thread `Tcache` budget**.
+- **Pool & large-object scalability (`src/os.rs`):** Added 48 MiB per-bin sharded **`LARGE_BINS_ARR`** with `max_runs` / `empty_segs` hysteresis, lock-free **`LargeSeg` granule-0 metadata**, **`HugeCache` (`1..8 MiB` with `200 ms` coarse decay)**, **`LA57` radix `SEG_BITMAP`**, and sharded **`LARGE_MAP` shrinking (`purge_shards()`)**.
+- **Hardening & concurrency correctness (`src/classical.rs`, `src/sync.rs`):** Switched freelist masking to **SplitMix64/Murmur3** with fork-time cookie reseed, replaced slow division with **`STRIDE_RECIP`** reciprocal math, added freed-payload **`check_uaf_poison`** (`0xDF`), enforced **`!hardening` precedence** over experimental `x-*` routes, replaced `.compare_exchange_weak` with strong `.compare_exchange` in `TRANSFER` (`16`-spin retry) so uncontended spurious failures under Miri do not abort draining, bounded `stride_recip` under `cfg!(miri)` (`step = 131`, exhaustive `1` natively), and fixed mutable `AlignedBuf` Stacked Borrows provenance in `rekey_hardening_cookie_preserves_freelist_decoding`.
+- **Preload & C++17 (`preload/src/lib.rs`):** Expanded dynamic export surface to **`29` symbols** (adding C++17 `std::align_val_t` / `nothrow_t` new/delete overloads and `.init_array` fork/init hooks) while retaining zero external crate dependencies (`Cargo.lock` contains only `yimalloc 0.2.0`).
+
+### Host B Verification & Performance Highlights (`2026-11-30`)
+- **All gates green (`0` failures):**
+  - `cargo fmt --all --check` + `preload` fmt: exit 0; all 5 `cargo clippy --offline ... -D warnings` invocations (across `--all-targets`, `--all-features`, `--no-default-features`, and `preload`): exit 0, 0 warnings.
+  - **21 Cargo test/doc/release configurations:** all 21 passed, **0 failed; 0 ignored** (including `default` 100, `all-features` 148, `release-default` 99, `release-c-abi-hardening-stats` 126).
+  - **Post-final-`.rs`-edit Sanitizers:** **ASan** (15 targets / 159 test executions) and **TSan** (`-Zbuild-std`, 9 targets / 90 test executions) passed with **0 failed**.
+  - **Miri (`nightly 1.102.0-nightly` / `miri 0.1.0`):** `--lib --no-default-features` (`36/36` passed), `--lib --features hardening` (`37/38` passed across split runs; `churn_with_overlap_detection` hit 600s Miri timeout under poisoning), plus Miri integration suites (`concurrency_model` `2/3`, `global_alloc` `4/4`, `hardening_cabi` `16/16`, `regressions` `3/4`, `alignment` `3/3`, `basic` `4/5`, `stats` `3/3`, `realloc_alignment` `4/4`, `tcache_budget` `1/2`, `page_size` `#[cfg(not(miri))]`).
+  - **Preload + Fuzzer + Package:** `29` symbols (`nm -D`), C & C++17 static/dynamic smokes, `python3`, `git`, `cc`, `660k`-op `fuzz_diff` across 3 feature sets (`0` mismatches), and `cargo package --offline --allow-dirty` (**62 files**, packed & compiled cleanly). See `TEST_RESULTS.md` §6.
+- **Idle-RSS breakthrough & throughput (`BENCHMARKS.md` Platform B):**
+  - 12-thread idle-RSS falls to **`2.14 MiB`** final RSS (and peak `VmHWM = 248.45 MiB`, below `libmimalloc 2.1.2`'s `323.06 MiB` and `glibc 2.39`'s `296.09 MiB`), vs `41.30 MiB` (`0.1.0`) and `23.11 MiB` (`0.1.1`).
+  - Across all 32 synthetic bench medians on Host B: **`1.766x`** overall geomean speedup vs `glibc 2.39` and **`1.257x`** vs `libmimalloc 2.1.2`; on 7 pure-Rust apps: **`1.215x`** vs `glibc 2.39` (`142.67` vs `175.04 ms`) and **`0.945x`** vs `libmimalloc 2.1.2` (`142.67` vs `132.30 ms`, leading `threads_reduce` at **`1.495x`**).
