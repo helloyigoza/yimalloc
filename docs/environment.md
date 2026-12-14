@@ -1,6 +1,6 @@
 # Environment record (canonical)
 
-This file is the canonical, verbatim record of the machine and toolchain used for all `yimalloc` development and measurements. `BENCHMARKS.md` quotes the key lines from here; do not restate them from memory. Captured 2026-11-27 UTC by W4. All commands were executed on the host unless noted.
+This file is the canonical, verbatim record of the machines and toolchains used for all `yimalloc` development and measurements. `BENCHMARKS.md` quotes the key lines from here; do not restate them from memory. Captured 2026-11-27 UTC by W4; Host C appended 2026-12-14. All commands were executed on the host unless noted.
 
 ## 1. Host, kernel, OS
 
@@ -229,3 +229,86 @@ miri 0.1.0 (2be539647f 2026-11-29)
 ```
 
 **Topology note for cross-host reading:** Host A (`Ryzen 9 9950X`) provides 8 vCPUs for multithreaded scaling (`multithread`, `procon`, `threads_reduce`), while Host B provides 2 vCPUs (`available_parallelism() = 2`). Thread-agnostic single-thread loops, C-ABI `LD_PRELOAD`, and the `12`-thread idle-RSS harness (which explicitly spawns 12 workers regardless of CPU count) are directly comparable across hosts alongside each host's own `glibc` and `mimalloc` baselines (`mimalloc v3.2.8`/`v3.7.1` on Host A; `libmimalloc 2.1.2` on Host B).
+
+## 6. Host C — 2-vCPU AMD EPYC 9684X Cloud VM (`2026-12-14`, `v0.2.0`)
+
+Captured on the unloaded cloud VM used for the Platform C default-feature Rust benchmark suite against `std::alloc::System` (`glibc 2.41`).
+
+```console
+$ uname -a
+Linux 9edf6d64f20cee2912e9bee7e5757f195628f229defe37411366b1106723c8f 6.18.66-cloudflare-microvm-2026.12.2 #1 SMP PREEMPT_DYNAMIC Mon Sep 27 00:00:00 UTC 2010 x86_64 GNU/Linux
+
+$ nproc
+2
+
+$ cat /etc/os-release
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+NAME="Debian GNU/Linux"
+VERSION_ID="13"
+VERSION="13 (trixie)"
+VERSION_CODENAME=trixie
+DEBIAN_VERSION_FULL=13.8
+ID=debian
+```
+
+`lscpu` (key lines, verbatim):
+
+```console
+Architecture:                            x86_64
+Address sizes:                           46 bits physical, 57 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  2
+On-line CPU(s) list:                     0,1
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD EPYC 9684X 96-Core Processor
+CPU family:                              25
+Model:                                   17
+Thread(s) per core:                      1
+Core(s) per socket:                      2
+Socket(s):                               1
+Stepping:                                2
+BogoMIPS:                                5099.99
+Virtualization:                          AMD-V
+Hypervisor vendor:                       KVM
+Virtualization type:                     full
+L1d cache:                               32 KiB (1 instance)
+L1i cache:                               32 KiB (1 instance)
+L2 cache:                                1 MiB (1 instance)
+L3 cache:                                96 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0,1
+```
+
+Memory, THP, libc, and toolchain:
+
+```console
+$ free -h
+               total        used        free      shared  buff/cache   available
+Mem:           8.3Gi       743Mi       6.1Gi       3.9Mi       1.6Gi       7.6Gi
+Swap:             0B          0B          0B
+
+$ grep -E '^(MemTotal|MemAvailable|SwapTotal):' /proc/meminfo
+MemTotal:        8688112 kB
+MemAvailable:    7926776 kB
+SwapTotal:             0 kB
+
+$ cat /sys/kernel/mm/transparent_hugepage/enabled
+always madvise [never]
+
+$ ldd --version | head -1
+ldd (Debian GLIBC 2.41-12+deb13u6) 2.41
+
+$ rustc --version --verbose
+rustc 1.100.1 (20ddd0171 2026-11-25)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: x86_64-unknown-linux-gnu
+release: 1.100.1
+LLVM version: 23.1.5
+
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+```
+
+**Topology note:** Host C exposes 2 vCPUs (`available_parallelism() = 2`), so `multithread`/`procon` thread sweeps run at `1T`/`2T`, matching Host B's scale. The platform-specific baseline is `glibc 2.41`; no `mimalloc`/`jemalloc` comparison was run on Host C.

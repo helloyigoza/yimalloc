@@ -23,11 +23,25 @@ static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 
 ---
 
-## Performance Snapshot
+## Benchmark Results
+
+Three measured platforms are preserved below. **Platform C** is the current headline run on this machine; **Platform B** and **Platform A** are the earlier campaigns, kept for comparison. Complete per-case tables, methodology, and raw logs are in [`BENCHMARKS.md`](BENCHMARKS.md), with host details in [`docs/environment.md`](docs/environment.md).
+
+### Cross-Platform Summary
+
+| Platform | Version / Date | Host / OS | Rivals | Headline result |
+|---|---|---|---|---|
+| **C (current)** | `v0.2.0` / `2026-12-14` | 2-vCPU AMD EPYC 9684X, Debian 13, `glibc 2.41`, `rustc 1.100.1` | `glibc 2.41` | **`1.783x` geomean vs glibc** (`29/32` metrics faster) |
+| **B** | `v0.2.0` / `2026-11-30` | 2-vCPU Intel Xeon @ 2.30 GHz, Ubuntu 24.04, `glibc 2.39`, `rustc 1.100.0` | `glibc 2.39`, `libmimalloc 2.1.2` | **`1.766x` vs glibc** / **`1.257x` vs mimalloc** (32 metrics) |
+| **A (historical)** | `0.1.x` | 8-vCPU AMD Ryzen 9 9950X, Ubuntu 26.04, `glibc 2.43` | `glibc`, `mimalloc 3.2.8`/`3.7.1`, `jemalloc 5.3` | **`924.42 Mops/s` scratch 8T**; `3.89 ns` `alloc_churn 16 B` |
+
+---
+
+### Platform C — `v0.2.0` on 2-vCPU AMD EPYC 9684X Cloud VM (`2026-12-14`)
 
 Measured on the current `v0.2.0` tree against `std::alloc::System` (`glibc 2.41`) with `bash benches/run_all.sh --full` (default features, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`).
 
-| Host / Toolchain | Value |
+| Environment | Value |
 |---|---|
 | CPU | AMD EPYC 9684X, **2 vCPUs** online, 1 thread/core, KVM |
 | Memory / Caches | 8.3 GiB RAM, no swap / L1d 32 KiB, L1i 32 KiB, L2 1 MiB, L3 96 MiB |
@@ -36,7 +50,7 @@ Measured on the current `v0.2.0` tree against `std::alloc::System` (`glibc 2.41`
 
 **Overall:** `yimalloc` is **`1.783x` faster than `glibc 2.41`** across 32 benchmark metrics (geomean), winning **29 of 32** individual metrics.
 
-### Scorecard by Suite
+#### Scorecard by Suite
 
 Values are geomean speedups over `glibc 2.41`; **above `1.0x` means `yimalloc` is faster**.
 
@@ -51,7 +65,7 @@ Values are geomean speedups over `glibc 2.41`; **above `1.0x` means `yimalloc` i
 | `procon` (`procon`, `larson`, `vec_grow`, `2T`) | 3 | **2.657x** | Faster |
 | **Overall** | **32** | **1.783x** | **29 wins / 3 losses** |
 
-### Selected Results
+#### Selected Results
 
 | Workload | `yimalloc` | `glibc 2.41` | Speedup |
 |---|---:|---:|---:|
@@ -72,13 +86,48 @@ Values are geomean speedups over `glibc 2.41`; **above `1.0x` means `yimalloc` i
 
 **Memory:** `100k` random blocks (`196.09 MiB` live) peak at `217.23 MiB` RSS (`1.108x`), return to **`11.53 MiB`** on `free_all` (94.7% released), and settle at **`5.43 MiB`** after `post_blowout_purge`.
 
-### Trade-Offs
+---
 
-- **Large uncached churn:** `8 MiB` is `0.939x` and `mixed_live_32` is `0.792x` versus glibc. Blocks above `8 MiB` use standalone `mmap`/`munmap` rather than retaining multi-megabyte arenas, trading throughput for lower idle RSS.
-- **Cross-class realloc:** `grow_shrink` is `0.721x` versus glibc's in-place coalescing / `mremap` path.
-- **Scope:** this host's run covered the in-tree Rust suites against `glibc 2.41` only. Historical results against `libmimalloc`/`jemalloc`, C-ABI `LD_PRELOAD`, pure-Rust apps, 12-thread idle RSS, and `hardening`/`stats` overheads are documented in [`BENCHMARKS.md`](BENCHMARKS.md).
+### Platform B — `v0.2.0` on 2-vCPU Intel Xeon @ 2.30 GHz (`2026-11-30`)
 
-Full per-case tables and methodology: [`BENCHMARKS.md`](BENCHMARKS.md#platform-c-v020-on-2-vcpu-amd-epyc-9684x-cloud-vm-2026-12-14).
+Measured on `v0.2.0` vs `glibc 2.39` and `libmimalloc 2.1.2`, including all Rust suites, 12-thread idle RSS, 7 pure-Rust apps, C-ABI `LD_PRELOAD`, and `hardening`/`stats` overheads.
+
+| Benchmark | `yimalloc v0.2.0` | `libmimalloc 2.1.2` | `glibc 2.39` | `yimalloc` vs rivals |
+|---|---:|---:|---:|---:|
+| Overall 32-metric geomean | baseline | — | — | **`1.257x` vs mimalloc / `1.766x` vs glibc** |
+| `alloc_churn` `16–1024 B` + aligned (`10` rows geomean) | `14.76–15.78 ns` | `13.16–19.23 ns` | `23.92–156.58 ns` | **`1.016x` vs mimalloc / `1.996x` vs glibc** |
+| `micro` `16–1024 B` + aligned (`5` rows geomean) | `13.93–14.18 ns` | `16.48–26.00 ns` | `20.99–27.44 ns` | **`1.481x` vs mimalloc / `1.665x` vs glibc** |
+| `mixed` (`short` / `long` / `mixed` geomean) | `40.2 / 43.4 / 77.7 ns` | `102.2 / 55.9 / 102.8 ns` | `44.8 / 72.6 / 143.8 ns` | **`1.630x` vs mimalloc / `1.722x` vs glibc** |
+| `multithread` `scratch` `2T` / `cross_thread_free` `2T` | `124.8 / 12.96 Mops/s` | `117.1 / 7.82 Mops/s` | `43.0 / 4.20 Mops/s` | **`1.277x` vs mimalloc / `2.590x` vs glibc** |
+| `procon` (`procon` / `larson` / `vec_grow`, `2T`) | `36.3 / 56.7 / 44.4 Mops/s` | `17.1 / 46.3 / 27.2 Mops/s` | `4.5 / 27.1 / 15.8 Mops/s` | **`1.621x` vs mimalloc / `3.729x` vs glibc** |
+| 12-thread idle RSS (`peak HWM` / `after join` / `final`) | `248.5 / 44.3 / 2.14 MiB` | `323.1 / 321.9 / 1.45 MiB` | `296.1 / 2.82 / 2.82 MiB` | Lowest peak HWM; **`-74.6 MiB` vs mimalloc** |
+| 7-app pure-Rust total (`threads_reduce` `2T`) | `142.67 ms` (**`3.70 ms`**) | **`132.30 ms`** (`5.53 ms`) | `175.04 ms` (`4.53 ms`) | **`1.215x` vs glibc** / `0.945x` vs mimalloc |
+| C-ABI `LD_PRELOAD` (`64 B` / `64 KiB` / `256 KiB`) | `21.1 / 45.9 / 48.9 ns` | `25.5 / 30.8 / 291.2 ns` | `21.3 / 47.1 / 199.6 ns` | **`5.957x` vs mimalloc / `4.083x` vs glibc at `256 KiB`** |
+
+---
+
+### Platform A — Historical `0.1.x` on AMD Ryzen 9 9950X (`8` vCPUs, `taskset -c 0-7`)
+
+Historical `0.1.x` headline numbers, preserved separately from the current `v0.2.0` tree.
+
+| Benchmark | `yimalloc` (`0.1.x`) | `glibc` | `mimalloc v3.2.8` | `mimalloc v3.7.1` (`v3+SIMD`) | `jemalloc 5.3` |
+|---|---:|---:|---:|---:|---:|
+| `alloc_churn` `16 B` / `64 B` (`align=16`) | **3.89 / 4.03 ns** | 5.97 / 6.35 ns | 5.63 / 7.81 ns | 7.01 / 7.31 ns | 9.27 / 7.58 ns |
+| `alloc_churn_aligned` `64 B` (`native` / `base`) | **4.32** / 4.80 ns | 13.74 ns | 7.04 ns | 8.88 ns | 11.20 ns |
+| `multithread` `scratch` `8T` (Mops/s, higher is better) | **924.42** | 221.34 | 569.66 | 550.46 | 450.23 |
+| `procon` `8T` cross-thread Rust (Mops/s) | **204.45** | 17.51 | 87.57 | 47.01 | 83.42 |
+| `c_xmalloc` `8T` cross-thread C (`static_v3` / `preload_v3`) | **129.13 / 112.39** | 5.67 | 62.24 | 90.34 / 85.64 | 58.61 |
+
+---
+
+### Trade-Offs Across Platforms
+
+- **Large uncached churn:** `8 MiB` is `0.939x` (Platform C) and `0.90x` (Platform B) versus glibc; `mixed_live_32` is `0.792x` on Platform C. Blocks above `8 MiB` use standalone `mmap`/`munmap` rather than retaining multi-megabyte arenas, trading throughput for lower idle RSS.
+- **Cross-class realloc:** `grow_shrink` is `0.721x` on Platform C (and `0.611x` vs glibc on Platform B) versus glibc's in-place coalescing / `mremap` path; on Platform B it remains `1.257x` ahead of mimalloc.
+- **Tiny single-threaded `Vec`/`Box` app loops:** on Platform B's 7-app suite, `yimalloc` beats `glibc 2.39` (`142.67 ms` vs `175.04 ms`, `1.215x` geomean) but trails `libmimalloc 2.1.2` slightly (`132.30 ms`, `0.945x`) due to `vec_churn` (`0.705x`), while winning multithreaded `threads_reduce` (`3.70 ms` vs `5.53 ms`, `1.495x`).
+- **Scope:** Platform C measured only the in-tree Rust suites against `glibc 2.41`; cross-allocator, C-ABI, 7-app, and 12-thread idle-RSS results come from Platforms A/B as noted above.
+
+Full per-platform tables and methodology: [`BENCHMARKS.md`](BENCHMARKS.md) (Platform C: [here](BENCHMARKS.md#platform-c-v020-on-2-vcpu-amd-epyc-9684x-cloud-vm-2026-12-14), Platform B: [here](BENCHMARKS.md#platform-b-2-vcpu-intel-xeon--230-ghz-vm-v020-2026-11-30)).
 
 ---
 

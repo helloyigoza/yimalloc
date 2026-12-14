@@ -30,7 +30,7 @@ Unless noted otherwise, Platform A `yimalloc` (`baseline`) and `glibc` Rust numb
 - Latency: `Instant::now()` quantization (~10–15 ns on Linux) floors hot/slow `p50` readings near 20–40 ns; compare shapes rather than timer floors.
 - Cross-thread handoff: `multithread` cross-thread free and `procon` measure SPSC handoff alongside allocation cost; they are not comparable to single-thread `ns/op` tables.
 - RSS: `rss` (`benches/rss.rs`) includes the harness's own pre-faulted bookkeeping `Vec`; allocator-only idle comparisons are measured cleanly by the standalone `12`-thread idle-RSS harness under Platform B and `reports/2026-11-29/rss/`.
-- Platform A tables (§1–§10, v2, rust-app, idle-RSS 0.1.x) remain verbatim historical runs; **`v0.2.0` current-tree measurements are in the [Platform B section](#platform-b-2-vcpu-intel-xeon--230-ghz-vm-v020-2026-11-30) below.**
+- Platform A tables (§1–§10, v2, rust-app, idle-RSS 0.1.x) remain verbatim historical runs; **`v0.2.0` measurements are preserved in [Platform B](#platform-b-2-vcpu-intel-xeon--230-ghz-vm-v020-2026-11-30) and [Platform C](#platform-c-v020-on-2-vcpu-amd-epyc-9684x-cloud-vm-2026-12-14) below.**
 
 ## 1. Alloc Churn (`alloc_churn`, 200k ops, 256 live slots, median of 3 rounds)
 
