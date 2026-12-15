@@ -16,8 +16,8 @@ pub(crate) mod bitmap;
 #[cfg(feature = "x-freelist")]
 pub(crate) mod freelist;
 // Non-dereferencing page-ownership table: avoids masking and dereferencing
-// foreign pointers that may not belong to `bitmap`'s 64 KiB pages.
-#[cfg(feature = "x-bitmap")]
+// foreign pointers that may not belong to an experiment's 64 KiB pages.
+#[cfg(any(feature = "x-bitmap", feature = "x-freelist", feature = "x-slab"))]
 pub(crate) mod registry;
 #[cfg(feature = "x-slab")]
 pub(crate) mod slab;

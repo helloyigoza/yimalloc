@@ -2,12 +2,23 @@
 
 **A pure-Rust general-purpose memory allocator — zero dependencies, direct Linux VM syscalls, and a lock-free thread-local fast path.**
 
-`yimalloc` (`0.2.0`) is a drop-in `#[global_allocator]` for Rust and an `LD_PRELOAD` / static-link allocator for C and C++. It contains no C sources, no `build.rs`, no `libc` crate, and no external dependencies.
+`yimalloc` (`0.2.1`) is a drop-in `#[global_allocator]` for Rust and an `LD_PRELOAD` / static-link allocator for C and C++. It contains no C sources, no `build.rs`, no `libc` crate, and no external dependencies.
 
 ```rust
 #[global_allocator]
 static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 ```
+
+---
+
+## v0.2.1 Maintenance Release
+
+`v0.2.1` keeps the `0.2.x` public API and focuses on correctness, hardening, and infrastructure:
+
+- Fixed experimental `x-freelist`/`x-slab` fallback pointer classification with per-module non-dereferencing page registries (no reads of classical direct-VM payload as magic headers).
+- Fixed the `large_pool_free` cold-path `warm_dirty` underflow, OOM recovery purging of `LARGE_BINS_ARR` and empty small/large segments, aligned `realloc` page-size guards, and `route()` hardening precedence over `x-*` features.
+- Hardened C-ABI interior-pointer validation and `malloc_usable_size` bucket reporting, made the `hardening` poison scan branchless/vectorisable, and amortised `HugeCache` clock/lock sampling.
+- Added deterministic differential fuzzing, C++17 aligned-allocation smoke coverage, fork/accounting regressions, and refreshed documentation/version metadata. Benchmark tables below remain the measured `v0.2.0` Platform C/B/A campaigns; `v0.2.1` does not claim unmeasured speedups.
 
 ---
 
@@ -173,7 +184,7 @@ Full per-platform tables and methodology: [`BENCHMARKS.md`](BENCHMARKS.md) (Plat
 
 ```toml
 [dependencies]
-yimalloc = "0.2"
+yimalloc = "0.2.1"
 ```
 
 ```rust
@@ -215,7 +226,7 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 
 - `Yimalloc` / `Yimalloc::new()` — `const`-constructible `GlobalAlloc`. The library never installs itself globally; only `examples/global_smoke.rs` and `tests/global_alloc.rs` opt in.
 - `with_allocator(f)` — thin passthrough retained for API compatibility; the allocator is a stateless ZST with process-global internals.
-- `purge() -> usize` — drains `classical::purge_central`, sharded `LARGE_BINS_ARR`, `HugeCache`, and `cabi::purge_shards()`, then issues `MADV_DONTNEED` over warm `SmallSegmentPool` / `LargeSegmentPool` runs.
+- `purge() -> usize` — drains `classical::purge_central`, sharded `LARGE_BINS_ARR`, `HugeCache`, and `cabi::purge_shards()`, then issues `MADV_DONTNEED` over warm `SmallSegmentPool` / `LargeSegmentPool` runs. Per-thread caches, experimental modules, and pool hysteresis segments are intentionally not drained; see `docs/limitations.md`.
 - `cached_bytes_current_thread()` — current thread-local cache footprint.
 - `install_fork_handlers()` / `fork_handlers_installed()` — idempotent `.init_array` + lazy `pthread_atfork` registration; children reset fork mutexes and reseed hardening cookies.
 - `benchmark_alloc(size, align)`, `benchmark_dealloc`, `benchmark_realloc` — direct allocator entry points used by the benchmark harness.

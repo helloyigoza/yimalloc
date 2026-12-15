@@ -83,7 +83,9 @@ fn main() {
         rows.push(vec![size.to_string(), fmt3(yi), fmt3(yi / sys), fmt3(sys)]);
     }
 
-    // Rotating multi-live-block workload exceeding LargeCache's 16-slot / 16 MiB cap.
+    // Rotating multi-live-block workload exceeding Tcache.large's 8-slot /
+    // 1 MiB per-thread budget; cross-size requests exercise LARGE_BINS_ARR /
+    // LargeSegmentPool (<=1 MiB) and HugeCache (1..8 MiB).
     let mut mix_yi_r = Vec::new();
     let mut mix_sys_r = Vec::new();
     let mix_ops = ops.min(4_000);

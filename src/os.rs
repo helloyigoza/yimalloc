@@ -4,21 +4,33 @@
 //! enabled), `yimalloc` talks directly to the kernel via `mmap` / `munmap` /
 //! `madvise(MADV_DONTNEED)` / `mremap` (and `mprotect` under `hardening`) using
 //! inline syscalls — zero `libc` crate dependency and zero risk of `GlobalAlloc`
-//! or `LD_PRELOAD` recursion.
+//! or `LD_PRELOAD` recursion. Syscall lengths/alignments are derived from the
+//! runtime kernel page size (`AT_PAGESZ`) while 4 KiB remains the logical
+//! bookkeeping granule, so 16 KiB / 64 KiB page kernels never clobber a live
+//! neighbour sharing a kernel page.
 //!
 //! * **Small pages (`64 KiB`):** Sub-allocated from 2 MiB-aligned segments
 //!   (`SmallSegmentPool`) with O(1) dirty/free cursors and immediate
 //!   `MADV_DONTNEED` decommit above a warm cache (`64 * 64 KiB = 4 MiB`), avoiding
-//!   glibc `posix_memalign` metadata overhead (~8 KiB/page).
-//! * **Large objects (`16 KiB ..= 1 MiB`, `align <= 4096`):** Backed by a
-//!   global O(1) bucket cache (`LargeBins`, capped at 8 MiB warm) over
-//!   4 KiB-granular `LargeSegmentPool` segments (`2 MiB`, warm dirty cap 16 MiB),
-//!   eliminating `mmap`/`munmap` churn during live workloads and supporting in-place `realloc`.
-//! * **Huge / over-aligned objects:** Direct `mmap` / `munmap` / `mremap` (with
-//!   optional `PROT_NONE` guard pages under `--features hardening`).
+//!   glibc `posix_memalign` metadata overhead (~8 KiB/page). Sketch:
+//!   `MetaVec` segment tables live inline up to 256 entries and release their
+//!   external mapping once the table shrinks back into the inline array.
+//! * **Large objects (`16 KiB ..= 1 MiB`, `align <= 4096`):** Backed by
+//!   `LARGE_BINS_ARR` (12 per-bin buckets, 8 MiB per-bin and 48 MiB total warm
+//!   cap) over 4 KiB-granular `LargeSegmentPool` segments (`2 MiB`, warm dirty
+//!   cap `6144` granules = 24 MiB, up to `8` full-free segments retained as
+//!   hysteresis), supporting in-place realloc and trailing decommit.
+//! * **Huge objects (`1 ..= 8 MiB`, `align <= kernel page`):** Retained in the
+//!   global `HugeCache` (48 slots / 56 MiB cap) with lazy 200 ms coarse decay
+//!   driven by allocation activity and sampled timestamps (no background
+//!   thread); allocations above 8 MiB (and hardening builds) use standalone
+//!   `mmap` / `munmap` / `mremap`, with optional `PROT_NONE` guard pages under
+//!   `hardening`.
 //!
-//! On non-Linux targets, Miri, or `--features system-backing`, every operation
-//! delegates cleanly to `std::alloc::System`.
+//! On OOM, `purge_cached_va_on_oom` releases `HugeCache`, `LARGE_BINS_ARR`,
+//! fully empty large segments, and fully empty small segments before retrying
+//! the failed mapping. On non-Linux targets, Miri, or `--features
+//! system-backing`, every operation delegates cleanly to `std::alloc::System`.
 
 #[cfg(all(
     target_os = "linux",
@@ -47,6 +59,9 @@ mod imp {
     /// `madvise` on a 16 KiB or 64 KiB page kernel would clobber a live
     /// neighbour that shares the kernel page.
     const OS_PAGE: usize = 4096;
+    #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+    const OS_PAGE_SHIFT: u32 = 12;
+    const _: () = assert!(1usize << OS_PAGE_SHIFT == OS_PAGE);
     const SEG_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
     #[cfg(feature = "c-abi")]
     const SEG_SHIFT: u32 = 21;
@@ -333,6 +348,8 @@ mod imp {
         pub(super) const SYS_MREMAP: usize = 25;
         pub(super) const SYS_MADVISE: usize = 28;
         pub(super) const SYS_GETRANDOM: usize = 318;
+        #[cfg_attr(feature = "hardening", allow(dead_code))]
+        pub(super) const SYS_CLOCK_GETTIME: usize = 228;
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -346,7 +363,11 @@ mod imp {
         pub(super) const SYS_MREMAP: usize = 216;
         pub(super) const SYS_MADVISE: usize = 233;
         pub(super) const SYS_GETRANDOM: usize = 278;
+        #[cfg_attr(feature = "hardening", allow(dead_code))]
+        pub(super) const SYS_CLOCK_GETTIME: usize = 113;
     }
+    #[cfg_attr(feature = "hardening", allow(dead_code))]
+    const CLOCK_MONOTONIC_COARSE: usize = 6;
 
     #[inline(always)]
     unsafe fn syscall3(nr: usize, a0: usize, a1: usize, a2: usize) -> usize {
@@ -822,7 +843,7 @@ mod imp {
         if offset < LARGE_META_GRANULES * OS_PAGE || (offset & (OS_PAGE - 1)) != 0 {
             return None;
         }
-        let granule = offset >> 12;
+        let granule = offset >> OS_PAGE_SHIFT;
         debug_assert!(granule < GRANULES_PER_SEG);
         // SAFETY: caller verified `SEG_TAG_LARGE` in `SEG_BITMAP` so `seg_base` is a live
         // 2 MiB `LargeSeg` whose granule 0 stores `[AtomicU64; GRANULES_PER_SEG]`.
@@ -1048,6 +1069,18 @@ mod imp {
                 }
             }
             self.len = last;
+            // Drop the external mapping once the inline array can hold every
+            // live element again, so a one-off segment burst does not pin its
+            // metadata mapping for the process lifetime.
+            if last <= 256 && !self.extra.is_null() {
+                let bytes = align_up(self.extra_cap * core::mem::size_of::<T>(), page_size());
+                // SAFETY: `extra` was mapped by `raw_mmap_noreserve`/`raw_mremap`
+                // with exactly this page-rounded length and no live element
+                // remains in it (`last <= 256`).
+                unsafe { raw_munmap(self.extra as *mut u8, bytes) };
+                self.extra = null_mut();
+                self.extra_cap = 0;
+            }
             removed
         }
     }
@@ -1064,6 +1097,33 @@ mod imp {
         /// crosses index 256 must be split at the boundary. A single bulk copy
         /// would run off `inline` through the `extra`/`extra_cap`/`len` fields
         /// and corrupt the table; this test fails on that version.
+        #[test]
+        fn removing_below_inline_boundary_releases_extra_mapping() {
+            let mut v: MetaVec<usize> = MetaVec::new(0);
+            for i in 0..400usize {
+                assert_eq!(v.push(i), Some(i));
+            }
+            assert!(!v.extra.is_null());
+            for _ in 0..200usize {
+                let last = v.len - 1;
+                assert_eq!(v.remove(last), last);
+            }
+            assert!(
+                v.extra.is_null(),
+                "extra mapping retained after shrink to inline"
+            );
+            assert_eq!(v.extra_cap, 0);
+            assert_eq!(v.len, 200);
+            // Must be able to grow across the boundary again after release.
+            for i in 200..500usize {
+                assert_eq!(v.push(i), Some(i));
+            }
+            assert_eq!(
+                (0..500).map(|i| *v.get(i)).collect::<Vec<_>>(),
+                (0..500).collect::<Vec<_>>()
+            );
+        }
+
         #[test]
         fn shifts_across_inline_extra_boundary_preserve_order() {
             let mut v: MetaVec<usize> = MetaVec::new(0);
@@ -1830,23 +1890,19 @@ mod imp {
                 let mut pool = lock(&LARGE_POOL);
                 if let Some(i) = find_large_seg(&pool, seg_base) {
                     let segs_len = pool.segs.len;
-                    let (fc, full_free, dirty_count, warm_delta) = {
-                        let seg = pool.segs.get_mut(i);
-                        let warm_delta = free_run(seg, start, granules, clean_start, clean_len);
+                    let will_be_full = (*pool.free_counts.get(i) as usize + granules)
+                        == GRANULES_PER_SEG - LARGE_META_GRANULES;
+                    if will_be_full && pool.empty_segs >= MAX_EMPTY_LARGE_SEGS && segs_len > 1 {
+                        // Whole segment is being unmapped: subtract only the
+                        // dirty granules already accounted in `warm_dirty` and
+                        // drop the segment without regenerating its bits. Adding
+                        // `warm_delta` and then subtracting it in one step was
+                        // the cold-path warm_dirty underflow.
                         let mut dirty = 0usize;
-                        for &w in &seg.dirty_bits {
+                        for &w in &pool.segs.get(i).dirty_bits {
                             dirty += w.count_ones() as usize;
                         }
-                        (
-                            seg.free_count,
-                            seg.free_count as usize == GRANULES_PER_SEG - LARGE_META_GRANULES,
-                            dirty,
-                            warm_delta,
-                        )
-                    };
-                    if full_free && pool.empty_segs >= MAX_EMPTY_LARGE_SEGS && segs_len > 1 {
-                        pool.warm_dirty -= dirty_count;
-                        // Order-preserving removal: `segs`, `free_counts`, `max_runs` stay lockstep.
+                        pool.warm_dirty -= dirty;
                         pool.remove_seg(i);
                         if pool.avail_hint >= pool.segs.len {
                             pool.avail_hint = 0;
@@ -1854,9 +1910,14 @@ mod imp {
                         let _ = set_seg_bitmap(seg_base, SEG_TAG_UNKNOWN);
                         unmap_seg = seg_base;
                     } else {
+                        let (fc, warm_delta) = {
+                            let seg = pool.segs.get_mut(i);
+                            let warm_delta = free_run(seg, start, granules, clean_start, clean_len);
+                            (seg.free_count, warm_delta)
+                        };
                         *pool.free_counts.get_mut(i) = fc;
                         *pool.max_runs.get_mut(i) = fc;
-                        if full_free {
+                        if will_be_full {
                             pool.empty_segs += 1;
                         }
                         // Granules left resident because they share a kernel page
@@ -2051,6 +2112,12 @@ mod imp {
             slots: [HugeSlot; HUGE_CACHE_SLOTS],
             len: usize,
             total_bytes: usize,
+            /// Last coarse timestamp read on a sampling tick. All slots pushed
+            /// between ticks share it; the 200 ms decay window is coarse too,
+            /// so a sub-microsecond timestamp skew is immaterial.
+            clock_ns: u64,
+            /// Remaining pop/push operations before the next coarse clock read.
+            ops_until_sample: u16,
         }
 
         const EMPTY_HUGE: HugeSlot = HugeSlot {
@@ -2063,8 +2130,35 @@ mod imp {
             slots: [EMPTY_HUGE; HUGE_CACHE_SLOTS],
             len: 0,
             total_bytes: 0,
+            clock_ns: 0,
+            ops_until_sample: 0,
         });
         pub(super) static HUGE_CACHE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+        /// Amortise the opportunistic small-page decay check so an allocation
+        /// burst does not pay a coarse clock syscall or contend on `HUGE_CACHE`
+        /// on every 64 KiB page request.
+        const DECAY_CHECK_STRIDE: usize = 64;
+        static DECAY_TICK: AtomicUsize = AtomicUsize::new(0);
+        /// Sample the coarse clock once per this many HugeCache pop/push ops.
+        const CLOCK_SAMPLE_INTERVAL: u16 = 16;
+
+        /// Return a coarse timestamp, refreshing it only every
+        /// `CLOCK_SAMPLE_INTERVAL` pop/push operations. The first operation
+        /// after a cache reset always samples.
+        #[inline]
+        fn sampled_now(cache: &mut HugeCache) -> u64 {
+            if cache.ops_until_sample == 0 || cache.clock_ns == 0 {
+                cache.ops_until_sample = CLOCK_SAMPLE_INTERVAL - 1;
+                let now = raw_clock_coarse_ns();
+                if now != 0 {
+                    cache.clock_ns = now;
+                }
+            } else {
+                cache.ops_until_sample -= 1;
+            }
+            cache.clock_ns
+        }
 
         #[inline]
         fn raw_clock_coarse_ns() -> u64 {
@@ -2080,10 +2174,14 @@ mod imp {
             #[cfg(target_arch = "x86_64")]
             let rc = unsafe {
                 let r: isize;
+                // SAFETY: raw SYS_clock_gettime on a writable stack Timespec;
+                // `options(nostack)` is valid because the kernel writes only
+                // through the `rsi` pointer, and the default memory clobber
+                // keeps the compiler from reordering reads/writes of `ts`.
                 asm!(
                     "syscall",
-                    in("rax") 228usize,
-                    in("rdi") 6usize, // CLOCK_MONOTONIC_COARSE
+                    in("rax") sys::SYS_CLOCK_GETTIME,
+                    in("rdi") CLOCK_MONOTONIC_COARSE,
                     in("rsi") &mut ts as *mut Timespec,
                     lateout("rax") r,
                     out("rcx") _,
@@ -2095,10 +2193,12 @@ mod imp {
             #[cfg(target_arch = "aarch64")]
             let rc = unsafe {
                 let r: isize;
+                // SAFETY: raw SYS_clock_gettime on a writable stack Timespec;
+                // see the x86_64 arm for the memory-clobber rationale.
                 asm!(
                     "svc #0",
-                    in("x8") 113usize,
-                    in("x0") 6usize, // CLOCK_MONOTONIC_COARSE
+                    in("x8") sys::SYS_CLOCK_GETTIME,
+                    in("x0") CLOCK_MONOTONIC_COARSE,
                     in("x1") &mut ts as *mut Timespec,
                     lateout("x0") r,
                     options(nostack)
@@ -2150,14 +2250,19 @@ mod imp {
             if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
                 return null_mut();
             }
-            let now = raw_clock_coarse_ns();
             let mut hit = 0usize;
             let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS];
             let mut n_unmap = 0usize;
             {
                 let mut cache = lock(&HUGE_CACHE);
-                evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                let sample = cache.ops_until_sample == 0 || cache.clock_ns == 0;
+                let now = sampled_now(&mut cache);
+                if sample {
+                    evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                }
                 let align_mask = align.max(1) - 1;
+                // Newest slot is at the end (push appends), so scan backward to
+                // prefer the hottest extent on a hit.
                 for i in (0..cache.len).rev() {
                     let s = cache.slots[i];
                     if s.mapped == mapped && (s.ptr & align_mask) == 0 {
@@ -2188,12 +2293,15 @@ mod imp {
         }
 
         pub(super) fn push(ptr: *mut u8, mapped: usize) {
-            let now = raw_clock_coarse_ns();
             let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS + 1];
             let mut n_unmap = 0usize;
             {
                 let mut cache = lock(&HUGE_CACHE);
-                evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                let sample = cache.ops_until_sample == 0 || cache.clock_ns == 0;
+                let now = sampled_now(&mut cache);
+                if sample {
+                    evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                }
                 while cache.len == HUGE_CACHE_SLOTS
                     || (cache.len > 0 && cache.total_bytes + mapped > HUGE_CACHE_MAX_BYTES)
                 {
@@ -2231,17 +2339,31 @@ mod imp {
             if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
                 return;
             }
+            // Amortised maintenance: skip the global lock and coarse clock on
+            // all but every 64th small-page allocation. If another thread is
+            // already decaying, skip without blocking.
+            let tick = DECAY_TICK.fetch_add(1, Ordering::Relaxed);
+            if tick % DECAY_CHECK_STRIDE != 0 {
+                return;
+            }
+            let Some(mut cache) = HUGE_CACHE.try_lock() else {
+                return;
+            };
+            if cache.len == 0 {
+                HUGE_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
+                return;
+            }
             let now = raw_clock_coarse_ns();
             if now == 0 {
                 return;
             }
+            cache.clock_ns = now;
+            cache.ops_until_sample = CLOCK_SAMPLE_INTERVAL - 1;
             let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS];
             let mut n_unmap = 0usize;
-            {
-                let mut cache = lock(&HUGE_CACHE);
-                evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
-                HUGE_CACHE_NONEMPTY.store(cache.len > 0, Ordering::Relaxed);
-            }
+            evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+            HUGE_CACHE_NONEMPTY.store(cache.len > 0, Ordering::Relaxed);
+            drop(cache);
             for &(p, len) in &unmap[..n_unmap] {
                 unsafe { raw_munmap(p as *mut u8, len) };
             }
@@ -2263,6 +2385,8 @@ mod imp {
                 freed_bytes = cache.total_bytes;
                 cache.len = 0;
                 cache.total_bytes = 0;
+                cache.clock_ns = 0;
+                cache.ops_until_sample = 0;
                 HUGE_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
             }
             for &(p, len) in &unmap[..n_unmap] {
@@ -2429,8 +2553,12 @@ mod imp {
         } else if !old_pool
             && !new_pool
             && !cfg!(feature = "hardening")
-            && old_layout.align() <= OS_PAGE
-            && new_layout.align() <= OS_PAGE
+            // mremap preserves kernel-page alignment, so any request whose
+            // alignment is <= the runtime page size keeps its guarantee after
+            // a move. Using the hardcoded 4 KiB granule would wrongly disable
+            // the optimization on 16/64 KiB-page kernels.
+            && old_layout.align() <= page_size()
+            && new_layout.align() <= page_size()
         {
             let old_mapped = align_up(old_layout.size().max(1), page_size());
             let new_mapped = align_up(new_layout.size().max(1), page_size());
@@ -2468,8 +2596,8 @@ mod imp {
         if !old_pool
             && !new_pool
             && !cfg!(feature = "hardening")
-            && old_layout.align() <= OS_PAGE
-            && new_layout.align() <= OS_PAGE
+            && old_layout.align() <= page_size()
+            && new_layout.align() <= page_size()
         {
             let old_mapped = align_up(old_layout.size().max(1), page_size());
             let new_mapped = align_up(new_layout.size().max(1), page_size());
@@ -2662,8 +2790,8 @@ mod imp {
                     }
                 }
             }
-            for u in 0..n_unmap {
-                unsafe { raw_munmap(unmap_addrs[u] as *mut u8, SEG_SIZE) };
+            for &addr in unmap_addrs.iter().take(n_unmap) {
+                unsafe { raw_munmap(addr as *mut u8, SEG_SIZE) };
             }
         }
         total_freed
@@ -2919,8 +3047,8 @@ mod imp {
                 } else {
                     MAX_EMPTY_LARGE_SEGS
                 };
-                for s in 0..n_segs {
-                    let base = csegs[s].seg_base;
+                for claimed in csegs.iter().take(n_segs) {
+                    let base = claimed.seg_base;
                     if let Some(i) = find_large_seg(&pool, base) {
                         if *pool.free_counts.get(i) as usize
                             == GRANULES_PER_SEG - LARGE_META_GRANULES
@@ -2944,8 +3072,8 @@ mod imp {
                     }
                 }
             }
-            for u in 0..n_unmap {
-                unsafe { raw_munmap(unmap_addrs[u] as *mut u8, SEG_SIZE) };
+            for &addr in unmap_addrs.iter().take(n_unmap) {
+                unsafe { raw_munmap(addr as *mut u8, SEG_SIZE) };
             }
         }
 
@@ -2999,10 +3127,64 @@ mod imp {
         unmapped_any
     }
 
+    /// Unmap fully empty small segments (all 32 user slices free). Under OOM
+    /// (`allow_zero = true`) the last retained segment is released too.
+    fn drain_empty_small_segs(allow_zero: bool) -> bool {
+        let min_keep = usize::from(!allow_zero);
+        let mut unmapped_any = false;
+        loop {
+            let mut unmap_addrs = [0usize; 16];
+            let mut n_unmap = 0usize;
+            {
+                let mut pool = lock(&SMALL_POOL);
+                if pool.segs.len <= min_keep {
+                    break;
+                }
+                let mut i = 0usize;
+                while i < pool.segs.len && pool.segs.len > min_keep && n_unmap < unmap_addrs.len() {
+                    if pool.segs.get(i).free_mask == SMALL_USER_MASK {
+                        let seg = pool.segs.get(i);
+                        let base = seg.base;
+                        let dirty = seg.dirty_mask.count_ones() as usize;
+                        pool.warm_dirty -= dirty;
+                        pool.segs.remove(i);
+                        if pool.avail_hint >= pool.segs.len {
+                            pool.avail_hint = 0;
+                        }
+                        let _ = set_seg_bitmap(base, SEG_TAG_UNKNOWN);
+                        unmap_addrs[n_unmap] = base;
+                        n_unmap += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if n_unmap == 0 {
+                break;
+            }
+            unmapped_any = true;
+            for &base in &unmap_addrs[..n_unmap] {
+                unsafe { raw_munmap(base as *mut u8, SEG_SIZE) };
+            }
+        }
+        unmapped_any
+    }
+
     /// Reclaim cached virtual segments/extents on OOM before failing `mmap`.
+    ///
+    /// Called only after the caller has dropped every pool lock; each helper
+    /// takes its own lock and releases it before the next, so no lock order is
+    /// inverted and `CENTRAL[c]` (possibly held by `alloc_small_page`) is never
+    /// touched here.
     fn purge_cached_va_on_oom() -> bool {
         let mut freed = purge_huge_cache() != 0;
+        if purge_large_bins() != 0 {
+            freed = true;
+        }
         if drain_empty_large_segs(true) {
+            freed = true;
+        }
+        if drain_empty_small_segs(true) {
             freed = true;
         }
         freed
@@ -3192,9 +3374,13 @@ mod imp {
             );
         }
         {
+            // Hold every bin lock in ascending index order (the same order as
+            // `atfork_prepare`) so the sum and the global counter are one
+            // consistent snapshot.
+            let bins: [ForkMutexGuard<'_, LargeBin>; LARGE_BINS] =
+                std::array::from_fn(|idx| lock(&LARGE_BINS_ARR[idx].0));
             let mut sum = 0usize;
-            for idx in 0..LARGE_BINS {
-                let bin = lock(&LARGE_BINS_ARR[idx].0);
+            for (idx, bin) in bins.iter().enumerate() {
                 let bin_size = bin_canonical_size(idx);
                 assert_eq!(
                     large_bucket_index(bin_size),
@@ -3219,8 +3405,8 @@ mod imp {
                     "large bins: count does not match the list length at index {idx}"
                 );
                 assert!(
-                    bin.count * bin_size <= LARGE_BIN_MAX_BYTES,
-                    "large bins: per-bin bytes exceed the warm cap"
+                    bin.count * bin_size <= LARGE_BIN_PER_BIN_BYTES,
+                    "large bins: per-bin bytes exceed the per-bin warm cap"
                 );
                 sum += bin.count * bin_size;
             }
@@ -3229,7 +3415,10 @@ mod imp {
                 total <= LARGE_BIN_MAX_BYTES,
                 "large bins: total_bytes exceeds the warm cap"
             );
-            let _ = sum;
+            assert_eq!(
+                sum, total,
+                "large bins: total_bytes does not match sum of bin counts"
+            );
         }
     }
 
@@ -3273,8 +3462,8 @@ mod imp {
                 0,
                 "total_bytes not zeroed"
             );
-            for idx in 0..LARGE_BINS {
-                let b = lock(&LARGE_BINS_ARR[idx].0);
+            for (idx, slot) in LARGE_BINS_ARR.iter().enumerate() {
+                let b = lock(&slot.0);
                 assert!(
                     b.head == 0 && b.count == 0,
                     "bin {idx} still holds blocks after purge"
@@ -3425,6 +3614,153 @@ mod imp {
             }
             large_pool_free(z, 16);
             let _ = drain_large_dirty_pages(0);
+            check_pools();
+        }
+
+        /// Regression: the cold path in `large_pool_free` used to add
+        /// `warm_delta` to `seg.dirty_bits` and then subtract a `dirty_count`
+        /// that included it from `pool.warm_dirty` without ever adding it. A
+        /// fragmented segment that becomes full while `empty_segs` is at its
+        /// cap and `madvise` fails underflowed/corrupted `warm_dirty`.
+        #[test]
+        fn warm_dirty_cold_unmap_branch_stays_exact_on_madvise_failure() {
+            let _g = FaultGuard;
+            const G: usize = 16;
+            let full = GRANULES_PER_SEG - LARGE_META_GRANULES;
+            let per_seg = full / G;
+
+            // 1) Pre-populate partial segments first (allocating after the
+            //    empty segments below would consume their free space).
+            let partial_segs = 6usize;
+            let mut blocks = Vec::new();
+            for _ in 0..(partial_segs * per_seg) {
+                let p = large_pool_alloc(G, false, 0);
+                assert!(!p.is_null());
+                unsafe { core::ptr::write_bytes(p, 0xA5, G * OS_PAGE) };
+                blocks.push(p);
+            }
+
+            // 2) Create MAX_EMPTY_LARGE_SEGS full-free segments retained as
+            //    hysteresis.
+            let mut full_blocks = Vec::new();
+            for _ in 0..MAX_EMPTY_LARGE_SEGS {
+                let p = large_pool_alloc(full, false, 0);
+                assert!(!p.is_null());
+                unsafe { core::ptr::write_bytes(p, 0x5A, 4096) };
+                full_blocks.push(p);
+            }
+            for p in full_blocks {
+                large_pool_free(p, full);
+            }
+            {
+                let pool = lock(&LARGE_POOL);
+                assert_eq!(pool.empty_segs, MAX_EMPTY_LARGE_SEGS);
+            }
+
+            // 3) Free all but the last block of each partial segment with
+            //    madvise failing so their dirty granules stay resident and
+            //    `warm_dirty` climbs above the cap without being drained.
+            TEST_FAIL_MADVISE.store(true, Ordering::SeqCst);
+            let mut leftovers = Vec::new();
+            for seg in 0..partial_segs {
+                let base_idx = seg * per_seg;
+                // Keep the last allocation of each group live as the segment's
+                // final live block.
+                for i in 0..(per_seg - 1) {
+                    let p = blocks[base_idx + i];
+                    large_pool_free(p, G);
+                }
+                leftovers.push(blocks[base_idx + per_seg - 1]);
+            }
+            {
+                let pool = lock(&LARGE_POOL);
+                assert!(
+                    pool.warm_dirty > MAX_WARM_LARGE_GRANULES,
+                    "setup did not exceed warm-dirty cap: {}",
+                    pool.warm_dirty
+                );
+            }
+            check_pools();
+
+            // 4) Free the leftover block of one partial segment: this is the
+            //    full-free cold path with warm_dirty + granules > cap and
+            //    madvise failing (so warm_delta == granules). The buggy code
+            //    subtracted the newly dirtied granules from warm_dirty.
+            let target = leftovers.pop().unwrap();
+            large_pool_free(target, G);
+            check_pools();
+
+            // Cleanup with madvise working again.
+            TEST_FAIL_MADVISE.store(false, Ordering::SeqCst);
+            for p in leftovers {
+                large_pool_free(p, G);
+            }
+            let _ = drain_large_dirty_pages(0);
+            let _ = drain_empty_large_segs(false);
+            check_pools();
+        }
+
+        /// Fragmented dirty runs within one segment exercise multiple
+        /// `push_run` calls for the same segment in a single drain batch.
+        #[test]
+        fn fragmented_dirty_runs_drain_preserves_invariants() {
+            let _g = FaultGuard;
+            const G: usize = 16;
+            let full = GRANULES_PER_SEG - LARGE_META_GRANULES;
+            let per_seg = full / G;
+            let segs = 28usize; // >= half of ~28 segments exceeds the 24 MiB cap
+            let mut blocks = Vec::new();
+            for _ in 0..(segs * per_seg) {
+                let p = large_pool_alloc(G, false, 0);
+                assert!(!p.is_null());
+                unsafe { core::ptr::write_bytes(p, 0x77, G * OS_PAGE) };
+                blocks.push(p);
+            }
+            TEST_FAIL_MADVISE.store(true, Ordering::SeqCst);
+            for (i, &p) in blocks.iter().enumerate() {
+                if i % 2 == 0 {
+                    large_pool_free(p, G);
+                }
+            }
+            {
+                let pool = lock(&LARGE_POOL);
+                assert!(pool.warm_dirty > MAX_WARM_LARGE_GRANULES);
+            }
+            check_pools();
+            let _ = drain_large_dirty_pages(MAX_WARM_LARGE_GRANULES);
+            check_pools();
+            TEST_FAIL_MADVISE.store(false, Ordering::SeqCst);
+            for (i, &p) in blocks.iter().enumerate() {
+                if i % 2 == 1 {
+                    large_pool_free(p, G);
+                }
+            }
+            let _ = drain_large_dirty_pages(0);
+            let _ = drain_empty_large_segs(false);
+            check_pools();
+        }
+
+        /// OOM purge must reclaim retained large-bin blocks and empty segments
+        /// from both OS pools.
+        #[cfg(not(feature = "hardening"))]
+        #[test]
+        fn oom_purge_drains_large_bins_and_empty_segments() {
+            let _g = FaultGuard;
+            let layout = Layout::from_size_align(64 * 1024, 16).unwrap();
+            // Populate LARGE_BINS_ARR.
+            let mut ptrs = Vec::new();
+            for _ in 0..12 {
+                let p = unsafe { big_alloc(layout) };
+                assert!(!p.is_null());
+                ptrs.push(p);
+            }
+            for p in ptrs {
+                unsafe { big_dealloc(p, layout) };
+            }
+            assert!(LARGE_BIN_TOTAL_BYTES.load(Ordering::Acquire) > 0);
+            let freed = purge_cached_va_on_oom();
+            assert!(freed);
+            assert_eq!(LARGE_BIN_TOTAL_BYTES.load(Ordering::Acquire), 0);
             check_pools();
         }
 

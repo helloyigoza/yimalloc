@@ -285,18 +285,22 @@ fn exhaustive_vyukov_mpmc_interleavings_preserve_uniqueness_and_bounds() {
     let mut in_flight = HashSet::new();
     let mut visited = 0usize;
     let mut pops = 0usize;
+    // Miri interprets the exhaustive state graph much more slowly; fewer
+    // tokens still cross ring wraparound with two producers and two consumers.
+    let max_tokens = if cfg!(miri) { 4 } else { 6 };
 
     explore_vyukov(
         &mut ring,
         &mut prods,
         &mut cons,
         1,
-        6,
+        max_tokens,
         &mut in_flight,
         &mut visited,
         &mut pops,
     );
-    assert!(visited > 1_000, "explored too few states: {visited}");
+    let min_visited = if cfg!(miri) { 100 } else { 1_000 };
+    assert!(visited > min_visited, "explored too few states: {visited}");
     assert!(pops > 0, "expected completed ring wraparound pops");
 }
 

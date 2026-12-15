@@ -16,10 +16,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const PAGE_SIZE: usize = 64 * 1024;
 const PAGE_MASK: usize = PAGE_SIZE - 1;
-const MAX_CLASSES: usize = 96;
+const MAX_CLASSES: usize = crate::class::NUM_CLASSES;
 const MAX_SLABS: usize = 4096;
 const MAP_WORDS: usize = 64;
 const MAGIC: u64 = 0x5949_534C_4142_5331; // "YISLABS1"
+
+static REGISTRY: crate::experimental::registry::PageRegistry =
+    crate::experimental::registry::PageRegistry::new();
 
 #[repr(C)]
 struct SlabHdr {
@@ -217,6 +220,11 @@ fn new_slab(c: usize) -> Option<*mut u8> {
         N_SLABS.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
+    if !REGISTRY.register(base) {
+        unsafe { System.dealloc(base_ptr, layout) };
+        N_SLABS.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
 
     unsafe {
         let map = core::array::from_fn(|_| AtomicU64::new(0));
@@ -251,10 +259,10 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     }
     let addr = ptr as usize;
     let base = addr & !PAGE_MASK;
-    // Read only the 8-byte magic via raw pointer before forming `&SlabHdr`,
-    // avoiding cross-type aliasing if `base` is a classical page.
-    let magic = unsafe { core::ptr::read(base as *const u64) };
-    if magic != MAGIC {
+    // Never dereference a candidate base before confirming ownership through
+    // the non-dereferencing registry (classical direct-VM pages have payload,
+    // not a header, at their base).
+    if !REGISTRY.contains(base) {
         unsafe { crate::classical::dealloc(ptr, layout) };
         return;
     }
@@ -421,6 +429,59 @@ mod tests {
         assert!(!q.is_null(), "classical route broken after forwarded free");
         unsafe { std::ptr::write_bytes(q, 0x5A, 64) };
         unsafe { crate::classical::dealloc(q, layout) };
+    }
+
+    /// See the freelist equivalent: classical direct-VM payload at the page
+    /// base can contain this module's MAGIC without being a slab.
+    #[test]
+    fn classical_page_with_fake_magic_is_forwarded_safely() {
+        let _g = crate::stats::TEST_STATS_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The bug is specific to the direct-VM out-of-line metadata layout
+        // where slice 0 (not the user page base) holds PageFull. Under
+        // `system-backing` the page base is the real header and user blocks
+        // start after it, so the fake-magic condition cannot occur.
+        if !crate::os::uses_direct_vm() {
+            return;
+        }
+        // align > 16 forces the classical route even with an x-* feature on.
+        // Allocate enough 16 KiB blocks to own a fresh page completely, then
+        // find the block at offset 0 (the direct-VM payload base) and a
+        // neighbour in the same page.
+        let mut all = Vec::new();
+        for _ in 0..32 {
+            let p = crate::benchmark_alloc(16384, 16384);
+            assert!(!p.is_null());
+            all.push(p);
+        }
+        let base_block = all
+            .iter()
+            .copied()
+            .find(|p| (*p as usize) & PAGE_MASK == 0)
+            .expect("no block at classical page base");
+        let base_addr = base_block as usize;
+        let neighbour = all
+            .iter()
+            .copied()
+            .find(|p| {
+                let a = *p as usize;
+                a != base_addr && (a & !PAGE_MASK) == base_addr
+            })
+            .expect("no neighbour in the same classical page");
+        let base_i = all.iter().position(|&p| p == base_block).unwrap();
+        let neigh_i = all.iter().position(|&p| p == neighbour).unwrap();
+        // Overwrite the page base with this module's magic as user payload.
+        unsafe { (base_block as *mut u64).write(MAGIC) };
+        // Freeing the neighbour must forward to classical without reading the
+        // fake magic at the page base.
+        unsafe { crate::benchmark_dealloc(neighbour, 16384, 16384) };
+        assert_eq!(unsafe { (base_block as *const u64).read() }, MAGIC);
+        all.remove(neigh_i.max(base_i));
+        all.remove(neigh_i.min(base_i));
+        for p in all {
+            unsafe { crate::benchmark_dealloc(p, 16384, 16384) };
+        }
     }
 
     /// `free_map` is monotonic ("ever handed out") and REMOTE is the free

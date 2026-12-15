@@ -212,6 +212,34 @@ unsafe fn sys_dealloc_ni(p: *mut u8, size: usize, align: usize) {
 }
 
 #[inline(never)]
+fn yi_alloc_ni(size: usize, align: usize) -> *mut u8 {
+    yimalloc::benchmark_alloc(std::hint::black_box(size), std::hint::black_box(align))
+}
+
+#[inline(never)]
+unsafe fn yi_realloc_ni(p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
+    unsafe {
+        yimalloc::benchmark_realloc(
+            std::hint::black_box(p),
+            std::hint::black_box(old),
+            std::hint::black_box(align),
+            std::hint::black_box(new),
+        )
+    }
+}
+
+#[inline(never)]
+unsafe fn yi_dealloc_ni(p: *mut u8, size: usize, align: usize) {
+    unsafe {
+        yimalloc::benchmark_dealloc(
+            std::hint::black_box(p),
+            std::hint::black_box(size),
+            std::hint::black_box(align),
+        );
+    }
+}
+
+#[inline(never)]
 unsafe fn sys_realloc_ni(p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8 {
     let layout = std::alloc::Layout::from_size_align(old, align).unwrap();
     std::hint::black_box(unsafe {
@@ -264,7 +292,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
         let mut p = if system {
             unsafe { sys_alloc_ni(size, ALIGN) }
         } else {
-            yimalloc::benchmark_alloc(size, ALIGN)
+            yi_alloc_ni(size, ALIGN)
         };
         assert!(!p.is_null(), "initial allocation failed");
         // SAFETY: fresh allocation has >= size writable bytes; initialize all of it.
@@ -275,7 +303,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
                 unsafe { sys_realloc_ni(p, size, ALIGN, next) }
             } else {
                 // SAFETY: p came from benchmark_alloc(size,16), next > 0.
-                let q = unsafe { yimalloc::benchmark_realloc(p, size, ALIGN, next) };
+                let q = unsafe { yi_realloc_ni(p, size, ALIGN, next) };
                 if q.is_null() {
                     std::process::abort();
                 }
@@ -293,7 +321,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
                 unsafe { sys_realloc_ni(p, size, ALIGN, prev) }
             } else {
                 // SAFETY: p came from benchmark_alloc/realloc(size,16), prev > 0.
-                let q = unsafe { yimalloc::benchmark_realloc(p, size, ALIGN, prev) };
+                let q = unsafe { yi_realloc_ni(p, size, ALIGN, prev) };
                 if q.is_null() {
                     std::process::abort();
                 }
@@ -310,7 +338,7 @@ fn ladder_round_ns(ops: usize, system: bool) -> u64 {
             unsafe { sys_dealloc_ni(p, size, ALIGN) };
         } else {
             // SAFETY: p from benchmark_alloc(size,16).
-            unsafe { yimalloc::benchmark_dealloc(p, size, ALIGN) };
+            unsafe { yi_dealloc_ni(p, size, ALIGN) };
         }
     }
     start.elapsed().as_nanos().max(1) as u64
@@ -333,7 +361,7 @@ fn fragmented_round_ns(ops: usize, system: bool) -> (u64, bool) {
             // SAFETY: non-zero size, align 16; freed at the end of this function.
             unsafe { sys_alloc(size, ALIGN) }
         } else {
-            yimalloc::benchmark_alloc(size, ALIGN)
+            yi_alloc_ni(size, ALIGN)
         };
         assert!(!p.is_null(), "fragmented prefill failed");
         // SAFETY: fresh allocation has >= size writable bytes.
@@ -365,7 +393,7 @@ fn fragmented_round_ns(ops: usize, system: bool) -> (u64, bool) {
             }
         } else {
             // SAFETY: p from benchmark_alloc/realloc with old bytes; new > 0.
-            let q = unsafe { yimalloc::benchmark_realloc(p, old, ALIGN, new) };
+            let q = unsafe { yi_realloc_ni(p, old, ALIGN, new) };
             if q.is_null() {
                 std::process::abort();
             }
@@ -403,7 +431,7 @@ fn fragmented_round_ns(ops: usize, system: bool) -> (u64, bool) {
             unsafe { sys_dealloc(p, size, ALIGN) };
         } else {
             // SAFETY: pointer allocated/reallocated in this function; final size known.
-            unsafe { yimalloc::benchmark_dealloc(p, size, ALIGN) };
+            unsafe { yi_dealloc_ni(p, size, ALIGN) };
         }
     }
     (elapsed_ns, verified)

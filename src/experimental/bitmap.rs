@@ -316,11 +316,11 @@ fn drain_thread_shards() {
                 return;
             }
             let base = idx * MAX_PAGES_PER_CLASS;
-            for slot in 0..MAX_PAGES_PER_CLASS {
-                let p = shards.pages[base + slot];
-                if p != 0 {
-                    cls[slot] = p;
-                    shards.pages[base + slot] = 0;
+            let pages = &mut shards.pages[base..base + MAX_PAGES_PER_CLASS];
+            for (slot, p) in pages.iter_mut().enumerate() {
+                if *p != 0 {
+                    cls[slot] = *p;
+                    *p = 0;
                     has_class = true;
                 }
             }
@@ -950,7 +950,7 @@ mod tests {
             if alloc_round || live.is_empty() {
                 let idx = (state >> 8) as usize % NUM_CLASSES;
                 let size = class_size(idx);
-                let align = if state >> 16 & 1 == 0 { 8 } else { 16 };
+                let align = if ((state >> 16) & 1) == 0 { 8 } else { 16 };
                 let layout = Layout::from_size_align(size, align).unwrap();
                 // SAFETY: idx < NUM_CLASSES, align <= 16, size matches class.
                 let p = unsafe { alloc(layout, idx as u8) };
@@ -1045,18 +1045,22 @@ mod tests {
             // Verify out-of-range bits are preset for every routed class.
             let nblocks = hdr.nblocks as usize;
             let last_used = (nblocks - 1) / 64;
-            for w in 0..MAX_WORDS {
-                let word = hdr.words[w].load(Ordering::Acquire);
-                if w > last_used {
-                    assert_eq!(word, u64::MAX, "idx={idx} word {w} not preset");
-                } else if w == last_used {
-                    let used = nblocks - w * 64;
-                    if used < 64 {
-                        assert_eq!(word & (u64::MAX << used), u64::MAX << used);
-                        assert_eq!(word & ((1u64 << used) - 1), 0);
+            for (w, slot) in hdr.words.iter().enumerate() {
+                let word = slot.load(Ordering::Acquire);
+                match w.cmp(&last_used) {
+                    core::cmp::Ordering::Greater => {
+                        assert_eq!(word, u64::MAX, "idx={idx} word {w} not preset");
                     }
-                } else {
-                    assert_eq!(word, 0, "idx={idx} valid word {w} polluted");
+                    core::cmp::Ordering::Equal => {
+                        let used = nblocks - w * 64;
+                        if used < 64 {
+                            assert_eq!(word & (u64::MAX << used), u64::MAX << used);
+                            assert_eq!(word & ((1u64 << used) - 1), 0);
+                        }
+                    }
+                    core::cmp::Ordering::Less => {
+                        assert_eq!(word, 0, "idx={idx} valid word {w} polluted");
+                    }
                 }
             }
         }
@@ -1085,17 +1089,21 @@ mod tests {
         // shard's page choice.
         // SAFETY: all 64 header words were initialised by new_page. Field access
         // through the reference is safe, so the load needs no `unsafe` block.
-        for w in 0..MAX_WORDS {
-            let last_used = (nblocks - 1) / 64;
-            let word = hdr.words[w].load(Ordering::Acquire);
-            if w > last_used {
-                assert_eq!(word, u64::MAX, "word {w} beyond nblocks not preset");
-            } else if w == last_used {
-                let used = nblocks - w * 64;
-                if used < 64 {
-                    let tail = u64::MAX << used;
-                    assert_eq!(word & tail, tail, "tail bits of last word not preset");
+        let last_used = (nblocks - 1) / 64;
+        for (w, slot) in hdr.words.iter().enumerate() {
+            let word = slot.load(Ordering::Acquire);
+            match w.cmp(&last_used) {
+                core::cmp::Ordering::Greater => {
+                    assert_eq!(word, u64::MAX, "word {w} beyond nblocks not preset");
                 }
+                core::cmp::Ordering::Equal => {
+                    let used = nblocks - w * 64;
+                    if used < 64 {
+                        let tail = u64::MAX << used;
+                        assert_eq!(word & tail, tail, "tail bits of last word not preset");
+                    }
+                }
+                core::cmp::Ordering::Less => {}
             }
         }
 

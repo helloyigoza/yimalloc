@@ -194,7 +194,7 @@ fn soak_rss_stays_bounded_under_churn() {
             let stop = stop.clone();
             let ops = ops.clone();
             s.spawn(move || {
-                let mut seed = 0x1234_5678u64 ^ (t as u64) << 32;
+                let mut seed = 0x1234_5678u64 ^ ((t as u64) << 32);
                 let mut next = || {
                     seed = seed
                         .wrapping_mul(6364136223846793005)

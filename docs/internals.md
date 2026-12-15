@@ -1,10 +1,10 @@
-# yimalloc internals — design notes (`v0.2.0`)
+# yimalloc internals — design notes (`v0.2.1`)
 
-Authoritative design documentation for the current `0.2.0` implementation.
+Authoritative design documentation for the current `0.2.1` implementation (structural design introduced in `0.2.0`; `0.2.1` adds correctness/perf fixes listed in `CHANGELOG.md`).
 
 ## Size classes (`src/class.rs`)
 
-`v0.2.0` switches small classes to **`36` geometric classes** (`<= 16 KiB`) out of **`44` total size classes**, indexed via a compact **256 B `SMALL_LUT`** lookup table rather than a 4 KiB linear table. `class_align(idx)` returns the natural power-of-two alignment dividing `class_size(idx)` (`>= 16`), and `class_for_layout(size, align, max)` rounds `size` up to `align` when `align > 16` before mapping to a class `<= max` (`BIG_MAX = 16384`).
+`v0.2.1` (since `v0.2.0`) uses **`36` geometric small classes** (`<= 16 KiB`) out of **`44` total size classes**, indexed via a compact **256 B `SMALL_LUT`** lookup table rather than a 4 KiB linear table. `class_align(idx)` returns the natural power-of-two alignment dividing `class_size(idx)` (`>= 16`), and `class_for_layout(size, align, max)` rounds `size` up to `align` when `align > 16` before mapping to a class `<= max` (`BIG_MAX = 16384`).
 
 ## OS virtual memory backend (`src/os.rs`)
 
@@ -43,7 +43,7 @@ Enabling `--features c-abi` provides Rust-callable `yimalloc::cabi::yi_c_*` C al
 
 ## Feature precedence
 
-Default features are empty (`classical` over `os.rs`). In `0.2.0`, `!hardening` feature precedence prevents experimental routes from bypassing `classical` hardening invariants when `--features hardening` (or `--all-features`) is enabled; when `!hardening`, experimental routes (`x-freelist`, `x-transfer`, `x-slab`, `x-arena`, `x-bitmap`) follow their priority order for `size <= 16384 && align <= 16`, falling back to `classical`.
+Default features are empty (`classical` over `os.rs`). In `0.2.0`/`0.2.1`, `!hardening` feature precedence prevents experimental routes from bypassing `classical` hardening invariants when `--features hardening` (or `--all-features`) is enabled; when `!hardening`, experimental routes (`x-freelist`, `x-transfer`, `x-slab`, `x-arena`, `x-bitmap`) follow their priority order for `size <= 16384 && align <= 16`, falling back to `classical`.
 
 ## Statistics (`src/stats.rs`)
 

@@ -13,11 +13,6 @@
 //!   `aarch64`, or `std::alloc::System` elsewhere / under `--features system-backing`),
 //!   avoiding recursion even when installed as `#[global_allocator]` or `LD_PRELOAD`.
 
-// W4-owned experiment modules use explicit index loops; leave their code untouched.
-#![allow(clippy::needless_range_loop)]
-// W4-owned experiment test helpers contain redundant usize casts.
-#![allow(clippy::unnecessary_cast)]
-
 #[cfg(feature = "c-abi")]
 pub mod cabi;
 pub mod class;
@@ -36,22 +31,27 @@ pub use stats::{
 /// Stages run from the highest-level cache to the lowest, and each stage is
 /// ordered before the OS advice that reclaims the pages it frees:
 ///
-/// 1. `classical::purge_central` unmaps every retained `Central::empty_page`
-///    (the one page per class held as hysteresis). Pages it returns to the
-///    `os` small segment pool are advised by stage 3 of this same call.
-/// 2. `os::purge_large_bins` releases fully-free blocks held in the global
-///    `LARGE_BINS_GLOBAL` bucket cache (12 bins, capped at 8 MiB warm) through
-///    the normal `LargeSegmentPool` free path.
-/// 3. `os::purge_warm_pools` issues `MADV_DONTNEED` for the dirty free slices
-///    of the small segment pool and for the dirty free granules of the large
-///    segment pool (only spans whose every granule is free, so a live neighbour
-///    sharing a 16/64 KiB kernel page is never discarded).
+/// 1. `classical::purge_central` drains the lock-free `TRANSFER` rings,
+///    `central.chains`, `central.loose`, and each class's retained
+///    `central.empty_page`, returning every block to its owning 64 KiB page and
+///    unmapping pages that become fully empty.
+/// 2. `os::purge_large_bins` releases every block retained in the global
+///    `LARGE_BINS_ARR` bucket cache (12 bins, 48 MiB total / 8 MiB per bin)
+///    through the normal `LargeSegmentPool` free path.
+/// 3. `os::purge_warm_pools` releases `HugeCache` extents (`1..=8 MiB`) and
+///    issues `MADV_DONTNEED` for the dirty free slices of the small segment
+///    pool and the dirty free granules of the large segment pool (only spans
+///    whose every granule is free, so a live neighbour sharing a 16/64 KiB
+///    kernel page is never discarded).
+/// 4. Under `--features c-abi`, `cabi::purge_shards` returns empty `LARGE_MAP`
+///    shards and shrinks sparse ones.
 ///
 /// The returned value sums each stage's own count of bytes released (stage 1:
-/// bytes unmapped; stage 2: bin bytes drained; stage 3: bytes advised). Stage 2
-/// hands its blocks to the segment pool that stage 3 then advises, so a span
-/// counted by both stages appears twice: the value is an upper bound on the
-/// RSS reduction of one call, not a measurement of it.
+/// bytes unmapped; stage 2: bin bytes drained; stage 3: bytes advised + huge
+/// extents unmapped; stage 4: map bytes unmapped). Stage 2 hands its blocks to
+/// the segment pool that stage 3 then advises, so a span counted by both stages
+/// appears twice: the value is an upper bound on the RSS reduction of one call,
+/// not a measurement of it.
 ///
 /// It is safe to call at any time and from any thread; concurrent allocators
 /// keep working against the remaining pool state (every stage only takes state
@@ -66,15 +66,13 @@ pub use stats::{
 /// - any state owned by the experimental modules (`x-freelist`, `x-transfer`,
 ///   `x-slab`, `x-arena`, `x-bitmap`): they expose no page-return hook, so no
 ///   purge is attempted for them rather than faking one,
-/// - one retained segment per `os` pool (`SmallSegmentPool` /
-///   `LargeSegmentPool` keep a single fully-empty segment as hysteresis) and the
+/// - the retained hysteresis segments of `SmallSegmentPool` and
+///   `LargeSegmentPool` (`MAX_EMPTY_LARGE_SEGS` / one small segment) and the
 ///   resident allocator metadata (segment tables); these are bounded and part
-///   of the allocator's working set,
-/// - standalone `mmap`ed huge allocations, which are already returned on free.
+///   of the allocator's working set. `HugeCache` is fully drained here, and
+///   its normal 200 ms decay is lazy/allocation-driven (no background thread),
+/// - standalone `mmap`ed allocations above 8 MiB, which are returned on free.
 ///
-/// The lock-free `TRANSFER` rings, `central.chains`, `central.loose`, and
-/// `central.empty_page` *are* drained back to their owning 64 KiB pages, so
-/// pages pinned by post-burst ring/central blocks return promptly to the OS.
 /// Because live per-thread caches keep their contents, a single call while
 /// threads stay parked may return less than the process's total cached bytes.
 pub fn purge() -> usize {
@@ -139,22 +137,42 @@ pub fn fork_handlers_installed() -> bool {
 mod fork_support {
     use core::cell::Cell;
     use core::ffi::c_int;
-    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicU64, Ordering};
     use std::thread_local;
 
-    const UNINSTALLED: u8 = 0;
+    const UNINSTALLED: u64 = 0;
     /// Some thread is inside `pthread_atfork` right now. Waiting threads yield
     /// boundedly and recover orphaned child states; see `install`.
-    const INSTALLING: u8 = 1;
-    const INSTALLED: u8 = 2;
+    const INSTALLING: u64 = 1;
+    const INSTALLED: u64 = 2;
+    const STATE_MASK: u64 = 0b11;
+    const PID_SHIFT: u32 = 2;
 
     /// Bounded spin + yield budget before backing off uncached to avoid AB-BA
     /// deadlocks against glibc's internal atfork / dynamic-linker locks.
     const SPIN_LIMIT: u32 = 64;
     const YIELD_LIMIT: u32 = 256;
 
-    static STATE: AtomicU8 = AtomicU8::new(UNINSTALLED);
-    static INSTALLER_PID: AtomicU32 = AtomicU32::new(0);
+    /// Installation state and installer PID packed into one word:
+    /// `state | (pid << PID_SHIFT)`. A single CAS publishes both atomically,
+    /// closing the window where a fork child could observe `INSTALLING` with
+    /// PID 0 and fail to recover.
+    static STATE_WORD: AtomicU64 = AtomicU64::new(UNINSTALLED);
+
+    #[inline]
+    const fn pack(state: u64, pid: u32) -> u64 {
+        state | ((pid as u64) << PID_SHIFT)
+    }
+
+    #[inline]
+    const fn state_of(word: u64) -> u64 {
+        word & STATE_MASK
+    }
+
+    #[inline]
+    const fn pid_of(word: u64) -> u32 {
+        (word >> PID_SHIFT) as u32
+    }
 
     // True only on the thread currently inside `pthread_atfork`. `pthread_atfork`
     // is allowed to allocate internally; such a re-entrant `malloc` must return
@@ -271,45 +289,51 @@ mod fork_support {
         let mut spins = 0u32;
         let mut yields = 0u32;
         loop {
-            match STATE.load(Ordering::Acquire) {
-                INSTALLED => return true,
+            let word = STATE_WORD.load(Ordering::Acquire);
+            let state = state_of(word);
+            if state == INSTALLED {
+                return true;
+            }
+            if state == INSTALLING {
                 // Another thread (or a pre-fork parent thread whose child
-                // inherited stale `INSTALLING`) owns registration.
-                INSTALLING => {
-                    let owner = INSTALLER_PID.load(Ordering::Acquire);
-                    if owner != 0 && owner != my_pid {
-                        // A fork child cannot resume the parent's installer
-                        // thread; reset `INSTALLING` and re-register safely.
-                        let _ = STATE.compare_exchange(
-                            INSTALLING,
-                            UNINSTALLED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                        continue;
-                    }
-                    if spins < SPIN_LIMIT {
-                        spins += 1;
-                        core::hint::spin_loop();
-                    } else if yields < YIELD_LIMIT {
-                        yields += 1;
-                        std::thread::yield_now();
-                    } else {
-                        // Timed out waiting on `INSTALLING`: this thread may hold
-                        // an internal libc lock (e.g. `atfork_lock` or loader lock)
-                        // that `pthread_atfork` needs. Back off uncached (`DEAD`)
-                        // instead of deadlocking.
-                        return false;
-                    }
+                // inherited stale `INSTALLING`) owns registration. The owner
+                // PID is published atomically with the state transition.
+                let owner = pid_of(word);
+                if owner != 0 && owner != my_pid {
+                    // A fork child cannot resume the parent's installer
+                    // thread; reset `INSTALLING` and re-register safely.
+                    let _ = STATE_WORD.compare_exchange(
+                        word,
+                        UNINSTALLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                     continue;
                 }
-                _ => {}
+                if spins < SPIN_LIMIT {
+                    spins += 1;
+                    core::hint::spin_loop();
+                } else if yields < YIELD_LIMIT {
+                    yields += 1;
+                    std::thread::yield_now();
+                } else {
+                    // Timed out waiting on `INSTALLING`: this thread may hold
+                    // an internal libc lock (e.g. `atfork_lock` or loader lock)
+                    // that `pthread_atfork` needs. Back off uncached (`DEAD`)
+                    // instead of deadlocking.
+                    return false;
+                }
+                continue;
             }
-            if STATE
-                .compare_exchange(UNINSTALLED, INSTALLING, Ordering::AcqRel, Ordering::Acquire)
+            if STATE_WORD
+                .compare_exchange(
+                    UNINSTALLED,
+                    pack(INSTALLING, my_pid),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                INSTALLER_PID.store(my_pid, Ordering::Release);
                 // Registration window: mark this thread re-entrant so a `malloc`
                 // performed inside `pthread_atfork` returns immediately instead
                 // of waiting on its own `INSTALLING` state. The guard also
@@ -319,8 +343,7 @@ mod fork_support {
                     // TLS disappeared during thread teardown between the check
                     // and the CAS: undo and let the caller run uncached.
                     None => {
-                        INSTALLER_PID.store(0, Ordering::Release);
-                        STATE.store(UNINSTALLED, Ordering::Release);
+                        STATE_WORD.store(UNINSTALLED, Ordering::Release);
                         return false;
                     }
                 };
@@ -329,14 +352,13 @@ mod fork_support {
                 // run before libc's atfork list is ready on some loaders, and a
                 // later allocator slow path should be able to retry.
                 let rc = unsafe { pthread_atfork(Some(prepare), Some(parent), Some(child)) };
-                INSTALLER_PID.store(0, Ordering::Release);
                 // The guard lives until this block ends, i.e. after the state
                 // store below: a re-entrant malloc must still see IN_INSTALL.
                 if rc == 0 {
-                    STATE.store(INSTALLED, Ordering::Release);
+                    STATE_WORD.store(INSTALLED, Ordering::Release);
                     return true;
                 }
-                STATE.store(UNINSTALLED, Ordering::Release);
+                STATE_WORD.store(UNINSTALLED, Ordering::Release);
                 return false;
             }
             // Lost the race to another installer; re-read the state and retry.
@@ -356,13 +378,13 @@ mod fork_support {
     /// the thread-local guard inside `install()` and returns immediately.
     #[inline]
     pub(crate) fn maybe_install() {
-        if STATE.load(Ordering::Relaxed) != INSTALLED {
+        if state_of(STATE_WORD.load(Ordering::Relaxed)) != INSTALLED {
             install();
         }
     }
 
     pub(super) fn installed() -> bool {
-        STATE.load(Ordering::Acquire) == INSTALLED
+        state_of(STATE_WORD.load(Ordering::Acquire)) == INSTALLED
     }
 
     // Process constructor: register before `main`, so a `fork()` racing with
@@ -375,6 +397,22 @@ mod fork_support {
         }
         init
     };
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn packed_state_carries_pid_atomically() {
+            let w = pack(INSTALLING, 0xC0FFEE);
+            assert_eq!(state_of(w), INSTALLING);
+            assert_eq!(pid_of(w), 0xC0FFEE);
+            assert_eq!(state_of(pack(INSTALLED, 0)), INSTALLED);
+            assert_eq!(state_of(pack(UNINSTALLED, 0)), UNINSTALLED);
+            // State bits never bleed into the PID field and vice versa.
+            assert_eq!(pid_of(pack(INSTALLED, 1234)), 1234);
+        }
+    }
 }
 
 #[cfg(not(all(target_os = "linux", not(miri))))]
@@ -454,6 +492,12 @@ pub(crate) fn route(size: usize, align: usize) -> Route {
         } else {
             Route::Big
         }
+    } else if !has_experiment() {
+        // `hardening` takes precedence over every experimental route even
+        // though the x-* features may also be enabled (notably in
+        // `--all-features` builds). Keep `route()` aligned with `raw_alloc`
+        // and `raw_dealloc`.
+        Route::Classical
     } else {
         #[cfg(feature = "x-freelist")]
         {
@@ -523,6 +567,31 @@ fn big_sys_layout(layout: Layout) -> Option<Layout> {
         size
     };
     Layout::from_size_align(bucket_size, align).ok()
+}
+
+/// Usable capacity reported by the C-ABI `malloc_usable_size` for a non-small
+/// allocation in the big path. Mirrors the bucketing in [`big_sys_layout`] and
+/// the kernel-page rounding applied by the direct-VM standalone/huge allocator.
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+pub(crate) fn big_usable_size(size: usize, align: usize) -> usize {
+    let size = size.max(1);
+    let layout = match Layout::from_size_align(size, align.max(1)) {
+        Ok(l) => l,
+        Err(_) => return size,
+    };
+    let sys_size = match big_sys_layout(layout) {
+        Some(l) => l.size(),
+        None => return size,
+    };
+    if os::uses_direct_vm() {
+        let page = os::page_size();
+        match sys_size.checked_add(page - 1) {
+            Some(v) => v & !(page - 1),
+            None => sys_size,
+        }
+    } else {
+        sys_size
+    }
 }
 
 /// Big-object path: backed by `os` (`LargeSegmentPool` / `mmap` / `mremap`, or
@@ -893,6 +962,7 @@ unsafe impl GlobalAlloc for Yimalloc {
         unsafe { raw_dealloc(ptr, layout) };
     }
 
+    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let norm_layout = if layout.size() == 0 {
             match Layout::from_size_align(1, layout.align()) {
@@ -902,12 +972,18 @@ unsafe impl GlobalAlloc for Yimalloc {
         } else {
             layout
         };
-        if class::class_for_layout(norm_layout.size(), norm_layout.align(), BIG_MAX).is_none() {
+        let class = class::class_for_layout(norm_layout.size(), norm_layout.align(), BIG_MAX);
+        let Some(c) = class else {
             // SAFETY: non-empty big layout routed directly to big zeroed path.
             return unsafe { big_alloc_zeroed(norm_layout) };
-        }
-        // SAFETY: delegate to our alloc with the same preconditions.
-        let p = unsafe { raw_alloc(norm_layout) };
+        };
+        let p = if !has_experiment() {
+            // SAFETY: `c` is the class for this layout.
+            unsafe { classical::alloc_small(norm_layout.size(), c) }
+        } else {
+            // SAFETY: experiments may own the small route.
+            unsafe { raw_alloc(norm_layout) }
+        };
         if p.is_null() {
             return p;
         }
@@ -916,6 +992,7 @@ unsafe impl GlobalAlloc for Yimalloc {
         p
     }
 
+    #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if ptr.is_null() {
             // SAFETY: null input; delegate to alloc with normalized size.
@@ -951,16 +1028,40 @@ unsafe impl GlobalAlloc for Yimalloc {
             Ok(l) => l,
             Err(_) => return core::ptr::null_mut(),
         };
-        // SAFETY: allocate new, copy prefix, free old.
-        let new_ptr = unsafe { self.alloc(new_layout) };
+        let new_ptr = if !has_experiment() {
+            match new_class {
+                // SAFETY: `c` is the class for the new layout.
+                Some(c) => unsafe { classical::alloc_small(new_size, c) },
+                // SAFETY: non-small new layout uses the big path.
+                None => unsafe { big_alloc(new_layout) },
+            }
+        } else {
+            // SAFETY: experiments may own the small route.
+            unsafe { raw_alloc(new_layout) }
+        };
         if new_ptr.is_null() {
             return core::ptr::null_mut();
         }
         let copy = layout.size().min(new_size);
         // SAFETY: both blocks have at least `copy` valid bytes and are distinct.
         unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy) };
-        // SAFETY: pointer came from this allocator with the original layout.
-        unsafe { self.dealloc(ptr, layout) };
+        let old_layout = Layout::from_size_align(old_norm, layout.align()).ok();
+        let Some(old_layout) = old_layout else {
+            // The original live block was necessarily valid with this norm.
+            debug_assert!(false, "realloc: normalized old layout unexpectedly invalid");
+            return new_ptr;
+        };
+        if !has_experiment() {
+            match old_class {
+                // SAFETY: pointer came from this allocator with the old class.
+                Some(c) => unsafe { classical::dealloc_small(ptr, old_norm, c) },
+                // SAFETY: pointer came from the big path with the old layout.
+                None => unsafe { big_dealloc(ptr, old_layout) },
+            }
+        } else {
+            // SAFETY: pointer came from this allocator with the original layout.
+            unsafe { raw_dealloc(ptr, old_layout) };
+        }
         new_ptr
     }
 }
@@ -1059,16 +1160,17 @@ mod tests {
 
     #[test]
     fn routing_table_representatives() {
-        assert_eq!(
-            route(16, 8) != Route::Classical,
-            cfg!(any(
-                feature = "x-freelist",
-                feature = "x-transfer",
-                feature = "x-slab",
-                feature = "x-arena",
-                feature = "x-bitmap"
-            ))
-        );
+        assert_eq!(route(16, 8) != Route::Classical, has_experiment());
+        assert_eq!(route(16, 8), {
+            #[cfg(feature = "hardening")]
+            {
+                Route::Classical
+            }
+            #[cfg(not(feature = "hardening"))]
+            {
+                route(16, 8)
+            }
+        });
         assert_eq!(route(64, 64), Route::Classical);
         assert_eq!(route(16385, 16), Route::Big);
         assert_eq!(route(16, 8192), Route::Classical);

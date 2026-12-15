@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{bench_line, fmt3, median_f64};
+use common::{alloc_name, bench_line, fmt3, median_f64};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::time::Instant;
@@ -160,19 +160,7 @@ fn run_pair(
 
 fn main() {
     let iters = iterations();
-    let route = if cfg!(feature = "x-freelist") {
-        "x-freelist"
-    } else if cfg!(feature = "x-transfer") {
-        "x-transfer"
-    } else if cfg!(feature = "x-slab") {
-        "x-slab"
-    } else if cfg!(feature = "x-arena") {
-        "x-arena"
-    } else if cfg!(feature = "x-bitmap") {
-        "x-bitmap"
-    } else {
-        "classical"
-    };
+    let route = alloc_name();
     let stats_on = cfg!(feature = "stats");
     println!("# suite=micro alloc={route} stats_enabled={stats_on} iters={iters} rounds={ROUNDS}");
     println!(

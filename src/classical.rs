@@ -4,19 +4,23 @@
 //! Linux `mmap` / `madvise` / `mremap` segment pools on `x86_64` and `aarch64`,
 //! falling back to `std::alloc::System` elsewhere or under `system-backing`).
 //!
-//! * **Pages.** 64 KiB, 64 KiB-aligned. Bytes `0..16` at the page base hold an
-//!   immutable header (`PageHdr`) written before publication; bytes `16..` hold
-//!   central-only mutable metadata (`PageMeta`) protected by `CENTRAL[c]` (no
-//!   `&mut` to the immutable header ever exists). Blocks start at
-//!   `data_off = align_up(size_of::<PageFull>(), class_align(c))` and are
-//!   `class_size(c)` apart, so every block is aligned to the class's natural
-//!   alignment on both 32-bit and 64-bit targets.
+//! * **Pages.** 64 KiB, 64 KiB-aligned. Under direct VM (`os::uses_direct_vm()`)
+//!   metadata is out-of-line in slice 0 of each 2 MiB segment: `[PageFull; 32]`
+//!   holds the immutable `PageHdr` (magic/class/data_off/stride) and mutable
+//!   `PageMeta` (plus `alloc_bits` under `hardening`), selected by
+//!   `page_full_addr(base)`. User 64 KiB slices therefore start their payload at
+//!   offset 0 (`page_data_off(c) == 0`) with no header at the page base. On the
+//!   `System`/fallback path the page base itself holds `PageHdr` plus
+//!   `PageMeta`. Blocks are placed at `data_off = align_up(size_of::<PageFull>(),
+//!   class_align(c))` on the fallback path or at `base + i * class_size(c)` on
+//!   direct VM, so every block is aligned to the class's natural alignment on
+//!   both 32-bit and 64-bit targets.
 //! * **Thread cache.** Two-list per-class LIFO cache (`head` up to `batch(c)`,
 //!   plus a small retained `spare` list for O(1) batch transfer/flush), plus
-//!   an 8-slot large-block reuse cache (`<= 1 MiB`, disabled under
-//!   `hardening`). Each bin starts disarmed and is lazily armed on slow paths,
-//!   bounding total per-thread retention by `TCACHE_BIN_BUDGET` (`armed_bytes`)
-//!   with zero overhead on the hot `alloc_small`/`dealloc_small` fast paths.
+//!   an 8-slot large-block reuse cache (`<= 1 MiB`, disabled under `hardening`).
+//!   Each bin starts disarmed and is lazily armed on slow paths, bounding total
+//!   per-thread retention by `TCACHE_BIN_BUDGET` (`armed_bytes`) with zero
+//!   overhead on the hot `alloc_small`/`dealloc_small` fast paths.
 //!   `purge()` drains central structures and transfer rings but cannot reach
 //!   live per-thread caches.
 //!   The alloc/free hit paths touch only thread-local memory: no atomics, no
@@ -29,6 +33,9 @@
 //! * **Thread exit.** A TLS exit guard drains the thread cache and large-block
 //!   cache when the thread exits; if TLS teardown is already past guard
 //!   registration, the thread falls back to uncached mode (`DEAD`).
+//! * **Fork hardening.** `atfork_child` resets transfer rings and re-keys every
+//!   `CENTRAL` chain/loose/avail free list and the surviving thread's tcache
+//!   for a fresh per-child XOR cookie.
 
 use crate::class::{class_align, class_size};
 use crate::os;
@@ -159,6 +166,7 @@ const _: () = assert!(core::mem::size_of::<PageHdr>() == 16);
 const _: () = assert!(core::mem::offset_of!(PageFull, meta) == 16);
 
 const META_SLOT_SHIFT: u32 = if cfg!(feature = "hardening") { 10 } else { 6 };
+#[allow(dead_code)]
 const META_SLOT_BYTES: usize = 1 << META_SLOT_SHIFT;
 const _: () = assert!(core::mem::size_of::<PageFull>() <= META_SLOT_BYTES);
 const _: () = assert!(SLICES_PER_SEG * META_SLOT_BYTES <= PAGE_SIZE);
@@ -507,16 +515,22 @@ unsafe fn reseed_hardening_cookie_after_fork() {
             unsafe { rekey_next_list(pm.free_list, old, new) };
             page = pm.next_avail;
         }
+        if central.empty_page != 0 {
+            // SAFETY: retained empty page; its free list is normally empty, but
+            // re-keying defensively keeps the invariant total.
+            let pm = unsafe { &*meta_ptr(central.empty_page) };
+            unsafe { rekey_next_list(pm.free_list, old, new) };
+        }
     }
     HARDENING_COOKIE.store(new, Release);
     let _ = TC.try_with(|cell| {
         // SAFETY: single-threaded fork child; rekey calling thread's own Tcache.
+        // Re-key every list defensively regardless of state: DEAD threads can
+        // retain a partially drained bin and FRESH is empty but harmless.
         let tc = unsafe { &mut *cell.get() };
-        if tc.state != FRESH {
-            for c in 0..SMALL_CLASSES {
-                unsafe { rekey_next_list(tc.bins[c].head, old, new) };
-                unsafe { rekey_next_list(tc.spares[c], old, new) };
-            }
+        for c in 0..SMALL_CLASSES {
+            unsafe { rekey_next_list(tc.bins[c].head, old, new) };
+            unsafe { rekey_next_list(tc.spares[c], old, new) };
         }
     });
 }
@@ -674,11 +688,28 @@ fn new_page(c: usize) -> Option<usize> {
 }
 
 unsafe fn reset_page_empty(base: usize) {
-    let hdr = unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) };
+    let full = page_full_addr(base);
+    let hdr = unsafe { core::ptr::read(full as *const PageHdr) };
     let p = unsafe { &mut *meta_ptr(base) };
     p.in_use = 0;
     p.bump = base + hdr.data_off as usize;
     p.free_list = 0;
+    #[cfg(feature = "hardening")]
+    {
+        let bits = unsafe {
+            &*((full + core::mem::offset_of!(PageFull, alloc_bits))
+                as *const [core::sync::atomic::AtomicU64; 64])
+        };
+        debug_assert!(
+            bits.iter()
+                .all(|w| w.load(core::sync::atomic::Ordering::Relaxed) == 0),
+            "classical hardening: recycled empty page retains alloc_bits"
+        );
+        for w in bits {
+            w.store(0, core::sync::atomic::Ordering::Release);
+        }
+        let _ = bits;
+    }
 }
 
 /// Return a list of blocks (word-0 linked, 0-terminated) to their owning pages.
@@ -902,19 +933,21 @@ fn transfer_pop_shard(shard: &TransferShard) -> Option<usize> {
         let slot = unsafe { shard.slots.get_unchecked(ring_slot_idx(pos)) };
         let seq = slot.seq.load(Acquire);
         let dif = (seq as isize).wrapping_sub((pos.wrapping_add(1)) as isize);
-        if dif == 0 {
-            if shard
-                .head
-                .0
-                .compare_exchange(pos, pos.wrapping_add(1), Relaxed, Relaxed)
-                .is_ok()
-            {
-                let h = slot.val.load(Relaxed);
-                slot.seq.store(pos.wrapping_add(TRANSFER_RING_CAP), Release);
-                return Some(h);
+        match dif.cmp(&0) {
+            core::cmp::Ordering::Equal => {
+                if shard
+                    .head
+                    .0
+                    .compare_exchange(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                    .is_ok()
+                {
+                    let h = slot.val.load(Relaxed);
+                    slot.seq.store(pos.wrapping_add(TRANSFER_RING_CAP), Release);
+                    return Some(h);
+                }
             }
-        } else if dif < 0 {
-            return None; // shard empty
+            core::cmp::Ordering::Less => return None, // shard empty
+            core::cmp::Ordering::Greater => {}
         }
         spins += 1;
         if spins >= 16 {
@@ -956,19 +989,21 @@ fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
             let slot = unsafe { shard.slots.get_unchecked(ring_slot_idx(pos)) };
             let seq = slot.seq.load(Acquire);
             let dif = (seq as isize).wrapping_sub(pos as isize);
-            if dif == 0 {
-                if shard
-                    .tail
-                    .0
-                    .compare_exchange(pos, pos.wrapping_add(1), Relaxed, Relaxed)
-                    .is_ok()
-                {
-                    slot.val.store(chain, Relaxed);
-                    slot.seq.store(pos.wrapping_add(1), Release);
-                    return true;
+            match dif.cmp(&0) {
+                core::cmp::Ordering::Equal => {
+                    if shard
+                        .tail
+                        .0
+                        .compare_exchange(pos, pos.wrapping_add(1), Relaxed, Relaxed)
+                        .is_ok()
+                    {
+                        slot.val.store(chain, Relaxed);
+                        slot.seq.store(pos.wrapping_add(1), Release);
+                        return true;
+                    }
                 }
-            } else if dif < 0 {
-                break; // shard physically full
+                core::cmp::Ordering::Less => break, // shard physically full
+                core::cmp::Ordering::Greater => {}
             }
             spins += 1;
             if spins >= 16 {
@@ -1335,7 +1370,7 @@ pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool 
     large_cache_evict_and_push(t, ptr, size, align)
 }
 
-#[cfg(any(debug_assertions, feature = "hardening"))]
+#[cfg(any(debug_assertions, feature = "hardening", feature = "c-abi"))]
 const fn build_stride_recips() -> [u64; SMALL_CLASSES] {
     let mut out = [0u64; SMALL_CLASSES];
     let mut c = 0;
@@ -1348,10 +1383,10 @@ const fn build_stride_recips() -> [u64; SMALL_CLASSES] {
     out
 }
 
-#[cfg(any(debug_assertions, feature = "hardening"))]
+#[cfg(any(debug_assertions, feature = "hardening", feature = "c-abi"))]
 static STRIDE_RECIP: [u64; SMALL_CLASSES] = build_stride_recips();
 
-#[cfg(any(debug_assertions, feature = "hardening"))]
+#[cfg(any(debug_assertions, feature = "hardening", feature = "c-abi"))]
 #[inline(always)]
 fn stride_div(c: usize, off: usize) -> usize {
     debug_assert!(c < SMALL_CLASSES && off < PAGE_SIZE);
@@ -1378,25 +1413,46 @@ unsafe fn hardening_alloc_bit(
 }
 
 #[cfg(feature = "hardening")]
+#[cold]
+#[inline(never)]
+fn poison_corruption_panic() -> ! {
+    panic!("yimalloc hardening: write-after-free (poison corruption)");
+}
+
+/// Verify the `0xDF` payload poison without a per-word branch: accumulate all
+/// mismatches into one word so LLVM can software-pipeline/vectorise the scan,
+/// then take the cold panic path only on a mismatch.
+#[cfg(feature = "hardening")]
 #[inline(always)]
 unsafe fn check_uaf_poison(addr: usize, bsize: usize) {
     const POISON_WORD: u64 = 0xDFDF_DFDF_DFDF_DFDF;
+    let mut diff = 0u64;
     let mut off = 16usize;
-    while off + 8 <= bsize {
-        let w = unsafe { *((addr + off) as *const u64) };
-        assert_eq!(
-            w, POISON_WORD,
-            "yimalloc hardening: write-after-free (poison corruption)"
-        );
-        off += 8;
+    // Every small class size is a multiple of 16, so the word loop covers the
+    // whole payload (>= 32 bytes) for classes above 16. Keep the byte tail for
+    // defensive completeness if a future class has a non-word tail.
+    let words = (bsize.saturating_sub(off)) / 8;
+    let ptr = (addr + off) as *const u64;
+    let slice = unsafe { core::slice::from_raw_parts(ptr, words) };
+    let mut i = 0usize;
+    while i + 4 <= slice.len() {
+        diff |= (slice[i] ^ POISON_WORD)
+            | (slice[i + 1] ^ POISON_WORD)
+            | (slice[i + 2] ^ POISON_WORD)
+            | (slice[i + 3] ^ POISON_WORD);
+        i += 4;
     }
+    while i < slice.len() {
+        diff |= slice[i] ^ POISON_WORD;
+        i += 1;
+    }
+    off += words * 8;
     while off < bsize {
-        let b = unsafe { *((addr + off) as *const u8) };
-        assert_eq!(
-            b, 0xDF,
-            "yimalloc hardening: write-after-free (poison corruption)"
-        );
+        diff |= u64::from(unsafe { *((addr + off) as *const u8) }) ^ 0xDF;
         off += 1;
+    }
+    if diff != 0 {
+        poison_corruption_panic();
     }
 }
 
@@ -1986,12 +2042,29 @@ pub(crate) unsafe fn cabi_small_info(ptr: *mut u8) -> Option<(usize, usize, usiz
     let base = addr & !(PAGE_SIZE - 1);
     // SAFETY: `PageHdr` is immutable for the page lifetime.
     let hdr = unsafe { core::ptr::read(page_full_addr(base) as *const PageHdr) };
-    if hdr.magic == MAGIC && usize::from(hdr.class) < SMALL_CLASSES {
-        let c = usize::from(hdr.class);
-        Some((hdr.stride as usize, class_align(c), c))
-    } else {
-        None
+    if hdr.magic != MAGIC {
+        return None;
     }
+    let c = usize::from(hdr.class);
+    if c >= SMALL_CLASSES {
+        return None;
+    }
+    let stride = hdr.stride as usize;
+    let data_off = hdr.data_off as usize;
+    if stride != class_size(c) || data_off != page_data_off(c) {
+        return None;
+    }
+    // Validate that `ptr` is the exact start of a block, not an interior
+    // pointer. `STRIDE_RECIP` makes this a multiply+shift, cheap even on the
+    // C-ABI free/realloc hot paths.
+    if addr < base + data_off {
+        return None;
+    }
+    let rel = addr - base - data_off;
+    if stride_div(c, rel) * stride != rel {
+        return None;
+    }
+    Some((stride, class_align(c), c))
 }
 
 // ------------------------------------------------- layout-based entry points
@@ -2353,9 +2426,9 @@ mod tests {
 
     #[test]
     fn caps_and_batches_are_consistent() {
-        for c in 0..SMALL_CLASSES {
-            assert!(CAPS[c] >= 4 && CAPS[c] <= 128);
-            assert!(batch(c) >= 2 && batch(c) < CAPS[c] as usize);
+        for (c, &cap) in CAPS.iter().enumerate() {
+            assert!((4..=128).contains(&cap));
+            assert!(batch(c) >= 2 && batch(c) < cap as usize);
         }
     }
 
@@ -2661,8 +2734,8 @@ mod tests {
         // Clear any pages retained by earlier tests so the byte accounting of
         // the next call is exactly one page.
         let _ = super::purge_central();
-        for c in 0..SMALL_CLASSES {
-            let central = lock(&CENTRAL[c].0);
+        for (c, slot) in CENTRAL.iter().enumerate() {
+            let central = lock(&slot.0);
             assert_eq!(
                 central.empty_page, 0,
                 "purge left an empty page in class {c}"
@@ -2703,8 +2776,8 @@ mod tests {
             0,
             "emptied page not cleared"
         );
-        for c in 0..SMALL_CLASSES {
-            assert_eq!(lock(&CENTRAL[c].0).empty_page, 0, "class {c} not purged");
+        for (c, slot) in CENTRAL.iter().enumerate() {
+            assert_eq!(lock(&slot.0).empty_page, 0, "class {c} not purged");
         }
         // Idempotent: nothing left to release.
         assert_eq!(super::purge_central(), 0);
@@ -2795,7 +2868,7 @@ mod tests {
     }
 
     /// A2 regression: `purge()` must release the global large-bin cache
-    /// (`LARGE_BINS_GLOBAL`), not just the segment pools. Freed 64 KiB blocks
+    /// (`LARGE_BINS_ARR`), not just the segment pools. Freed 64 KiB blocks
     /// overflow this thread's 8-slot large cache (8 blocks retained there by
     /// design) and land in the global bins; without the `purge_large_bins`
     /// stage they would stay resident forever. Direct-VM only.
@@ -2824,7 +2897,7 @@ mod tests {
             // SAFETY: paired with `benchmark_alloc(BLOCK, 16)` above.
             unsafe { crate::benchmark_dealloc(p, BLOCK, 16) };
         }
-        // The evicted blocks sit in `LARGE_BINS_GLOBAL`; one purge must get
+        // The evicted blocks sit in `LARGE_BINS_ARR`; one purge must get
         // them back to the OS (bin release + same-call warm-pool advice).
         let first = crate::purge();
         assert!(
@@ -2911,7 +2984,8 @@ mod tests {
         let mut live: Vec<(*mut u8, Layout, u64)> = Vec::new();
         let mut addresses: HashSet<usize> = HashSet::new();
         let mut tag = 1u64;
-        for _ in 0..20_000 {
+        let ops = if cfg!(miri) { 2_000 } else { 20_000 };
+        for _ in 0..ops {
             if rng.below(100) < 55 || live.is_empty() {
                 let idx = rng.below(SMALL_CLASSES);
                 let size = class_size(idx);
@@ -3103,23 +3177,23 @@ mod tests {
         let base = buf.0.as_mut_ptr() as usize;
         let old_cookie = 0x1234_5678_9ABC_DEF1usize;
         let new_cookie = 0xFEDC_BA98_7654_3211usize;
-        for i in 0..nodes.len() {
-            nodes[i] = base + i * 32;
+        for (i, slot) in nodes.iter_mut().enumerate() {
+            *slot = base + i * 32;
         }
         unsafe {
-            for i in 0..nodes.len() {
+            for (i, &node) in nodes.iter().enumerate() {
                 let next = if i + 1 < nodes.len() { nodes[i + 1] } else { 0 };
                 let stored = if next == 0 {
                     0
                 } else {
-                    next ^ mix_mask_with(nodes[i], 0, old_cookie)
+                    next ^ mix_mask_with(node, 0, old_cookie)
                 };
-                *(nodes[i] as *mut usize) = stored;
+                *(node as *mut usize) = stored;
             }
             rekey_next_list(nodes[0], old_cookie, new_cookie);
             let mut cur = nodes[0];
-            for i in 0..nodes.len() {
-                assert_eq!(cur, nodes[i]);
+            for &node in &nodes {
+                assert_eq!(cur, node);
                 let raw = *(cur as *const usize);
                 cur = if raw == 0 {
                     0

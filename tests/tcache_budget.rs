@@ -38,7 +38,8 @@ fn per_thread_cached_bytes_respects_budget() {
         println!("SKIP: experimental backend owns the allocator; cached_bytes_current_thread() tracks the classical Tcache only");
         return;
     }
-    let threads = 12;
+    let threads = if cfg!(miri) { 2 } else { 12 };
+    let iterations = if cfg!(miri) { 300 } else { 50_000 };
     let high_water: Arc<Vec<AtomicUsize>> =
         Arc::new((0..threads).map(|_| AtomicUsize::new(0)).collect());
     let mut handles = Vec::new();
@@ -55,7 +56,7 @@ fn per_thread_cached_bytes_respects_budget() {
                 hw_ref.fetch_max(v, Ordering::Relaxed);
             };
 
-            for i in 0..50_000usize {
+            for i in 0..iterations {
                 let size = 16 + (xorshift64(&mut rng) as usize % (8192 - 16 + 1));
                 // SAFETY: internal instance; freed below.
                 let p = yimalloc::benchmark_alloc(size, 16);
@@ -79,7 +80,8 @@ fn per_thread_cached_bytes_respects_budget() {
             sample(yimalloc::cached_bytes_current_thread());
 
             // 200 large-object churn rounds: exercises large-slot eviction.
-            for _ in 0..200 {
+            let large_rounds = if cfg!(miri) { 12 } else { 200 };
+            for _ in 0..large_rounds {
                 // SAFETY: internal instance; freed immediately.
                 let p = yimalloc::benchmark_alloc(64 * 1024, 16);
                 assert!(!p.is_null(), "64 KiB alloc failed");

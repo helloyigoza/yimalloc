@@ -166,6 +166,9 @@ fn shard_rehash(shard: &mut MapShard, new_cap: usize) -> bool {
 }
 
 fn map_insert(ptr: usize, size: usize, align: usize) -> bool {
+    // Taking a `LARGE_MAP` shard lock requires the pthread_atfork handlers to
+    // exist (static `.a` links can drop the constructor object).
+    crate::fork_support::maybe_install();
     let mut shard = lock(&LARGE_MAP[shard_of(ptr)].0);
     if shard.cap == 0 {
         if !shard_rehash(&mut shard, 64) {
@@ -213,6 +216,7 @@ fn map_insert(ptr: usize, size: usize, align: usize) -> bool {
 }
 
 fn map_remove(ptr: usize) -> Option<(usize, usize)> {
+    crate::fork_support::maybe_install();
     let mut shard = lock(&LARGE_MAP[shard_of(ptr)].0);
     if shard.cap == 0 || shard.len == 0 {
         return None;
@@ -249,6 +253,7 @@ fn map_remove(ptr: usize) -> Option<(usize, usize)> {
 }
 
 fn map_get(ptr: usize) -> Option<(usize, usize)> {
+    crate::fork_support::maybe_install();
     let shard = lock(&LARGE_MAP[shard_of(ptr)].0);
     if shard.cap == 0 || shard.len == 0 {
         return None;
@@ -268,6 +273,7 @@ fn map_get(ptr: usize) -> Option<(usize, usize)> {
 }
 
 fn map_update(ptr: usize, size: usize, align: usize) -> bool {
+    crate::fork_support::maybe_install();
     let shard = lock(&LARGE_MAP[shard_of(ptr)].0);
     if shard.cap == 0 || shard.len == 0 {
         return false;
@@ -369,6 +375,14 @@ pub unsafe fn yi_c_malloc_aligned(size: usize, align: usize) -> *mut u8 {
 /// `size` bytes until passed to [`yi_c_free`] or [`yi_c_realloc`].
 #[inline(always)]
 pub unsafe fn yi_c_malloc(size: usize) -> *mut u8 {
+    let norm = size.max(1);
+    // Fixed 16-byte alignment: bypass Layout validation / align rounding on
+    // the common C malloc path.
+    if fast_small_tracked() && norm <= BIG_MAX {
+        let c = class::class_index(norm);
+        let stride = class::class_size(c);
+        return unsafe { classical::alloc_small(stride, c) };
+    }
     unsafe { yi_c_malloc_aligned(size, 16) }
 }
 
@@ -487,7 +501,7 @@ pub unsafe fn yi_c_malloc_usable_size(ptr: *mut u8) -> usize {
         if let Some(c) = class::class_for_layout(size, align, BIG_MAX) {
             return class::class_size(c);
         }
-        return size;
+        return crate::big_usable_size(size, align);
     }
     0
 }

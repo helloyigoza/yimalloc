@@ -287,3 +287,70 @@ fn process_sanity() {
 // interposition of `mmap`. Neither is available to a pure-Rust integration
 // test without new dependencies or `libc`, so the current `RLIMIT_AS` child
 // test above covers only the "kernel says no" variant.
+
+fn oom_purge_child() -> i32 {
+    const E_SKIP: i32 = 70;
+    const E_PREFILL_FAILED: i32 = 81;
+    const E_RECOVERED_ALLOC_FAILED: i32 = 83;
+
+    if !cap_address_space(32 << 20) {
+        return E_SKIP;
+    }
+    let inst = yimalloc::Yimalloc::new();
+    // Fill LARGE_BINS_ARR across three per-bin buckets (8 MiB each, 24 MiB
+    // total). Freeing puts the blocks into the global bins rather than
+    // unmapping their pool segments, so this virtual address space remains
+    // pinned until OOM recovery drains the bins.
+    let mut live: Vec<(*mut u8, Layout)> = Vec::new();
+    for &(size, count) in &[(64usize << 10, 128usize), (128 << 10, 64), (256 << 10, 32)] {
+        let layout = Layout::from_size_align(size, 16).unwrap();
+        for _ in 0..count {
+            let p = unsafe { inst.alloc(layout) };
+            if p.is_null() {
+                return E_PREFILL_FAILED;
+            }
+            live.push((p, layout));
+        }
+    }
+    for (p, layout) in live {
+        unsafe { inst.dealloc(p, layout) };
+    }
+
+    // A 16 MiB standalone request cannot fit while the 24 MiB is pinned in
+    // LARGE_BINS_ARR; purge_cached_va_on_oom must drain the bins and retry.
+    let big_layout = Layout::from_size_align(16 << 20, 16).unwrap();
+    let p = unsafe { inst.alloc(big_layout) };
+    if p.is_null() {
+        return E_RECOVERED_ALLOC_FAILED;
+    }
+    unsafe {
+        core::ptr::write_bytes(p, 0x5A, 4096);
+        inst.dealloc(p, big_layout);
+    }
+    0
+}
+
+#[test]
+fn oom_recovery_drains_large_bins_and_completes_large_allocation() {
+    if cfg!(feature = "hardening") {
+        eprintln!("skipped: hardening routes large allocations to standalone mmap/munmap");
+        return;
+    }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let code = oom_purge_child();
+        unsafe { _exit(code) };
+    }
+    assert!(pid > 0, "fork() failed");
+    let mut status = 0i32;
+    assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status & 0x7F, 0, "child died by signal {}", status & 0x7F);
+    let code = (status >> 8) & 0xFF;
+    match code {
+        0 => {}
+        70 => eprintln!("SKIP: could not lower RLIMIT_AS in the child"),
+        81 => panic!("prefill allocation failed before OOM phase"),
+        83 => panic!("16 MiB allocation failed even after LARGE_BINS_ARR purge"),
+        other => panic!("child exited with unexpected code {other}"),
+    }
+}

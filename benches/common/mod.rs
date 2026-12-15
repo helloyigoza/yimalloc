@@ -242,15 +242,24 @@ pub unsafe fn sys_dealloc(p: *mut u8, size: usize, align: usize) {
 /// Active yimalloc route under the features this bench binary was compiled with.
 /// Precedence matches the crate contract: freelist > transfer > slab > arena > bitmap.
 pub fn alloc_name() -> &'static str {
-    #[cfg(feature = "x-freelist")]
+    #[cfg(feature = "hardening")]
+    {
+        "classical"
+    }
+    #[cfg(all(not(feature = "hardening"), feature = "x-freelist"))]
     {
         "x-freelist"
     }
-    #[cfg(all(not(feature = "x-freelist"), feature = "x-transfer"))]
+    #[cfg(all(
+        not(feature = "hardening"),
+        not(feature = "x-freelist"),
+        feature = "x-transfer"
+    ))]
     {
         "x-transfer"
     }
     #[cfg(all(
+        not(feature = "hardening"),
         not(feature = "x-freelist"),
         not(feature = "x-transfer"),
         feature = "x-slab"
@@ -259,6 +268,7 @@ pub fn alloc_name() -> &'static str {
         "x-slab"
     }
     #[cfg(all(
+        not(feature = "hardening"),
         not(feature = "x-freelist"),
         not(feature = "x-transfer"),
         not(feature = "x-slab"),
@@ -268,6 +278,7 @@ pub fn alloc_name() -> &'static str {
         "x-arena"
     }
     #[cfg(all(
+        not(feature = "hardening"),
         not(feature = "x-freelist"),
         not(feature = "x-transfer"),
         not(feature = "x-slab"),
@@ -278,6 +289,7 @@ pub fn alloc_name() -> &'static str {
         "x-bitmap"
     }
     #[cfg(all(
+        not(feature = "hardening"),
         not(feature = "x-freelist"),
         not(feature = "x-transfer"),
         not(feature = "x-slab"),

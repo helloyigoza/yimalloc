@@ -17,9 +17,12 @@ use std::thread_local;
 const PAGE_SIZE: usize = 64 * 1024;
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 const SHARD_COUNT: usize = 64;
-const MAX_CLASSES: usize = 96;
+const MAX_CLASSES: usize = crate::class::NUM_CLASSES;
 const MAX_PAGES: usize = 4096;
 const MAGIC: u64 = 0x5946_5245_454C_4953; // "YFREELIS"
+
+static REGISTRY: crate::experimental::registry::PageRegistry =
+    crate::experimental::registry::PageRegistry::new();
 
 #[repr(C)]
 struct PageHdr {
@@ -165,17 +168,15 @@ pub(crate) unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     }
     let addr = ptr as usize;
     let base = addr & !PAGE_MASK;
-    // Read only the 8-byte magic via raw pointer before forming `&PageHdr`,
-    // avoiding cross-type aliasing if `base` is a classical page.
-    // SAFETY: `base` is a live 64 KiB page (either freelist or classical) whose
-    // first 8 bytes are initialised and immutable.
-    let magic = unsafe { core::ptr::read(base as *const u64) };
-    if magic != MAGIC {
+    // Never inspect the candidate page before confirming this module owns it:
+    // classical direct-VM pages have user data at their base (no header), and
+    // reading it could race with another thread or be mistaken for MAGIC.
+    if !REGISTRY.contains(base) {
         // SAFETY: `ptr`/`layout` satisfy classical's dealloc contract.
         unsafe { crate::classical::dealloc(ptr, layout) };
         return;
     }
-    // SAFETY: magic matched, so `base` holds an immutable `PageHdr`.
+    // SAFETY: base was registered only by `new_page` after the header write.
     let hdr = unsafe { &*(base as *const PageHdr) };
     let idx = usize::from(hdr.class);
     if idx >= MAX_CLASSES {
@@ -272,6 +273,12 @@ fn new_page(idx: usize, shard: usize) -> Option<*mut u8> {
         .checked_div(stride)
         .unwrap_or(0);
     if blocks == 0 {
+        // SAFETY: fresh unused System allocation.
+        unsafe { System.dealloc(base_ptr, layout) };
+        PAGES_RESERVED.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    if !REGISTRY.register(base) {
         // SAFETY: fresh unused System allocation.
         unsafe { System.dealloc(base_ptr, layout) };
         PAGES_RESERVED.fetch_sub(1, Ordering::Relaxed);
@@ -430,6 +437,61 @@ mod tests {
         let after = crate::heap_stats();
         assert_eq!(after.live_bytes, before.live_bytes, "live_bytes leaked");
         assert_eq!(after.live_allocations, before.live_allocations);
+    }
+
+    /// A classical direct-VM page has user payload at its base, not a header.
+    /// Writing this module's MAGIC into the first block must not make dealloc
+    /// of a neighbouring block treat the page as a freelist page (no data race,
+    /// no corruption).
+    #[test]
+    fn classical_page_with_fake_magic_is_forwarded_safely() {
+        let _g = crate::stats::TEST_STATS_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The bug is specific to the direct-VM out-of-line metadata layout
+        // where slice 0 (not the user page base) holds PageFull. Under
+        // `system-backing` the page base is the real header and user blocks
+        // start after it, so the fake-magic condition cannot occur.
+        if !crate::os::uses_direct_vm() {
+            return;
+        }
+        // align > 16 forces the classical route even with an x-* feature on.
+        // Allocate enough 16 KiB blocks to own a fresh page completely, then
+        // find the block at offset 0 (the direct-VM payload base) and a
+        // neighbour in the same page.
+        let mut all = Vec::new();
+        for _ in 0..32 {
+            let p = crate::benchmark_alloc(16384, 16384);
+            assert!(!p.is_null());
+            all.push(p);
+        }
+        let base_block = all
+            .iter()
+            .copied()
+            .find(|p| (*p as usize) & PAGE_MASK == 0)
+            .expect("no block at classical page base");
+        let base_addr = base_block as usize;
+        let neighbour = all
+            .iter()
+            .copied()
+            .find(|p| {
+                let a = *p as usize;
+                a != base_addr && (a & !PAGE_MASK) == base_addr
+            })
+            .expect("no neighbour in the same classical page");
+        let base_i = all.iter().position(|&p| p == base_block).unwrap();
+        let neigh_i = all.iter().position(|&p| p == neighbour).unwrap();
+        // Overwrite the page base with this module's magic as user payload.
+        unsafe { (base_block as *mut u64).write(MAGIC) };
+        // Freeing the neighbour must forward to classical without reading the
+        // fake magic at the page base.
+        unsafe { crate::benchmark_dealloc(neighbour, 16384, 16384) };
+        assert_eq!(unsafe { (base_block as *const u64).read() }, MAGIC);
+        all.remove(neigh_i.max(base_i));
+        all.remove(neigh_i.min(base_i));
+        for p in all {
+            unsafe { crate::benchmark_dealloc(p, 16384, 16384) };
+        }
     }
 
     /// A chain parked on a FAR shard (9 hops away, outside the old 8-peer

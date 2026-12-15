@@ -29,6 +29,11 @@ fn size_align_grid_writable_and_aligned() {
     let _guard = locked();
     yimalloc::with_allocator(|| {
         for &size in &SIZES {
+            // Miri interprets every byte of the pattern loop; keep the grid
+            // broad over small/medium sizes and skip multi-hundred-KiB writes.
+            if cfg!(miri) && size > 4096 {
+                continue;
+            }
             for &align in &ALIGNS {
                 // SAFETY: internal instance; matching dealloc at end of iteration.
                 let p = yimalloc::benchmark_alloc(size, align);

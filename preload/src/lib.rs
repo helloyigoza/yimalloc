@@ -1,5 +1,12 @@
 //! `LD_PRELOAD` / static-link C library exporting standard C allocator symbols
 //! backed by `yimalloc`.
+//!
+//! The C++17 throwing aligned `operator new` overloads cannot raise a C++
+//! `std::bad_alloc` across the Rust `extern "C"` boundary without depending on
+//! libstdc++'s C++ runtime; on OOM (or an invalid alignment) they set `errno`
+//! and abort, matching the rest of this preload shim's documented OOM policy.
+//! `std::nothrow` variants return null instead. Unaligned `operator new` is
+//! intentionally left to libstdc++ (see the export-surface notes below).
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -18,8 +25,9 @@ mod os_hooks {
         fn __errno_location() -> *mut c_int;
     }
 
-    /// 2 = installed. Cached locally so the hot `malloc`/`free` path pays one
-    /// relaxed load and a well-predicted branch, not a cross-crate call.
+    /// 2 = installed. Cached for the cold maintenance path (`malloc_trim` and
+    /// the constructor); ordinary allocation hot paths rely on yimalloc's
+    /// allocation slow paths and map-lock entry points to install handlers.
     static ATFORK_STATE: AtomicU8 = AtomicU8::new(0);
 
     #[cold]
@@ -91,7 +99,6 @@ mod os_hooks {
 
 #[no_mangle]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_malloc(size) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -99,24 +106,22 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
     p.cast::<c_void>()
 }
 
-// `free` can take `LARGE_MAP` / `LARGE_POOL` locks, so it must never run before
-// the `pthread_atfork` handlers exist. In static `.a` links the constructor's
-// object file may be dropped by the linker, hence the explicit ensure here.
+// `free` can take `LARGE_MAP` / `LARGE_POOL` locks. The yimalloc slow paths
+// that acquire them (`try_arm`, `big_alloc`, and `cabi` map operations) install
+// the `pthread_atfork` handlers before locking; the preload constructor covers
+// processes that never enter a slow path before calling `fork()`.
 #[no_mangle]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cfree(ptr: *mut c_void) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_calloc(nmemb, size) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -126,7 +131,6 @@ pub unsafe extern "C" fn calloc(nmemb: usize, size: usize) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_realloc(ptr.cast::<u8>(), new_size) };
     if p.is_null() && new_size != 0 {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -136,7 +140,6 @@ pub unsafe extern "C" fn realloc(ptr: *mut c_void, new_size: usize) -> *mut c_vo
 
 #[no_mangle]
 pub unsafe extern "C" fn reallocarray(ptr: *mut c_void, nmemb: usize, size: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_reallocarray(ptr.cast::<u8>(), nmemb, size) };
     if p.is_null() && nmemb != 0 && size != 0 {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -150,13 +153,11 @@ pub unsafe extern "C" fn posix_memalign(
     alignment: usize,
     size: usize,
 ) -> c_int {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_posix_memalign(memptr.cast::<*mut u8>(), alignment, size) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
     if !alignment.is_power_of_two() {
         unsafe { os_hooks::set_errno(EINVAL) };
         return core::ptr::null_mut();
@@ -182,7 +183,6 @@ pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void 
         unsafe { os_hooks::set_errno(EINVAL) };
         return core::ptr::null_mut();
     }
-    os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_malloc_aligned(size, rounded) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -192,7 +192,6 @@ pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void 
 
 #[no_mangle]
 pub unsafe extern "C" fn valloc(size: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_valloc(size) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -202,7 +201,6 @@ pub unsafe extern "C" fn valloc(size: usize) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
     let p = unsafe { cabi::yi_c_pvalloc(size) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -212,7 +210,6 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_malloc_usable_size(ptr.cast::<u8>()) }
 }
 
@@ -227,7 +224,6 @@ pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
 /// C23 `free_sized(ptr, size)`.
 #[no_mangle]
 pub unsafe extern "C" fn free_sized(ptr: *mut c_void, _size: usize) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
@@ -238,42 +234,48 @@ pub unsafe extern "C" fn free_aligned_sized(ptr: *mut c_void, alignment: usize, 
         return;
     }
     debug_assert!(alignment.is_power_of_two());
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 /// C++ `operator delete(void*)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdlPv(ptr: *mut c_void) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 /// C++ `operator delete[](void*)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdaPv(ptr: *mut c_void) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 /// C++14 sized `operator delete(void*, size_t)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdlPvm(ptr: *mut c_void, _size: usize) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 /// C++14 sized `operator delete[](void*, size_t)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdaPvm(ptr: *mut c_void, _size: usize) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
+/// True when `alignment` is a valid power-of-two C++17 `std::align_val_t`.
+#[inline]
+fn valid_aligned_new(alignment: usize) -> bool {
+    alignment != 0 && alignment.is_power_of_two()
+}
+
 /// C++17 aligned `operator new(size_t, std::align_val_t)`.
+///
+/// OOM and invalid-alignment failures abort (see crate-level note).
 #[no_mangle]
 pub unsafe extern "C" fn _ZnwmSt11align_val_t(size: usize, alignment: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
+    if !valid_aligned_new(alignment) {
+        unsafe { os_hooks::set_errno(EINVAL) };
+        std::process::abort();
+    }
     let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -283,9 +285,14 @@ pub unsafe extern "C" fn _ZnwmSt11align_val_t(size: usize, alignment: usize) -> 
 }
 
 /// C++17 aligned `operator new[](size_t, std::align_val_t)`.
+///
+/// OOM and invalid-alignment failures abort (see crate-level note).
 #[no_mangle]
 pub unsafe extern "C" fn _ZnamSt11align_val_t(size: usize, alignment: usize) -> *mut c_void {
-    os_hooks::ensure_atfork();
+    if !valid_aligned_new(alignment) {
+        unsafe { os_hooks::set_errno(EINVAL) };
+        std::process::abort();
+    }
     let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -301,7 +308,10 @@ pub unsafe extern "C" fn _ZnwmSt11align_val_tRKSt9nothrow_t(
     alignment: usize,
     _nothrow: *const c_void,
 ) -> *mut c_void {
-    os_hooks::ensure_atfork();
+    if !valid_aligned_new(alignment) {
+        unsafe { os_hooks::set_errno(EINVAL) };
+        return core::ptr::null_mut();
+    }
     let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -316,7 +326,10 @@ pub unsafe extern "C" fn _ZnamSt11align_val_tRKSt9nothrow_t(
     alignment: usize,
     _nothrow: *const c_void,
 ) -> *mut c_void {
-    os_hooks::ensure_atfork();
+    if !valid_aligned_new(alignment) {
+        unsafe { os_hooks::set_errno(EINVAL) };
+        return core::ptr::null_mut();
+    }
     let p = unsafe { cabi::yi_c_malloc_aligned(size.max(1), alignment) };
     if p.is_null() {
         unsafe { os_hooks::set_errno(ENOMEM) };
@@ -327,28 +340,24 @@ pub unsafe extern "C" fn _ZnamSt11align_val_tRKSt9nothrow_t(
 /// C++17 aligned `operator delete(void*, std::align_val_t)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdlPvSt11align_val_t(ptr: *mut c_void, _alignment: usize) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 /// C++17 aligned `operator delete[](void*, std::align_val_t)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdaPvSt11align_val_t(ptr: *mut c_void, _alignment: usize) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 /// C++17 sized+aligned `operator delete(void*, size_t, std::align_val_t)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdlPvmSt11align_val_t(ptr: *mut c_void, _size: usize, _alignment: usize) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
 /// C++17 sized+aligned `operator delete[](void*, size_t, std::align_val_t)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZdaPvmSt11align_val_t(ptr: *mut c_void, _size: usize, _alignment: usize) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
@@ -359,7 +368,6 @@ pub unsafe extern "C" fn _ZdlPvSt11align_val_tRKSt9nothrow_t(
     _alignment: usize,
     _nothrow: *const c_void,
 ) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
@@ -370,7 +378,6 @@ pub unsafe extern "C" fn _ZdaPvSt11align_val_tRKSt9nothrow_t(
     _alignment: usize,
     _nothrow: *const c_void,
 ) {
-    os_hooks::ensure_atfork();
     unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
 }
 
@@ -381,6 +388,8 @@ pub unsafe extern "C" fn _ZdaPvSt11align_val_tRKSt9nothrow_t(
 #[no_mangle]
 pub unsafe extern "C" fn malloc_trim(pad: usize) -> c_int {
     // `purge` takes pool/central locks, so the atfork handlers must exist.
+    // This is a rare maintenance entrypoint; ordinary malloc/free rely on the
+    // allocator's slow paths and constructor instead of a per-call branch.
     os_hooks::ensure_atfork();
     cabi::yi_c_malloc_trim(pad)
 }

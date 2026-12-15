@@ -220,6 +220,54 @@ mod cabi_tests {
     }
 
     #[test]
+    fn c_abi_interior_pointer_is_rejected_and_usable_size_reports_bucket() {
+        unsafe {
+            let p = yi_c_malloc(64);
+            assert!(!p.is_null());
+            assert_eq!(yi_c_malloc_usable_size(p), 64);
+            // Interior pointers must not report a stride or corrupt the block.
+            assert_eq!(yi_c_malloc_usable_size(p.add(8)), 0);
+            assert_eq!(yi_c_malloc_usable_size(p.add(16)), 0);
+            yi_c_free(p.add(8));
+            assert_eq!(yi_c_malloc_usable_size(p), 64);
+            core::ptr::write_bytes(p, 0x3C, 64);
+            assert!(core::slice::from_raw_parts(p, 64)
+                .iter()
+                .all(|&b| b == 0x3C));
+            yi_c_free(p);
+
+            // 1..8 MiB allocations use the big sub-buckets; usable size must
+            // report the rounded capacity, not just the requested byte count.
+            for &req in &[1_200_000usize, 3_000_000, 6_000_000] {
+                let q = yi_c_malloc(req);
+                assert!(!q.is_null(), "malloc({req}) failed");
+                let usable = yi_c_malloc_usable_size(q);
+                assert!(usable >= req, "usable={usable} < req={req}");
+                assert!(
+                    usable > req,
+                    "usable size under-reports rounded bucket for req={req}"
+                );
+                assert_eq!(usable % 4096, 0);
+                yi_c_free(q);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "hardening", feature = "x-freelist"))]
+    #[test]
+    fn c_abi_realloc_respects_hardening_over_experimental_route() {
+        unsafe {
+            let p = yi_c_malloc(20_000);
+            assert!(!p.is_null());
+            core::ptr::write_bytes(p, 0x11, 20_000);
+            let q = yi_c_realloc(p, 64);
+            assert!(!q.is_null());
+            assert_eq!(core::slice::from_raw_parts(q, 64), &[0x11; 64]);
+            yi_c_free(q);
+        }
+    }
+
+    #[test]
     fn c_abi_cross_thread_free_and_realloc() {
         #[derive(Clone, Copy)]
         struct SendPtr(*mut u8);

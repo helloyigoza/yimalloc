@@ -66,6 +66,22 @@ impl<T> ForkMutex<T> {
         ForkMutexGuard { lock: self }
     }
 
+    /// Non-blocking acquisition used by opportunistic maintenance paths that
+    /// should skip work when another thread already holds the lock.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn try_lock(&self) -> Option<ForkMutexGuard<'_, T>> {
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(ForkMutexGuard { lock: self })
+        } else {
+            None
+        }
+    }
+
     #[inline]
     pub(crate) unsafe fn lock_raw(&self) {
         if self
