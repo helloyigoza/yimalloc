@@ -2293,7 +2293,8 @@ mod imp {
         }
 
         pub(super) fn push(ptr: *mut u8, mapped: usize) {
-            let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS + 1];
+            // Sized for an expiry sweep plus capacity/byte-budget evictions.
+            let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS * 2 + 1];
             let mut n_unmap = 0usize;
             {
                 let mut cache = lock(&HUGE_CACHE);

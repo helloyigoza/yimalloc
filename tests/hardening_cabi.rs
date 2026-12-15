@@ -238,7 +238,13 @@ mod cabi_tests {
 
             // 1..8 MiB allocations use the big sub-buckets; usable size must
             // report the rounded capacity, not just the requested byte count.
-            for &req in &[1_200_000usize, 3_000_000, 6_000_000] {
+            // Keep the Miri run to one moderate foreign allocation.
+            let bucket_sizes: &[usize] = if cfg!(miri) {
+                &[1_200_000]
+            } else {
+                &[1_200_000, 3_000_000, 6_000_000]
+            };
+            for &req in bucket_sizes {
                 let q = yi_c_malloc(req);
                 assert!(!q.is_null(), "malloc({req}) failed");
                 let usable = yi_c_malloc_usable_size(q);

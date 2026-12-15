@@ -1028,6 +1028,12 @@ unsafe impl GlobalAlloc for Yimalloc {
             Ok(l) => l,
             Err(_) => return core::ptr::null_mut(),
         };
+        // Validate the normalized old layout before allocating anything so an
+        // impossible invalid layout cannot leak a newly allocated block.
+        let old_layout = match Layout::from_size_align(old_norm, layout.align()) {
+            Ok(l) => l,
+            Err(_) => return core::ptr::null_mut(),
+        };
         let new_ptr = if !has_experiment() {
             match new_class {
                 // SAFETY: `c` is the class for the new layout.
@@ -1045,12 +1051,6 @@ unsafe impl GlobalAlloc for Yimalloc {
         let copy = layout.size().min(new_size);
         // SAFETY: both blocks have at least `copy` valid bytes and are distinct.
         unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy) };
-        let old_layout = Layout::from_size_align(old_norm, layout.align()).ok();
-        let Some(old_layout) = old_layout else {
-            // The original live block was necessarily valid with this norm.
-            debug_assert!(false, "realloc: normalized old layout unexpectedly invalid");
-            return new_ptr;
-        };
         if !has_experiment() {
             match old_class {
                 // SAFETY: pointer came from this allocator with the old class.
