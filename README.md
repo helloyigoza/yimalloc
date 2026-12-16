@@ -194,6 +194,25 @@ static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 
 Enable optional hardening with `features = ["hardening"]`. For Ryzen/Haswell+ (`AVX2`, `BMI1`, `BMI2`, `LZCNT`) deployments, `RUSTFLAGS="-C target-cpu=x86-64-v3"` accelerates small and mixed workloads.
 
+### Compile-time application profiles
+
+Safe (`#![forbid(unsafe_code)]`) consumers can select an app-specialized
+compile-time profile with its own per-thread `Tcache` layout and slow-path/OS
+pool knobs:
+
+```rust
+#![forbid(unsafe_code)]
+
+#[global_allocator]
+static ALLOC: yimalloc::profiles::EscapeAgent = yimalloc::profiles::EscapeAgent;
+// Also: FudChartsApp, FudChartsFootprint (unit value or ::new()).
+```
+
+The default `Yimalloc` profile keeps exact 0.2.1 constants. See
+[`docs/profiles.md`](docs/profiles.md) for the full knob table, mechanism,
+one-profile-per-process invariant, fork/purge/`profile` semantics, and
+consumer notes.
+
 ### C / C++ (`preload/`)
 
 ```bash
@@ -225,6 +244,7 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 ## API & Documentation
 
 - `Yimalloc` / `Yimalloc::new()` — `const`-constructible `GlobalAlloc`. The library never installs itself globally; only `examples/global_smoke.rs` and `tests/global_alloc.rs` opt in.
+- `profiles::{EscapeAgent, FudChartsApp, FudChartsFootprint}` — compile-time app profiles (unit-constructible `GlobalAlloc`s safe under `#![forbid(unsafe_code)]`) with distinct `Tcache` layouts and budgets/caps; metadata via `ProfileSpec` / `<Profile>::SPEC`. One profile per process.
 - `with_allocator(f)` — thin passthrough retained for API compatibility; the allocator is a stateless ZST with process-global internals.
 - `purge() -> usize` — drains `classical::purge_central`, sharded `LARGE_BINS_ARR`, `HugeCache`, and `cabi::purge_shards()`, then issues `MADV_DONTNEED` over warm `SmallSegmentPool` / `LargeSegmentPool` runs. Per-thread caches, experimental modules, and pool hysteresis segments are intentionally not drained; see `docs/limitations.md`.
 - `cached_bytes_current_thread()` — current thread-local cache footprint.
@@ -238,6 +258,7 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 - [`BENCHMARKS.md`](BENCHMARKS.md) — current Platform C run and historical Platform A/B campaigns.
 - [`TEST_RESULTS.md`](TEST_RESULTS.md) — Miri, ASan, TSan, feature-matrix, preload, fuzzer, and packaging results.
 - [`docs/internals.md`](docs/internals.md) — page, segment, locking invariants, and feature precedence.
+- [`docs/profiles.md`](docs/profiles.md) — compile-time app profiles: knob table, specialization mechanism, invariants, and integration notes.
 - [`docs/limitations.md`](docs/limitations.md) — known limitations, Miri bounds, and threat model.
 - [`docs/audit-verification.md`](docs/audit-verification.md) and [`docs/remediation-report.md`](docs/remediation-report.md) — audit and remediation reports.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — formatting, clippy, test matrix, MSRV `1.80`, preload smoke tests, and `cargo package`.

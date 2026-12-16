@@ -260,7 +260,7 @@ mod tests {
     }
 
     fn live_bytes() -> usize {
-        crate::heap_stats().live_bytes as usize
+        crate::heap_stats().live_bytes
     }
 
     #[test]

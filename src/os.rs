@@ -39,6 +39,7 @@
     not(feature = "system-backing")
 ))]
 mod imp {
+    use crate::profiles::AllocPolicy;
     use crate::sync::{ForkMutex, ForkMutexGuard};
     use core::alloc::Layout;
     use core::arch::asm;
@@ -81,23 +82,26 @@ mod imp {
 
     /// Global O(1) large-bucket cache parameters (`(16 KiB ..= 1 MiB]`).
     pub(crate) const LARGE_BINS: usize = 12;
-    const LARGE_BIN_MAX_BYTES: usize = 48 * 1024 * 1024;
-    const LARGE_BIN_PER_BIN_BYTES: usize = 8 * 1024 * 1024;
+    #[cfg(test)]
+    const LARGE_BIN_MAX_BYTES: usize = <crate::Yimalloc as AllocPolicy>::LARGE_BIN_MAX_BYTES;
+    #[cfg(test)]
+    const LARGE_BIN_PER_BIN_BYTES: usize =
+        <crate::Yimalloc as AllocPolicy>::LARGE_BIN_PER_BIN_BYTES;
     const LARGE_POOL_MAX: usize = 1024 * 1024;
     /// Cached `(1 MiB ..= 8 MiB]` extent retention with 200 ms lazy decay.
     #[cfg(not(feature = "hardening"))]
     const HUGE_CACHE_MAX_SIZE: usize = 8 * 1024 * 1024;
     #[cfg(not(feature = "hardening"))]
-    const HUGE_CACHE_MAX_BYTES: usize = 56 * 1024 * 1024;
-    #[cfg(not(feature = "hardening"))]
     const HUGE_CACHE_SLOTS: usize = 48;
-    #[cfg(not(feature = "hardening"))]
-    const HUGE_DECAY_NS: u64 = 200_000_000;
 
     /// Small-page slice dirty retention cap (`64 * 64 KiB = 4 MiB`).
-    const MAX_WARM_SMALL_SLICES: usize = 64;
+    #[cfg(test)]
+    #[allow(dead_code)]
+    const MAX_WARM_SMALL_SLICES: usize = <crate::Yimalloc as AllocPolicy>::MAX_WARM_SMALL_SLICES;
     /// Large-pool segment dirty retention cap (`6144 * 4 KiB = 24 MiB`).
-    const MAX_WARM_LARGE_GRANULES: usize = 6144;
+    #[cfg(test)]
+    const MAX_WARM_LARGE_GRANULES: usize =
+        <crate::Yimalloc as AllocPolicy>::MAX_WARM_LARGE_GRANULES;
     /// Retained full-free 2 MiB segments inside `LARGE_POOL` (drained on `purge()` / OOM).
     const MAX_EMPTY_LARGE_SEGS: usize = 8;
 
@@ -1229,10 +1233,10 @@ mod imp {
         lo
     }
 
-    pub(crate) fn alloc_small_page() -> *mut u8 {
+    pub(crate) fn alloc_small_page_for<P: AllocPolicy>() -> *mut u8 {
         #[cfg(feature = "profile")]
         crate::profile::note_small_page_alloc();
-        maybe_decay_huge_cache();
+        maybe_decay_huge_cache::<P>();
         let mut pool = lock(&SMALL_POOL);
         let len = pool.segs.len;
         // 1) Prefer already-faulted dirty free slice (0 page faults, 0 syscalls).
@@ -1312,7 +1316,7 @@ mod imp {
         unsafe { mem.add(PAGE_SIZE) }
     }
 
-    pub(crate) unsafe fn free_small_page(ptr: *mut u8) {
+    pub(crate) unsafe fn free_small_page_for<P: AllocPolicy>(ptr: *mut u8) {
         if ptr.is_null() {
             return;
         }
@@ -1351,7 +1355,7 @@ mod imp {
                     unsafe { raw_munmap(seg_base as *mut u8, SEG_SIZE) };
                     return;
                 }
-                if pool.warm_dirty < MAX_WARM_SMALL_SLICES {
+                if pool.warm_dirty < <P as AllocPolicy>::MAX_WARM_SMALL_SLICES {
                     let seg = pool.segs.get_mut(i);
                     seg.free_mask |= bit;
                     seg.dirty_mask |= bit;
@@ -1460,11 +1464,11 @@ mod imp {
     static LARGE_BIN_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
     #[inline]
-    fn try_reserve_bin_bytes(bytes: usize) -> bool {
+    fn try_reserve_bin_bytes<P: AllocPolicy>(bytes: usize) -> bool {
         let mut cur = LARGE_BIN_TOTAL_BYTES.load(Ordering::Relaxed);
         loop {
             let next = cur.saturating_add(bytes);
-            if next > LARGE_BIN_MAX_BYTES {
+            if next > <P as AllocPolicy>::LARGE_BIN_MAX_BYTES {
                 return false;
             }
             match LARGE_BIN_TOTAL_BYTES.compare_exchange_weak(
@@ -1810,7 +1814,7 @@ mod imp {
         granules - clean_len
     }
 
-    fn large_pool_free(ptr: *mut u8, granules: usize) {
+    fn large_pool_free_for<P: AllocPolicy>(ptr: *mut u8, granules: usize) {
         let addr = ptr as usize;
         let seg_base = addr & !(SEG_SIZE - 1);
         let start = (addr - seg_base) / OS_PAGE;
@@ -1852,8 +1856,11 @@ mod imp {
                 // strictly less than one kernel page (`span` is empty: defer
                 // advice to the whole-kernel-page sweep below so sub-page blocks
                 // do not inflate `warm_dirty` without bound on 16K/64K kernels).
-                if pool.warm_dirty + granules <= MAX_WARM_LARGE_GRANULES || span.1 <= span.0 {
-                    let over_budget = pool.warm_dirty + granules > MAX_WARM_LARGE_GRANULES;
+                if pool.warm_dirty + granules <= <P as AllocPolicy>::MAX_WARM_LARGE_GRANULES
+                    || span.1 <= span.0
+                {
+                    let over_budget =
+                        pool.warm_dirty + granules > <P as AllocPolicy>::MAX_WARM_LARGE_GRANULES;
                     let fc = {
                         let seg = pool.segs.get_mut(i);
                         set_bits(&mut seg.free_bits, start, granules);
@@ -1879,7 +1886,7 @@ mod imp {
         }
 
         if need_sweep {
-            let _ = drain_large_dirty_pages(MAX_WARM_LARGE_GRANULES);
+            let _ = drain_large_dirty_pages(<P as AllocPolicy>::MAX_WARM_LARGE_GRANULES);
             return;
         }
         // Check again if we fell through because `warm_dirty` exceeded budget and
@@ -1928,7 +1935,9 @@ mod imp {
                         // with a live neighbour became warm-dirty without advice.
                         pool.warm_dirty += warm_delta;
                         pool.avail_hint = i;
-                        if warm_delta > 0 && pool.warm_dirty > MAX_WARM_LARGE_GRANULES {
+                        if warm_delta > 0
+                            && pool.warm_dirty > <P as AllocPolicy>::MAX_WARM_LARGE_GRANULES
+                        {
                             extra_sweep = true;
                         }
                     }
@@ -1938,12 +1947,16 @@ mod imp {
                 unsafe { raw_munmap(unmap_seg as *mut u8, SEG_SIZE) };
             }
             if extra_sweep {
-                let _ = drain_large_dirty_pages(MAX_WARM_LARGE_GRANULES);
+                let _ = drain_large_dirty_pages(<P as AllocPolicy>::MAX_WARM_LARGE_GRANULES);
             }
         }
     }
 
-    fn large_pool_try_realloc_in_place(ptr: *mut u8, old_g: usize, new_g: usize) -> bool {
+    fn large_pool_try_realloc_in_place_for<P: AllocPolicy>(
+        ptr: *mut u8,
+        old_g: usize,
+        new_g: usize,
+    ) -> bool {
         let addr = ptr as usize;
         let seg_base = addr & !(SEG_SIZE - 1);
         let start = (addr - seg_base) / OS_PAGE;
@@ -1955,7 +1968,7 @@ mod imp {
             let tail_start = start + new_g;
             let tail_len = old_g - new_g;
             if tail_len != 0 {
-                if pool.warm_dirty + tail_len <= MAX_WARM_LARGE_GRANULES {
+                if pool.warm_dirty + tail_len <= <P as AllocPolicy>::MAX_WARM_LARGE_GRANULES {
                     let fc = {
                         let seg = pool.segs.get_mut(i);
                         set_bits(&mut seg.free_bits, tail_start, tail_len);
@@ -1994,13 +2007,15 @@ mod imp {
                         *pool.max_runs.get_mut(j) = fc;
                         pool.warm_dirty += warm_delta;
                         pool.avail_hint = j;
-                        if warm_delta > 0 && pool.warm_dirty > MAX_WARM_LARGE_GRANULES {
+                        if warm_delta > 0
+                            && pool.warm_dirty > <P as AllocPolicy>::MAX_WARM_LARGE_GRANULES
+                        {
                             need_sweep = true;
                         }
                     }
                 }
                 if need_sweep {
-                    let _ = drain_large_dirty_pages(MAX_WARM_LARGE_GRANULES);
+                    let _ = drain_large_dirty_pages(<P as AllocPolicy>::MAX_WARM_LARGE_GRANULES);
                 }
             }
             return true;
@@ -2226,7 +2241,7 @@ mod imp {
             align_up(layout.size().max(1), page_size()) <= HUGE_CACHE_MAX_SIZE
         }
 
-        fn evict_expired_locked(
+        fn evict_expired_locked<P: AllocPolicy>(
             cache: &mut HugeCache,
             now_ns: u64,
             unmap: &mut [(usize, usize)],
@@ -2238,7 +2253,7 @@ mod imp {
             let mut i = 0usize;
             while i < cache.len {
                 let slot = cache.slots[i];
-                if now_ns.saturating_sub(slot.freed_ns) >= HUGE_DECAY_NS {
+                if now_ns.saturating_sub(slot.freed_ns) >= <P as AllocPolicy>::HUGE_DECAY_NS {
                     cache.len -= 1;
                     cache.total_bytes -= slot.mapped;
                     cache.slots[i] = cache.slots[cache.len];
@@ -2252,7 +2267,12 @@ mod imp {
             }
         }
 
-        pub(super) fn pop(mapped: usize, align: usize, zeroed: bool, zero_len: usize) -> *mut u8 {
+        pub(super) fn pop<P: AllocPolicy>(
+            mapped: usize,
+            align: usize,
+            zeroed: bool,
+            zero_len: usize,
+        ) -> *mut u8 {
             if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
                 #[cfg(feature = "profile")]
                 crate::profile::note_huge_cache_miss();
@@ -2266,7 +2286,7 @@ mod imp {
                 let sample = cache.ops_until_sample == 0 || cache.clock_ns == 0;
                 let now = sampled_now(&mut cache);
                 if sample {
-                    evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                    evict_expired_locked::<P>(&mut cache, now, &mut unmap, &mut n_unmap);
                 }
                 let align_mask = align.max(1) - 1;
                 // Newest slot is at the end (push appends), so scan backward to
@@ -2304,7 +2324,7 @@ mod imp {
             }
         }
 
-        pub(super) fn push(ptr: *mut u8, mapped: usize) {
+        pub(super) fn push<P: AllocPolicy>(ptr: *mut u8, mapped: usize) {
             #[cfg(feature = "profile")]
             crate::profile::note_huge_cache_push();
             // Sized for an expiry sweep plus capacity/byte-budget evictions.
@@ -2315,10 +2335,11 @@ mod imp {
                 let sample = cache.ops_until_sample == 0 || cache.clock_ns == 0;
                 let now = sampled_now(&mut cache);
                 if sample {
-                    evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+                    evict_expired_locked::<P>(&mut cache, now, &mut unmap, &mut n_unmap);
                 }
                 while cache.len == HUGE_CACHE_SLOTS
-                    || (cache.len > 0 && cache.total_bytes + mapped > HUGE_CACHE_MAX_BYTES)
+                    || (cache.len > 0
+                        && cache.total_bytes + mapped > <P as AllocPolicy>::HUGE_CACHE_MAX_BYTES)
                 {
                     let mut oldest_i = 0usize;
                     let mut oldest_ts = cache.slots[0].freed_ns;
@@ -2352,7 +2373,7 @@ mod imp {
             }
         }
 
-        pub(super) fn maybe_decay() {
+        pub(super) fn maybe_decay<P: AllocPolicy>() {
             if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
                 return;
             }
@@ -2378,7 +2399,7 @@ mod imp {
             cache.ops_until_sample = CLOCK_SAMPLE_INTERVAL - 1;
             let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS];
             let mut n_unmap = 0usize;
-            evict_expired_locked(&mut cache, now, &mut unmap, &mut n_unmap);
+            evict_expired_locked::<P>(&mut cache, now, &mut unmap, &mut n_unmap);
             HUGE_CACHE_NONEMPTY.store(cache.len > 0, Ordering::Relaxed);
             drop(cache);
             for &(p, len) in &unmap[..n_unmap] {
@@ -2431,9 +2452,9 @@ mod imp {
     }
 
     #[inline]
-    fn maybe_decay_huge_cache() {
+    fn maybe_decay_huge_cache<P: AllocPolicy>() {
         #[cfg(not(feature = "hardening"))]
-        huge_extents::maybe_decay();
+        huge_extents::maybe_decay::<P>();
     }
 
     unsafe fn alloc_standalone(layout: Layout) -> *mut u8 {
@@ -2447,7 +2468,7 @@ mod imp {
         null_mut()
     }
 
-    pub(crate) unsafe fn big_alloc(layout: Layout) -> *mut u8 {
+    pub(crate) unsafe fn big_alloc_for<P: AllocPolicy>(layout: Layout) -> *mut u8 {
         #[cfg(feature = "profile")]
         crate::profile::note_big_alloc();
         debug_assert!(
@@ -2477,7 +2498,7 @@ mod imp {
         #[cfg(not(feature = "hardening"))]
         if huge_extents::uses_huge_cache(layout) {
             let mapped = align_up(layout.size().max(1), page_size());
-            let hit = huge_extents::pop(mapped, layout.align(), false, 0);
+            let hit = huge_extents::pop::<P>(mapped, layout.align(), false, 0);
             if !hit.is_null() {
                 return hit;
             }
@@ -2485,7 +2506,10 @@ mod imp {
         unsafe { alloc_standalone(layout) }
     }
 
-    pub(crate) unsafe fn big_alloc_zeroed(layout: Layout, zero_len: usize) -> *mut u8 {
+    pub(crate) unsafe fn big_alloc_zeroed_for<P: AllocPolicy>(
+        layout: Layout,
+        zero_len: usize,
+    ) -> *mut u8 {
         #[cfg(feature = "profile")]
         crate::profile::note_big_alloc_zeroed();
         debug_assert!(
@@ -2520,7 +2544,7 @@ mod imp {
         #[cfg(not(feature = "hardening"))]
         if huge_extents::uses_huge_cache(layout) {
             let mapped = align_up(layout.size().max(1), page_size());
-            let hit = huge_extents::pop(mapped, layout.align(), true, zlen);
+            let hit = huge_extents::pop::<P>(mapped, layout.align(), true, zlen);
             if !hit.is_null() {
                 return hit;
             }
@@ -2528,7 +2552,7 @@ mod imp {
         unsafe { alloc_standalone(layout) }
     }
 
-    pub(crate) unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
+    pub(crate) unsafe fn big_dealloc_for<P: AllocPolicy>(ptr: *mut u8, layout: Layout) {
         if ptr.is_null() {
             return;
         }
@@ -2542,11 +2566,12 @@ mod imp {
         if uses_large_pool(layout) {
             if let Some(bin_idx) = large_bucket_index(layout.size()) {
                 if LARGE_BIN_TOTAL_BYTES.load(Ordering::Relaxed) + layout.size()
-                    <= LARGE_BIN_MAX_BYTES
+                    <= <P as AllocPolicy>::LARGE_BIN_MAX_BYTES
                 {
                     let mut bin = lock(&LARGE_BINS_ARR[bin_idx].0);
-                    if (bin.count + 1) * layout.size() <= LARGE_BIN_PER_BIN_BYTES
-                        && try_reserve_bin_bytes(layout.size())
+                    if (bin.count + 1) * layout.size()
+                        <= <P as AllocPolicy>::LARGE_BIN_PER_BIN_BYTES
+                        && try_reserve_bin_bytes::<P>(layout.size())
                     {
                         let head = bin.head;
                         unsafe { *(ptr as *mut usize) = head };
@@ -2557,19 +2582,19 @@ mod imp {
                 }
             }
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
-            large_pool_free(ptr, granules);
+            large_pool_free_for::<P>(ptr, granules);
         } else {
             #[cfg(not(feature = "hardening"))]
             if huge_extents::uses_huge_cache(layout) {
                 let mapped = align_up(layout.size().max(1), page_size());
-                huge_extents::push(ptr, mapped);
+                huge_extents::push::<P>(ptr, mapped);
                 return;
             }
             unsafe { standalone_munmap(ptr, layout) };
         }
     }
 
-    pub(crate) unsafe fn big_realloc(
+    pub(crate) unsafe fn big_realloc_for<P: AllocPolicy>(
         ptr: *mut u8,
         old_layout: Layout,
         new_layout: Layout,
@@ -2580,7 +2605,7 @@ mod imp {
         if old_pool && new_pool {
             let old_g = align_up(old_layout.size(), OS_PAGE) / OS_PAGE;
             let new_g = align_up(new_layout.size(), OS_PAGE) / OS_PAGE;
-            if large_pool_try_realloc_in_place(ptr, old_g, new_g) {
+            if large_pool_try_realloc_in_place_for::<P>(ptr, old_g, new_g) {
                 return ptr;
             }
         } else if !old_pool
@@ -2603,18 +2628,18 @@ mod imp {
                 return p;
             }
         }
-        let new_ptr = unsafe { big_alloc(new_layout) };
+        let new_ptr = unsafe { big_alloc_for::<P>(new_layout) };
         if new_ptr.is_null() {
             return null_mut();
         }
         unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, copy_len) };
-        unsafe { big_dealloc(ptr, old_layout) };
+        unsafe { big_dealloc_for::<P>(ptr, old_layout) };
         new_ptr
     }
 
     /// Resize `ptr` strictly at the same address (never moving `ptr`).
     #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
-    pub(crate) unsafe fn try_big_realloc_in_place(
+    pub(crate) unsafe fn try_big_realloc_in_place_for<P: AllocPolicy>(
         ptr: *mut u8,
         old_layout: Layout,
         new_layout: Layout,
@@ -2624,7 +2649,7 @@ mod imp {
         if old_pool && new_pool {
             let old_g = align_up(old_layout.size(), OS_PAGE) / OS_PAGE;
             let new_g = align_up(new_layout.size(), OS_PAGE) / OS_PAGE;
-            return large_pool_try_realloc_in_place(ptr, old_g, new_g);
+            return large_pool_try_realloc_in_place_for::<P>(ptr, old_g, new_g);
         }
         if !old_pool
             && !new_pool
@@ -3213,7 +3238,7 @@ mod imp {
         #[cfg(feature = "profile")]
         crate::profile::note_oom_purge();
         let mut freed = purge_huge_cache() != 0;
-        if purge_large_bins() != 0 {
+        if purge_large_bins_for::<crate::Yimalloc>() != 0 {
             freed = true;
         }
         if drain_empty_large_segs(true) {
@@ -3242,7 +3267,7 @@ mod imp {
     ///
     /// Lock order: each `LARGE_BINS_ARR[idx]` lock is dropped before
     /// `large_pool_free` takes `LARGE_POOL`; runtime order is never inverted.
-    pub(crate) fn purge_large_bins() -> usize {
+    pub(crate) fn purge_large_bins_for<P: AllocPolicy>() -> usize {
         #[cfg(feature = "profile")]
         crate::profile::note_purge_large_bin_call();
         let mut drained = [(0usize, 0usize); LARGE_BINS]; // (head, count)
@@ -3264,11 +3289,31 @@ mod imp {
                 // intrusive `next` link; read it before release makes it unmap-eligible.
                 let next = unsafe { *(node as *const usize) };
                 // SAFETY: the node was exclusively owned by the drained bin.
-                large_pool_free(node as *mut u8, granules);
+                large_pool_free_for::<P>(node as *mut u8, granules);
                 node = next;
             }
         }
         bytes
+    }
+
+    #[cfg(test)]
+    unsafe fn big_alloc(layout: Layout) -> *mut u8 {
+        unsafe { big_alloc_for::<crate::Yimalloc>(layout) }
+    }
+
+    #[cfg(test)]
+    unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
+        unsafe { big_dealloc_for::<crate::Yimalloc>(ptr, layout) }
+    }
+
+    #[cfg(test)]
+    fn large_pool_free(ptr: *mut u8, granules: usize) {
+        large_pool_free_for::<crate::Yimalloc>(ptr, granules)
+    }
+
+    #[cfg(test)]
+    fn purge_large_bins() -> usize {
+        purge_large_bins_for::<crate::Yimalloc>()
     }
 
     /// Test-only structural audit of both segment tables.
@@ -3825,6 +3870,7 @@ mod imp {
     not(feature = "system-backing")
 )))]
 mod imp {
+    use crate::profiles::AllocPolicy;
     use core::alloc::{GlobalAlloc, Layout};
     use std::alloc::System;
 
@@ -3893,7 +3939,7 @@ mod imp {
         None
     }
 
-    pub(crate) fn alloc_small_page() -> *mut u8 {
+    pub(crate) fn alloc_small_page_for<P: AllocPolicy>() -> *mut u8 {
         #[cfg(feature = "profile")]
         crate::profile::note_small_page_alloc();
         let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) else {
@@ -3902,7 +3948,7 @@ mod imp {
         unsafe { System.alloc(layout) }
     }
 
-    pub(crate) unsafe fn free_small_page(ptr: *mut u8) {
+    pub(crate) unsafe fn free_small_page_for<P: AllocPolicy>(ptr: *mut u8) {
         #[cfg(feature = "profile")]
         crate::profile::note_small_page_free();
         if let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
@@ -3910,25 +3956,28 @@ mod imp {
         }
     }
 
-    pub(crate) unsafe fn big_alloc(layout: Layout) -> *mut u8 {
+    pub(crate) unsafe fn big_alloc_for<P: AllocPolicy>(layout: Layout) -> *mut u8 {
         #[cfg(feature = "profile")]
         crate::profile::note_big_alloc();
         unsafe { System.alloc(layout) }
     }
 
-    pub(crate) unsafe fn big_alloc_zeroed(layout: Layout, _zero_len: usize) -> *mut u8 {
+    pub(crate) unsafe fn big_alloc_zeroed_for<P: AllocPolicy>(
+        layout: Layout,
+        _zero_len: usize,
+    ) -> *mut u8 {
         #[cfg(feature = "profile")]
         crate::profile::note_big_alloc_zeroed();
         unsafe { System.alloc_zeroed(layout) }
     }
 
-    pub(crate) unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
+    pub(crate) unsafe fn big_dealloc_for<P: AllocPolicy>(ptr: *mut u8, layout: Layout) {
         #[cfg(feature = "profile")]
         crate::profile::note_big_dealloc();
         unsafe { System.dealloc(ptr, layout) };
     }
 
-    pub(crate) unsafe fn big_realloc(
+    pub(crate) unsafe fn big_realloc_for<P: AllocPolicy>(
         ptr: *mut u8,
         old_layout: Layout,
         new_layout: Layout,
@@ -3953,7 +4002,7 @@ mod imp {
     }
 
     #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
-    pub(crate) unsafe fn try_big_realloc_in_place(
+    pub(crate) unsafe fn try_big_realloc_in_place_for<P: AllocPolicy>(
         _ptr: *mut u8,
         old_layout: Layout,
         new_layout: Layout,
@@ -3992,7 +4041,7 @@ mod imp {
 
     /// No retained large-bin blocks on the `System`-backed path.
     #[inline]
-    pub(crate) fn purge_large_bins() -> usize {
+    pub(crate) fn purge_large_bins_for<P: AllocPolicy>() -> usize {
         #[cfg(feature = "profile")]
         crate::profile::note_purge_large_bin_call();
         0
@@ -4004,11 +4053,74 @@ mod imp {
 pub(crate) use imp::random_seed;
 #[allow(unused_imports)]
 pub(crate) use imp::{
-    alloc_small_page, atfork_child, atfork_parent, atfork_prepare, big_alloc, big_alloc_zeroed,
-    big_dealloc, big_realloc, free_small_page, page_size, purge_large_bins, purge_warm_pools,
-    seg_bitmap_contains_small_page, try_big_realloc_in_place, uses_direct_vm, vm_alloc_raw,
-    vm_free_raw,
+    alloc_small_page_for, atfork_child, atfork_parent, atfork_prepare, big_alloc_for,
+    big_alloc_zeroed_for, big_dealloc_for, big_realloc_for, free_small_page_for, page_size,
+    purge_large_bins_for, purge_warm_pools, seg_bitmap_contains_small_page,
+    try_big_realloc_in_place_for, uses_direct_vm, vm_alloc_raw, vm_free_raw,
 };
+
+/// Default-profile wrapper: allocate one 64 KiB small page.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn alloc_small_page() -> *mut u8 {
+    imp::alloc_small_page_for::<crate::Yimalloc>()
+}
+
+/// Default-profile wrapper: free one 64 KiB small page.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) unsafe fn free_small_page(ptr: *mut u8) {
+    unsafe { imp::free_small_page_for::<crate::Yimalloc>(ptr) }
+}
+
+/// Default-profile wrapper: allocate a big object.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) unsafe fn big_alloc(layout: core::alloc::Layout) -> *mut u8 {
+    unsafe { imp::big_alloc_for::<crate::Yimalloc>(layout) }
+}
+
+/// Default-profile wrapper: allocate a zeroed big object.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) unsafe fn big_alloc_zeroed(layout: core::alloc::Layout, zero_len: usize) -> *mut u8 {
+    unsafe { imp::big_alloc_zeroed_for::<crate::Yimalloc>(layout, zero_len) }
+}
+
+/// Default-profile wrapper: free a big object.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) unsafe fn big_dealloc(ptr: *mut u8, layout: core::alloc::Layout) {
+    unsafe { imp::big_dealloc_for::<crate::Yimalloc>(ptr, layout) }
+}
+
+/// Default-profile wrapper: reallocate a big object.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) unsafe fn big_realloc(
+    ptr: *mut u8,
+    old_layout: core::alloc::Layout,
+    new_layout: core::alloc::Layout,
+    copy_len: usize,
+) -> *mut u8 {
+    unsafe { imp::big_realloc_for::<crate::Yimalloc>(ptr, old_layout, new_layout, copy_len) }
+}
+
+/// Default-profile wrapper: in-place big realloc probe.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) unsafe fn try_big_realloc_in_place(
+    ptr: *mut u8,
+    old_layout: core::alloc::Layout,
+    new_layout: core::alloc::Layout,
+) -> bool {
+    unsafe { imp::try_big_realloc_in_place_for::<crate::Yimalloc>(ptr, old_layout, new_layout) }
+}
+
+/// Default-profile wrapper: purge sharded large bins.
+pub(crate) fn purge_large_bins() -> usize {
+    imp::purge_large_bins_for::<crate::Yimalloc>()
+}
 #[cfg(feature = "c-abi")]
 pub(crate) use imp::{
     large_seg_lookup_meta, large_seg_set_meta, large_seg_take_meta, large_seg_usable_size,

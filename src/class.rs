@@ -136,6 +136,61 @@ pub(crate) fn class_for_layout(size: usize, align: usize, max: usize) -> Option<
     }
 }
 
+/// Per-class thread-cache block cap for a configurable per-class byte budget.
+///
+/// The default (`Yimalloc`) profile uses `cap_bytes_per_class = 10 * 1024`,
+/// which reproduces the 0.2.1 `CAPS` table exactly. App-specific profiles
+/// monomorphize this const fn with their own budget. Clamped to `4..=128`
+/// blocks so every class keeps a usable batch (`batch(c) = CAPS[c] / 2 >= 2`).
+pub(crate) const fn cap_of_with(c: usize, cap_bytes_per_class: usize) -> u32 {
+    let mut n = cap_bytes_per_class / class_size(c);
+    if n > 128 {
+        n = 128;
+    }
+    if n < 4 {
+        n = 4;
+    }
+    n as u32
+}
+
+/// Build the full per-class thread-cache cap table for a byte budget.
+pub(crate) const fn build_caps_with(cap_bytes_per_class: usize) -> [u32; SMALL_CLASSES] {
+    let mut caps = [0u32; SMALL_CLASSES];
+    let mut c = 0;
+    while c < SMALL_CLASSES {
+        caps[c] = cap_of_with(c, cap_bytes_per_class);
+        c += 1;
+    }
+    caps
+}
+
+/// Max direct `CENTRAL` chains for class `c`, derived from the profile's
+/// per-class cap table. Kept identical to the 0.2.1 formula for the default
+/// `10 KiB` cap.
+pub(crate) const fn max_chains_of_with(c: usize, cap_bytes_per_class: usize) -> usize {
+    let cap = cap_of_with(c, cap_bytes_per_class) as usize;
+    let bytes_per_chain = (cap / 2) * class_size(c);
+    let mut n = 65536 / bytes_per_chain;
+    if n > 64 {
+        n = 64;
+    }
+    if n < 4 {
+        n = 4;
+    }
+    n
+}
+
+/// Build the full per-class `MAX_CHAINS` table for a byte budget.
+pub(crate) const fn build_max_chains_with(cap_bytes_per_class: usize) -> [usize; SMALL_CLASSES] {
+    let mut out = [0usize; SMALL_CLASSES];
+    let mut c = 0;
+    while c < SMALL_CLASSES {
+        out[c] = max_chains_of_with(c, cap_bytes_per_class);
+        c += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

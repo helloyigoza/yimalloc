@@ -39,6 +39,7 @@
 
 use crate::class::{class_align, class_size};
 use crate::os;
+use crate::profiles::AllocPolicy;
 use crate::stats;
 use crate::sync::{ForkMutex, ForkMutexGuard};
 use core::cell::UnsafeCell;
@@ -56,76 +57,40 @@ pub(crate) const SMALL_CLASSES: usize = crate::class::SMALL_CLASSES;
 const _: () = assert!(class_size(SMALL_CLASSES - 1) == crate::BIG_MAX);
 const _: () = assert!(class_align(SMALL_CLASSES - 1) < PAGE_SIZE);
 
-/// Max chains kept directly on `central.chains` for O(1) multi-thread handoff:
-/// ~64 KiB of blocks per class (clamped to 4..=64 chains) so producer-consumer
-/// bursts stay O(1) while idle memory stays tightly bounded for page reclaim.
-const fn max_chains_of(c: usize) -> usize {
-    let bytes_per_chain = (cap_of(c) as usize / 2) * class_size(c);
-    let mut n = 65536 / bytes_per_chain;
-    if n > 64 {
-        n = 64;
-    }
-    if n < 4 {
-        n = 4;
-    }
-    n
-}
+/// Default-profile chain table kept at module scope for the structural
+/// invariants/tests. Generic engine copies read `P::MAX_CHAINS` directly.
+#[cfg(test)]
+static MAX_CHAINS: [usize; SMALL_CLASSES] = <crate::Yimalloc as AllocPolicy>::MAX_CHAINS;
 
-const fn build_max_chains() -> [usize; SMALL_CLASSES] {
-    let mut out = [0usize; SMALL_CLASSES];
-    let mut c = 0;
-    while c < SMALL_CLASSES {
-        out[c] = max_chains_of(c);
-        c += 1;
-    }
-    out
-}
-
-static MAX_CHAINS: [usize; SMALL_CLASSES] = build_max_chains();
-
-/// Per-thread large-block cache parameters.
-///
-/// `TCACHE_LARGE_BUDGET` is a hard per-thread retention cap: a free whose size
-/// does not fit under it is handed to `os::big_dealloc` instead of being cached,
-/// bounding parked per-thread large-object retention while still covering up to
-/// 1 MiB `LargePool` blocks on fast reuse paths.
-const LARGE_SLOTS: usize = 8;
-const TCACHE_LARGE_BUDGET: usize = 1024 * 1024;
-
-/// Total per-thread byte budget for cached small blocks (`bins` + `spares`).
-///
-/// Enforced on the slow paths only via [`Tcache::armed_bytes`] and [`flush_coldest`];
-/// the hot alloc/free path carries zero budget accounting overhead.
-const TCACHE_BIN_BUDGET: usize = 256 * 1024;
-
-/// Per-class thread-cache cap: ~10 KiB of blocks, clamped to 4..=128 blocks
-/// so all 36 geometric small classes fit simultaneously inside `TCACHE_BIN_BUDGET`.
-const fn cap_of(c: usize) -> u32 {
-    let mut n = 10240 / class_size(c);
-    if n > 128 {
-        n = 128;
-    }
-    if n < 4 {
-        n = 4;
-    }
-    n as u32
-}
-
-const fn build_caps() -> [u32; SMALL_CLASSES] {
-    let mut caps = [0u32; SMALL_CLASSES];
-    let mut c = 0;
-    while c < SMALL_CLASSES {
-        caps[c] = cap_of(c);
-        c += 1;
-    }
-    caps
-}
-
-static CAPS: [u32; SMALL_CLASSES] = build_caps();
+// Default (`Yimalloc`) Tcache constants; exact 0.2.1 values via the policy.
+const LARGE_SLOTS: usize = <crate::Yimalloc as AllocPolicy>::LARGE_SLOTS;
+const TCACHE_LARGE_BUDGET: usize = <crate::Yimalloc as AllocPolicy>::TCACHE_LARGE_BUDGET;
+const TCACHE_BIN_BUDGET: usize = <crate::Yimalloc as AllocPolicy>::TCACHE_BIN_BUDGET;
+static CAPS: [u32; SMALL_CLASSES] = <crate::Yimalloc as AllocPolicy>::CAPS;
 
 #[inline]
 fn batch(c: usize) -> usize {
     (CAPS[c] / 2) as usize
+}
+
+/// Per-class thread-cache batch for profile `P`.
+#[inline]
+fn batch_for<P: AllocPolicy>(c: usize) -> usize {
+    (<P as AllocPolicy>::CAPS[c] / 2) as usize
+}
+
+/// Per-profile thread-cache engine hooks implemented by the macro-generated
+/// Tcache modules below (one concrete Tcache layout per profile).
+pub(crate) trait TcacheEngine: AllocPolicy {
+    /// # Safety
+    /// `c < SMALL_CLASSES` and is the class for `size`.
+    unsafe fn tcache_alloc_small(size: usize, c: usize) -> *mut u8;
+    /// # Safety
+    /// `ptr` is a live classical block of class `c`.
+    unsafe fn tcache_dealloc_small(ptr: *mut u8, size: usize, c: usize);
+    fn tcache_large_pop(size: usize, align: usize) -> Option<*mut u8>;
+    fn tcache_large_push(ptr: *mut u8, size: usize, align: usize) -> bool;
+    fn tcache_cached_bytes_current_thread() -> usize;
 }
 
 /// Immutable first 16 bytes of a page (written once before publication).
@@ -321,7 +286,7 @@ fn chain_mask(block: usize) -> usize {
 }
 
 #[inline(always)]
-unsafe fn next_of(block: usize) -> usize {
+pub(crate) unsafe fn next_of(block: usize) -> usize {
     // SAFETY: caller guarantees `block` is a free block (>= 16 bytes, 16-aligned).
     let raw = unsafe { *(block as *const usize) };
     #[cfg(feature = "hardening")]
@@ -344,7 +309,7 @@ unsafe fn next_of(block: usize) -> usize {
 }
 
 #[inline(always)]
-unsafe fn set_next(block: usize, next: usize) {
+pub(crate) unsafe fn set_next(block: usize, next: usize) {
     #[cfg(feature = "hardening")]
     let stored = if next == 0 {
         0
@@ -396,7 +361,7 @@ unsafe fn set_chain_link(block: usize, next: usize) {
     unsafe { *((block + core::mem::size_of::<usize>()) as *mut usize) = stored }
 }
 
-fn lock<T>(m: &ForkMutex<T>) -> ForkMutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &ForkMutex<T>) -> ForkMutexGuard<'_, T> {
     #[cfg(feature = "profile")]
     crate::profile::note_central_lock();
     m.lock()
@@ -407,7 +372,8 @@ static PAGES_CARVED: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 
 // ------------------------------------------------------------ central lists
 
-struct Central {
+#[allow(dead_code)]
+pub(crate) struct Central {
     /// Stack of full chains (each `batch(c)` blocks), linked through word 1.
     chains: usize,
     num_chains: usize,
@@ -451,7 +417,7 @@ pub(crate) unsafe fn atfork_parent() {
 
 #[cfg(feature = "hardening")]
 #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
-unsafe fn rekey_next_list(mut node: usize, old_cookie: usize, new_cookie: usize) {
+pub(crate) unsafe fn rekey_next_list(mut node: usize, old_cookie: usize, new_cookie: usize) {
     while node != 0 {
         // SAFETY: `node` is a valid free block on an exclusive list during fork/test.
         let raw = unsafe { *(node as *const usize) };
@@ -525,16 +491,7 @@ unsafe fn reseed_hardening_cookie_after_fork() {
         }
     }
     HARDENING_COOKIE.store(new, Release);
-    let _ = TC.try_with(|cell| {
-        // SAFETY: single-threaded fork child; rekey calling thread's own Tcache.
-        // Re-key every list defensively regardless of state: DEAD threads can
-        // retain a partially drained bin and FRESH is empty but harmless.
-        let tc = unsafe { &mut *cell.get() };
-        for c in 0..SMALL_CLASSES {
-            unsafe { rekey_next_list(tc.bins[c].head, old, new) };
-            unsafe { rekey_next_list(tc.spares[c], old, new) };
-        }
-    });
+    unsafe { fork_rekey_all_tcaches(old, new) };
 }
 
 #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
@@ -645,9 +602,9 @@ unsafe fn avail_remove(central: &mut Central, base: usize) {
 }
 
 /// Allocate and initialize a fresh 64 KiB page for class `c` (caller holds `CENTRAL[c]`).
-fn new_page(c: usize) -> Option<usize> {
-    // SAFETY: returns a 64 KiB-aligned page base from `os::alloc_small_page`.
-    let base_ptr = os::alloc_small_page();
+fn new_page_for<P: AllocPolicy>(c: usize) -> Option<usize> {
+    // SAFETY: returns a 64 KiB-aligned page base from `os::alloc_small_page_for`.
+    let base_ptr = os::alloc_small_page_for::<P>();
     if base_ptr.is_null() {
         return None;
     }
@@ -691,6 +648,11 @@ fn new_page(c: usize) -> Option<usize> {
     Some(base)
 }
 
+#[cfg(test)]
+fn new_page(c: usize) -> Option<usize> {
+    new_page_for::<crate::Yimalloc>(c)
+}
+
 unsafe fn reset_page_empty(base: usize) {
     let full = page_full_addr(base);
     let hdr = unsafe { core::ptr::read(full as *const PageHdr) };
@@ -720,7 +682,7 @@ unsafe fn reset_page_empty(base: usize) {
 /// Caller holds `CENTRAL[c]` lock. Any excess empty pages are prepended to
 /// `unmap_head` (linked via `PageMeta::next_avail`) so the caller can unmap
 /// them via [`unmap_pages`] *after* releasing `CENTRAL[c]`.
-unsafe fn return_blocks_to_pages(
+pub(crate) unsafe fn return_blocks_to_pages(
     central: &mut Central,
     mut head: usize,
     c: usize,
@@ -772,7 +734,7 @@ unsafe fn return_blocks_to_pages(
 /// returning the total number of bytes unmapped (`PAGE_SIZE` per page).
 #[cold]
 #[inline(never)]
-unsafe fn unmap_pages_count(mut head: usize) -> usize {
+unsafe fn unmap_pages_count_for<P: AllocPolicy>(mut head: usize) -> usize {
     let mut freed = 0usize;
     while head != 0 {
         #[cfg(feature = "profile")]
@@ -782,7 +744,7 @@ unsafe fn unmap_pages_count(mut head: usize) -> usize {
         // SAFETY: `in_use == 0`, unlinked from `avail_head` and `empty_page`.
         unsafe {
             core::ptr::addr_of_mut!((*(page_full_addr(head) as *mut PageHdr)).magic).write(0);
-            os::free_small_page(head as *mut u8);
+            os::free_small_page_for::<P>(head as *mut u8);
         }
         freed += PAGE_SIZE;
         head = next;
@@ -793,8 +755,12 @@ unsafe fn unmap_pages_count(mut head: usize) -> usize {
 /// Unmap empty pages collected by `return_blocks_to_pages` without holding `CENTRAL[c]`.
 #[cold]
 #[inline(never)]
+pub(crate) unsafe fn unmap_pages_for<P: AllocPolicy>(head: usize) {
+    let _ = unsafe { unmap_pages_count_for::<P>(head) };
+}
+
 unsafe fn unmap_pages(head: usize) {
-    let _ = unsafe { unmap_pages_count(head) };
+    unsafe { unmap_pages_for::<crate::Yimalloc>(head) }
 }
 
 /// Release every reclaimable page back to the OS (`TRANSFER` shards, `central.chains`,
@@ -804,7 +770,7 @@ unsafe fn unmap_pages(head: usize) {
 /// shard so concurrent producers cannot starve `purge()`), then `CENTRAL[c]` locks
 /// are visited one at a time in ascending class order (`atfork_prepare` order).
 /// Emptied pages are queued under `CENTRAL[c]` and unmapped after releasing the lock.
-pub(crate) fn purge_central() -> usize {
+pub(crate) fn purge_central_for<P: AllocPolicy>() -> usize {
     let mut freed = 0usize;
     for c in 0..SMALL_CLASSES {
         let mut ring_chains = 0usize;
@@ -852,9 +818,13 @@ pub(crate) fn purge_central() -> usize {
                 unmap = page;
             }
         }
-        freed += unsafe { unmap_pages_count(unmap) };
+        freed += unsafe { unmap_pages_count_for::<P>(unmap) };
     }
     freed
+}
+
+pub(crate) fn purge_central() -> usize {
+    purge_central_for::<crate::Yimalloc>()
 }
 
 const TRANSFER_SHARDS: usize = 4;
@@ -917,14 +887,14 @@ static TRANSFER: [[TransferShard; TRANSFER_SHARDS]; SMALL_CLASSES] =
 static NEXT_SHARD_HINT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
-fn shard_hint(tc: &mut Tcache) -> usize {
-    let h = tc.shard;
+pub(crate) fn shard_hint(shard: &mut u8) -> usize {
+    let h = *shard;
     if h != u8::MAX {
         h as usize
     } else {
         let assigned = NEXT_SHARD_HINT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
             & (TRANSFER_SHARDS - 1);
-        tc.shard = assigned as u8;
+        *shard = assigned as u8;
         assigned
     }
 }
@@ -980,12 +950,13 @@ fn transfer_pop(c: usize, hint: usize) -> Option<usize> {
 
 /// Lock-free push of one full `batch(c)` chain into a non-full transfer shard.
 #[inline]
-fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
+fn transfer_push_for<P: AllocPolicy>(c: usize, hint: usize, chain: usize) -> bool {
     #[cfg(feature = "profile")]
     crate::profile::note_transfer_push();
     use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let shards = &TRANSFER[c];
-    let limit = (MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS) as isize;
+    let limit =
+        (<P as AllocPolicy>::MAX_CHAINS[c] / TRANSFER_SHARDS).clamp(1, MAX_SHARD_CHAINS) as isize;
     for step in 0..TRANSFER_SHARDS {
         let shard = &shards[(hint + step) & (TRANSFER_SHARDS - 1)];
         let mut spins = 0u32;
@@ -1026,14 +997,15 @@ fn transfer_push(c: usize, hint: usize, chain: usize) -> bool {
 }
 
 /// Fetch up to `want` blocks of class `c` as a 0-terminated list.
-fn refill(c: usize, want: usize) -> (usize, usize) {
+pub(crate) fn refill_for<P: AllocPolicy>(c: usize, want: usize) -> (usize, usize) {
     #[cfg(feature = "profile")]
     crate::profile::note_refill();
     let stride = class_size(c);
+    let batch_c = batch_for::<P>(c);
     let mut central = lock(&CENTRAL[c].0);
 
     // 1) A whole chain: O(1).
-    if want == batch(c) && central.chains != 0 {
+    if want == batch_c && central.chains != 0 {
         let h = central.chains;
         // SAFETY: chain heads are free blocks of this class.
         central.chains = unsafe { chain_link(h) };
@@ -1080,7 +1052,7 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
     if central.chains != 0 {
         let h = central.chains;
         let need = want - n;
-        debug_assert!((1..=batch(c)).contains(&need), "refill: bad split length");
+        debug_assert!((1..=batch_c).contains(&need), "refill: bad split length");
         // SAFETY: a chain holds `batch(c) >= need` linked free blocks.
         unsafe {
             central.chains = chain_link(h);
@@ -1108,7 +1080,7 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
                 central.empty_page = 0;
                 p
             } else {
-                match new_page(c) {
+                match new_page_for::<P>(c) {
                     Some(p) => p,
                     None => return (head, n),
                 }
@@ -1154,6 +1126,34 @@ fn refill(c: usize, want: usize) -> (usize, usize) {
     }
 
     (head, n)
+}
+
+/// Push a detached chain back to lock-free `TRANSFER[c]`, `central.chains`, or
+/// owning pages under profile `P`.
+pub(crate) fn flush_chain_to_backend_for<P: AllocPolicy>(
+    c: usize,
+    chain: usize,
+    blocks: usize,
+    hint: usize,
+) {
+    let b = batch_for::<P>(c);
+    if blocks == b && transfer_push_for::<P>(c, hint, chain) {
+        return;
+    }
+    let mut unmap = 0usize;
+    {
+        let mut central = lock(&CENTRAL[c].0);
+        if blocks == b && central.num_chains < (<P as AllocPolicy>::MAX_CHAINS[c]).min(2) {
+            // SAFETY: `chain` is a full `batch(c)` chain we own.
+            unsafe { set_chain_link(chain, central.chains) };
+            central.chains = chain;
+            central.num_chains += 1;
+        } else {
+            // SAFETY: return blocks directly to owning 64 KiB pages.
+            unsafe { return_blocks_to_pages(&mut central, chain, c, &mut unmap) };
+        }
+    }
+    unsafe { unmap_pages_for::<P>(unmap) };
 }
 
 // ------------------------------------------------------------- thread cache
@@ -1232,7 +1232,7 @@ fn next_epoch(tc: &mut Tcache) -> u32 {
 /// Bytes currently retained in this thread's classical caches (small bins +
 /// spares + large-block slots); 0 when the cache is FRESH or DEAD. Panic-free
 /// during TLS teardown (`try_with`) and computed without touching the hot paths.
-pub(crate) fn cached_bytes_current_thread() -> usize {
+fn cached_bytes_current_thread_impl() -> usize {
     TC.try_with(|cell| {
         // SAFETY: reads this thread's own cache state only.
         let tc = unsafe { &*cell.get() };
@@ -1352,7 +1352,7 @@ fn large_cache_evict_and_push(t: *mut Tcache, ptr: *mut u8, size: usize, align: 
     for slot in &evicted[..n_evicted] {
         if let Ok(l) = Layout::from_size_align(slot.size, slot.align) {
             // SAFETY: slot holds a live `os::big_alloc` allocation with this layout.
-            unsafe { os::big_dealloc(slot.ptr as *mut u8, l) };
+            unsafe { os::big_dealloc_for::<crate::Yimalloc>(slot.ptr as *mut u8, l) };
         }
     }
     stored
@@ -1415,7 +1415,7 @@ fn stride_div(c: usize, off: usize) -> usize {
 
 #[cfg(feature = "hardening")]
 #[inline(always)]
-unsafe fn hardening_alloc_bit(
+pub(crate) unsafe fn hardening_alloc_bit(
     addr: usize,
     c: usize,
 ) -> (&'static core::sync::atomic::AtomicU64, u64) {
@@ -1477,7 +1477,7 @@ unsafe fn check_uaf_poison(addr: usize, bsize: usize) {
 }
 
 #[inline(always)]
-unsafe fn hardening_mark_alloc(addr: usize, c: usize) {
+pub(crate) unsafe fn hardening_mark_alloc(addr: usize, c: usize) {
     #[cfg(feature = "hardening")]
     {
         let (word, bit) = unsafe { hardening_alloc_bit(addr, c) };
@@ -1621,7 +1621,7 @@ unsafe fn alloc_slow_inner(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
     let want = if tc.state == DEAD { 1 } else { b };
     debug_assert!(want == 1 || want == b);
     if want == b {
-        let hint = shard_hint(tc);
+        let hint = shard_hint(&mut tc.shard);
         if let Some(h) = transfer_pop(c, hint) {
             let epoch = next_epoch(tc);
             if tc.bins[c].epoch == 0 {
@@ -1638,7 +1638,7 @@ unsafe fn alloc_slow_inner(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
             return h as *mut u8;
         }
     }
-    let (head, n) = refill(c, want);
+    let (head, n) = refill_for::<crate::Yimalloc>(c, want);
     if head == 0 {
         return core::ptr::null_mut();
     }
@@ -1666,27 +1666,8 @@ unsafe fn alloc_slow_inner(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
 
 /// Push a detached chain back to lock-free `TRANSFER[c]`, `central.chains`, or owning pages.
 fn flush_chain_to_backend(tc: &mut Tcache, c: usize, chain: usize, blocks: usize) {
-    let b = batch(c);
-    if blocks == b {
-        let hint = shard_hint(tc);
-        if transfer_push(c, hint, chain) {
-            return;
-        }
-    }
-    let mut unmap = 0usize;
-    {
-        let mut central = lock(&CENTRAL[c].0);
-        if blocks == b && central.num_chains < MAX_CHAINS[c].min(2) {
-            // SAFETY: `chain` is a full `batch(c)` chain we own.
-            unsafe { set_chain_link(chain, central.chains) };
-            central.chains = chain;
-            central.num_chains += 1;
-        } else {
-            // SAFETY: return blocks directly to owning 64 KiB pages.
-            unsafe { return_blocks_to_pages(&mut central, chain, c, &mut unmap) };
-        }
-    }
-    unsafe { unmap_pages(unmap) };
+    let hint = shard_hint(&mut tc.shard);
+    flush_chain_to_backend_for::<crate::Yimalloc>(c, chain, blocks, hint);
 }
 
 #[cold]
@@ -1818,7 +1799,7 @@ fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
             unsafe { return_blocks_to_pages(&mut central, spare, c, &mut unmap) };
         }
     }
-    unsafe { unmap_pages(unmap) };
+    unsafe { unmap_pages_for::<crate::Yimalloc>(unmap) };
 }
 
 /// Slow-path budget enforcement: evict cold caches (excluding `skip_class`) in
@@ -2020,7 +2001,7 @@ fn thread_exit() {
     for slot in large {
         if slot.ptr != 0 {
             if let Ok(l) = Layout::from_size_align(slot.size, slot.align) {
-                unsafe { os::big_dealloc(slot.ptr as *mut u8, l) };
+                unsafe { os::big_dealloc_for::<crate::Yimalloc>(slot.ptr as *mut u8, l) };
             }
         }
     }
@@ -2043,8 +2024,864 @@ mod exit_guard {
     }
 }
 
+/// Generate one concrete, monomorphized thread-cache engine for profile
+/// `$policy` with its own `Tcache` layout (`$large_slots` large slots) and
+/// compile-time budget knobs from [`AllocPolicy`]. All engines share the
+/// process-global `CENTRAL` / `TRANSFER` / OS pools, so only one profile
+/// allocator may be active per process (documented invariant).
+macro_rules! define_tcache_engine {
+    ($policy:ty, $large_slots:literal) => {
+        const LARGE_SLOTS: usize = $large_slots;
+        const _: () =
+            assert!(LARGE_SLOTS == <$policy as crate::profiles::AllocPolicy>::LARGE_SLOTS);
+        const TCACHE_LARGE_BUDGET: usize =
+            <$policy as crate::profiles::AllocPolicy>::TCACHE_LARGE_BUDGET;
+        const TCACHE_BIN_BUDGET: usize =
+            <$policy as crate::profiles::AllocPolicy>::TCACHE_BIN_BUDGET;
+        const CAPS: [u32; crate::classical::SMALL_CLASSES] =
+            <$policy as crate::profiles::AllocPolicy>::CAPS;
+
+        #[inline]
+        fn batch(c: usize) -> usize {
+            (CAPS[c] / 2) as usize
+        }
+
+        #[derive(Clone, Copy)]
+        struct Bin {
+            head: usize,
+            /// Remaining push slots before calling `flush_slow`.
+            space: u32,
+            /// Monotonic slow-path tick when this bin was last touched (`0` = disarmed).
+            epoch: u32,
+        }
+
+        #[derive(Clone, Copy)]
+        struct LargeSlot {
+            ptr: usize,
+            size: usize,
+            align: usize,
+        }
+
+        impl LargeSlot {
+            const EMPTY: Self = Self {
+                ptr: 0,
+                size: 0,
+                align: 0,
+            };
+        }
+
+        const FRESH: u8 = 0;
+        const ARMED: u8 = 1;
+        const DEAD: u8 = 2;
+
+        struct Tcache {
+            bins: [Bin; crate::classical::SMALL_CLASSES],
+            spares: [usize; crate::classical::SMALL_CLASSES],
+            large: [LargeSlot; LARGE_SLOTS],
+            large_bytes: usize,
+            /// Conservative upper bound over armed bins and populated spares.
+            armed_bytes: usize,
+            large_cursor: usize,
+            epoch_clock: u32,
+            state: u8,
+            shard: u8,
+        }
+
+        std::thread_local! {
+            static TC: core::cell::UnsafeCell<Tcache> = const {
+                core::cell::UnsafeCell::new(Tcache {
+                    bins: [Bin { head: 0, space: 0, epoch: 0 };
+                        crate::classical::SMALL_CLASSES],
+                    spares: [0; crate::classical::SMALL_CLASSES],
+                    large: [LargeSlot::EMPTY; LARGE_SLOTS],
+                    large_bytes: 0,
+                    armed_bytes: 0,
+                    large_cursor: 0,
+                    epoch_clock: 0,
+                    state: FRESH,
+                    shard: u8::MAX,
+                })
+            };
+        }
+
+        #[inline(always)]
+        fn tcache() -> *mut Tcache {
+            TC.with(|cell| cell.get())
+        }
+
+        #[cfg(test)]
+        pub(crate) const fn test_large_slots() -> usize {
+            LARGE_SLOTS
+        }
+
+        #[cfg(test)]
+        pub(crate) const fn test_tcache_size() -> usize {
+            core::mem::size_of::<Tcache>()
+        }
+
+        #[inline]
+        fn next_epoch(tc: &mut Tcache) -> u32 {
+            let e = tc.epoch_clock.wrapping_add(1);
+            let e = if e == 0 { 1 } else { e };
+            tc.epoch_clock = e;
+            e
+        }
+
+        /// Bytes currently retained in this profile's thread cache (same
+        /// semantics as the default engine helper).
+        pub(crate) fn cached_bytes_current_thread_impl() -> usize {
+            TC.try_with(|cell| {
+                // SAFETY: reads this thread's own cache state only.
+                let tc = unsafe { &*cell.get() };
+                if tc.state == FRESH || tc.state == DEAD {
+                    0
+                } else {
+                    let mut bytes = tc.large_bytes;
+                    for c in 0..crate::classical::SMALL_CLASSES {
+                        let b = batch(c);
+                        let bin = &tc.bins[c];
+                        let mut blocks = if bin.epoch != 0 {
+                            b.saturating_sub(bin.space as usize)
+                        } else {
+                            0
+                        };
+                        if tc.spares[c] != 0 {
+                            blocks += b;
+                        }
+                        if blocks != 0 {
+                            bytes += blocks * crate::class::class_size(c);
+                        }
+                    }
+                    bytes
+                }
+            })
+            .unwrap_or(0)
+        }
+
+        #[cfg(test)]
+        unsafe fn chain_blocks(mut head: usize) -> usize {
+            let mut n = 0usize;
+            while head != 0 {
+                n += 1;
+                // SAFETY: caller guarantees a well-formed free chain.
+                head = unsafe { crate::classical::next_of(head) };
+            }
+            n
+        }
+
+        /// Try popping an exact-layout large block from this profile's cache.
+        #[inline(always)]
+        pub(crate) fn large_cache_pop(size: usize, align: usize) -> Option<*mut u8> {
+            if cfg!(feature = "hardening") {
+                #[cfg(feature = "profile")]
+                crate::profile::note_large_cache_miss();
+                return None;
+            }
+            let tc = unsafe { &mut *tcache() };
+            for slot in &mut tc.large {
+                if slot.ptr != 0 && slot.size == size && slot.align == align {
+                    let p = slot.ptr as *mut u8;
+                    tc.large_bytes -= size;
+                    *slot = LargeSlot::EMPTY;
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_large_cache_hit();
+                    return Some(p);
+                }
+            }
+            #[cfg(feature = "profile")]
+            crate::profile::note_large_cache_miss();
+            None
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn large_cache_evict_and_push(
+            t: *mut Tcache,
+            ptr: *mut u8,
+            size: usize,
+            align: usize,
+        ) -> bool {
+            let mut evicted = [LargeSlot::EMPTY; LARGE_SLOTS];
+            let mut n_evicted = 0usize;
+            let stored = {
+                let tc = unsafe { &mut *t };
+                let mut empty_idx = None;
+                for (i, slot) in tc.large.iter().enumerate() {
+                    if slot.ptr == 0 {
+                        empty_idx = Some(i);
+                        break;
+                    }
+                }
+                for _ in 0..LARGE_SLOTS {
+                    let idx = tc.large_cursor % LARGE_SLOTS;
+                    tc.large_cursor = tc.large_cursor.wrapping_add(1);
+                    let slot = tc.large[idx];
+                    if slot.ptr != 0 {
+                        tc.large[idx] = LargeSlot::EMPTY;
+                        tc.large_bytes -= slot.size;
+                        evicted[n_evicted] = slot;
+                        n_evicted += 1;
+                        if empty_idx.is_none() {
+                            empty_idx = Some(idx);
+                        }
+                        if tc.large_bytes + size <= TCACHE_LARGE_BUDGET {
+                            break;
+                        }
+                    }
+                }
+                if tc.large_bytes + size <= TCACHE_LARGE_BUDGET {
+                    if let Some(i) = empty_idx {
+                        tc.large[i] = LargeSlot {
+                            ptr: ptr as usize,
+                            size,
+                            align,
+                        };
+                        tc.large_bytes += size;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            for slot in &evicted[..n_evicted] {
+                if let Ok(l) = core::alloc::Layout::from_size_align(slot.size, slot.align) {
+                    // SAFETY: slot holds a live `os::big_alloc` allocation.
+                    unsafe {
+                        crate::os::big_dealloc_for::<$policy>(slot.ptr as *mut u8, l);
+                    }
+                }
+            }
+            stored
+        }
+
+        /// Try caching a freed large block; returns `true` if retained.
+        #[inline(always)]
+        pub(crate) fn large_cache_push(ptr: *mut u8, size: usize, align: usize) -> bool {
+            #[cfg(feature = "profile")]
+            crate::profile::note_large_cache_push();
+            if cfg!(feature = "hardening") || size > TCACHE_LARGE_BUDGET {
+                return false;
+            }
+            let t = tcache();
+            if unsafe { (*t).state } == FRESH {
+                unsafe { try_arm(t) };
+            }
+            let tc = unsafe { &mut *t };
+            if tc.state == DEAD {
+                return false;
+            }
+            if tc.large_bytes + size <= TCACHE_LARGE_BUDGET {
+                for slot in &mut tc.large {
+                    if slot.ptr == 0 {
+                        *slot = LargeSlot {
+                            ptr: ptr as usize,
+                            size,
+                            align,
+                        };
+                        tc.large_bytes += size;
+                        return true;
+                    }
+                }
+            }
+            large_cache_evict_and_push(t, ptr, size, align)
+        }
+
+        /// Allocate one block of class `c`.
+        ///
+        /// # Safety
+        /// `c < SMALL_CLASSES`.
+        #[inline(always)]
+        pub(crate) unsafe fn alloc_small(size: usize, c: usize) -> *mut u8 {
+            debug_assert!(c < crate::classical::SMALL_CLASSES);
+            let t = tcache();
+            // SAFETY: `t` is this thread's cache; no other reference is live.
+            let tc = unsafe { &mut *t };
+            let bin = tc.bins.get_unchecked_mut(c);
+            let head = bin.head;
+            if head != 0 {
+                // SAFETY: cached blocks are free and store successor in word 0.
+                bin.head = unsafe { crate::classical::next_of(head) };
+                bin.space += 1;
+                unsafe { crate::classical::hardening_mark_alloc(head, c) };
+                crate::stats::note_alloc(size);
+                return head as *mut u8;
+            }
+            // SAFETY: same preconditions.
+            unsafe { alloc_slow(t, size, c) }
+        }
+
+        /// Free a block of class `c` from any thread.
+        ///
+        /// # Safety
+        /// `ptr` is a live block of class `c` produced by this profile engine.
+        #[inline(always)]
+        pub(crate) unsafe fn dealloc_small(ptr: *mut u8, size: usize, c: usize) {
+            debug_assert!(c < crate::classical::SMALL_CLASSES);
+            #[cfg(any(debug_assertions, feature = "hardening"))]
+            crate::classical::debug_check(ptr, c);
+            #[cfg(feature = "hardening")]
+            unsafe {
+                let (word, bit) = crate::classical::hardening_alloc_bit(ptr as usize, c);
+                let old = word.fetch_and(!bit, core::sync::atomic::Ordering::Release);
+                assert_ne!(old & bit, 0, "yimalloc hardening: double-free");
+                let bsize = crate::class::class_size(c);
+                if bsize > 16 {
+                    core::ptr::write_bytes(ptr.add(16), 0xDF, bsize - 16);
+                }
+            }
+            let t = tcache();
+            // SAFETY: see `alloc_small`.
+            let tc = unsafe { &mut *t };
+            let bin = tc.bins.get_unchecked_mut(c);
+            #[cfg(all(debug_assertions, not(feature = "hardening")))]
+            {
+                let mut node = bin.head;
+                let mut steps = 0usize;
+                let cap = CAPS[c] as usize;
+                while node != 0 && steps <= cap {
+                    assert_ne!(
+                        node, ptr as usize,
+                        "classical double free (block already on this thread's free list)"
+                    );
+                    node = unsafe { crate::classical::next_of(node) };
+                    steps += 1;
+                }
+            }
+            // SAFETY: the block is being freed; word 0 becomes our intrusive link.
+            unsafe { crate::classical::set_next(ptr as usize, bin.head) };
+            bin.head = ptr as usize;
+            let (next_space, underflow) = bin.space.overflowing_sub(1);
+            bin.space = next_space;
+            crate::stats::note_dealloc(size);
+            if underflow {
+                #[cfg(feature = "profile")]
+                crate::profile::note_dealloc_overflow();
+                unsafe { flush_slow(t, c) };
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn alloc_slow(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
+            let p = unsafe { alloc_slow_inner(t, size, c) };
+            if unsafe { (*t).armed_bytes } > TCACHE_BIN_BUDGET {
+                unsafe { flush_coldest(t, c) };
+            }
+            p
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn alloc_slow_inner(t: *mut Tcache, size: usize, c: usize) -> *mut u8 {
+            #[cfg(feature = "profile")]
+            crate::profile::note_alloc_slow();
+            if unsafe { (*t).state } == FRESH {
+                unsafe { try_arm(t) };
+            }
+            let tc = unsafe { &mut *t };
+            let b = batch(c);
+            let spare = tc.spares[c];
+            if spare != 0 {
+                tc.spares[c] = 0;
+                let epoch = next_epoch(tc);
+                let bin = &mut tc.bins[c];
+                debug_assert!(bin.head == 0);
+                if bin.epoch != 0 {
+                    tc.armed_bytes -= b * crate::class::class_size(c);
+                }
+                // SAFETY: `spare` is a non-empty `batch(c)` list of free blocks.
+                tc.bins[c].head = unsafe { crate::classical::next_of(spare) };
+                tc.bins[c].space = 1;
+                tc.bins[c].epoch = epoch;
+                unsafe { crate::classical::hardening_mark_alloc(spare, c) };
+                crate::stats::note_alloc(size);
+                return spare as *mut u8;
+            }
+            let want = if tc.state == DEAD { 1 } else { b };
+            debug_assert!(want == 1 || want == b);
+            if want == b {
+                let hint = crate::classical::shard_hint(&mut tc.shard);
+                if let Some(h) = crate::classical::transfer_pop(c, hint) {
+                    let epoch = next_epoch(tc);
+                    if tc.bins[c].epoch == 0 {
+                        tc.armed_bytes += b * crate::class::class_size(c);
+                    }
+                    let bin = &mut tc.bins[c];
+                    debug_assert!(bin.head == 0);
+                    // SAFETY: every chain in TRANSFER holds `batch(c) >= 2` blocks.
+                    bin.head = unsafe { crate::classical::next_of(h) };
+                    bin.space = 1;
+                    bin.epoch = epoch;
+                    unsafe { crate::classical::hardening_mark_alloc(h, c) };
+                    crate::stats::note_alloc(size);
+                    return h as *mut u8;
+                }
+            }
+            let (head, n) = crate::classical::refill_for::<$policy>(c, want);
+            if head == 0 {
+                return core::ptr::null_mut();
+            }
+            if tc.state == DEAD {
+                let bin = &mut tc.bins[c];
+                debug_assert!(bin.head == 0);
+                bin.head = unsafe { crate::classical::next_of(head) };
+                bin.space = 0;
+                bin.epoch = 0;
+            } else {
+                let epoch = next_epoch(tc);
+                if tc.bins[c].epoch == 0 {
+                    tc.armed_bytes += b * crate::class::class_size(c);
+                }
+                let bin = &mut tc.bins[c];
+                debug_assert!(bin.head == 0);
+                bin.head = unsafe { crate::classical::next_of(head) };
+                bin.space = (b - (n - 1)) as u32;
+                bin.epoch = epoch;
+            }
+            unsafe { crate::classical::hardening_mark_alloc(head, c) };
+            crate::stats::note_alloc(size);
+            head as *mut u8
+        }
+
+        /// Push a detached chain back through the shared backend under `$policy`.
+        fn flush_chain_to_backend(tc: &mut Tcache, c: usize, chain: usize, blocks: usize) {
+            let hint = crate::classical::shard_hint(&mut tc.shard);
+            crate::classical::flush_chain_to_backend_for::<$policy>(c, chain, blocks, hint);
+        }
+
+        #[cold]
+        #[inline(never)]
+        unsafe fn flush_slow(t: *mut Tcache, c: usize) {
+            #[cfg(feature = "profile")]
+            crate::profile::note_flush_slow();
+            if unsafe { (*t).state } == FRESH {
+                let bin = unsafe { (*t).bins.get_unchecked_mut(c) };
+                let pending = bin.head;
+                bin.head = 0;
+                bin.space = 0;
+                bin.epoch = 0;
+                unsafe { try_arm(t) };
+                let tc = unsafe { &mut *t };
+                if tc.state == ARMED {
+                    if pending != 0 {
+                        let b = batch(c);
+                        let epoch = next_epoch(tc);
+                        let bin = &mut tc.bins[c];
+                        debug_assert!(bin.head == 0 && bin.epoch == 0);
+                        // SAFETY: `pending` is the lone freed block.
+                        unsafe { crate::classical::set_next(pending, 0) };
+                        bin.head = pending;
+                        bin.space = (b - 1) as u32;
+                        bin.epoch = epoch;
+                        tc.armed_bytes += b * crate::class::class_size(c);
+                        if tc.armed_bytes > TCACHE_BIN_BUDGET {
+                            unsafe { flush_coldest(t, c) };
+                        }
+                    }
+                    return;
+                } else {
+                    if pending != 0 {
+                        unsafe { crate::classical::set_next(pending, 0) };
+                        let mut unmap = 0usize;
+                        {
+                            let mut central =
+                                crate::classical::lock(&crate::classical::CENTRAL[c].0);
+                            unsafe {
+                                crate::classical::return_blocks_to_pages(
+                                    &mut central,
+                                    pending,
+                                    c,
+                                    &mut unmap,
+                                );
+                            }
+                        }
+                        unsafe {
+                            crate::classical::unmap_pages_for::<$policy>(unmap);
+                        }
+                    }
+                    drain_bin_to_pages(tc, c);
+                    return;
+                }
+            }
+            let tc = unsafe { &mut *t };
+            if tc.state == DEAD {
+                drain_bin_to_pages(tc, c);
+                return;
+            }
+            if tc.bins[c].space != u32::MAX {
+                return;
+            }
+            let b = batch(c);
+            if tc.bins[c].epoch == 0 {
+                let epoch = next_epoch(tc);
+                let bin = &mut tc.bins[c];
+                debug_assert!(unsafe { crate::classical::next_of(bin.head) } == 0);
+                bin.space = (b - 1) as u32;
+                bin.epoch = epoch;
+                tc.armed_bytes += b * crate::class::class_size(c);
+                if tc.armed_bytes > TCACHE_BIN_BUDGET {
+                    unsafe { flush_coldest(t, c) };
+                }
+                return;
+            }
+
+            let epoch = next_epoch(tc);
+            let bin = &mut tc.bins[c];
+            let keep_head = bin.head;
+            let chain = unsafe { crate::classical::next_of(keep_head) };
+            unsafe { crate::classical::set_next(keep_head, 0) };
+            bin.head = keep_head;
+            bin.space = (b - 1) as u32;
+            bin.epoch = epoch;
+
+            if tc.spares[c] == 0 {
+                if tc.armed_bytes + b * crate::class::class_size(c) <= TCACHE_BIN_BUDGET {
+                    tc.spares[c] = chain;
+                    tc.armed_bytes += b * crate::class::class_size(c);
+                } else {
+                    flush_chain_to_backend(tc, c, chain, b);
+                }
+                return;
+            }
+            let to_flush = tc.spares[c];
+            tc.spares[c] = chain;
+            flush_chain_to_backend(tc, c, to_flush, b);
+            if tc.armed_bytes > TCACHE_BIN_BUDGET {
+                unsafe { flush_coldest(t, c) };
+            }
+        }
+
+        fn drain_bin_to_pages(tc: &mut Tcache, c: usize) {
+            let head = tc.bins[c].head;
+            let spare = tc.spares[c];
+            let was_armed = tc.bins[c].epoch != 0;
+            tc.bins[c].head = 0;
+            tc.bins[c].space = 0;
+            tc.bins[c].epoch = 0;
+            tc.spares[c] = 0;
+            if tc.state != DEAD {
+                let cap = batch(c) * crate::class::class_size(c);
+                if was_armed {
+                    tc.armed_bytes -= cap;
+                }
+                if spare != 0 {
+                    tc.armed_bytes -= cap;
+                }
+            }
+            if head == 0 && spare == 0 {
+                return;
+            }
+            let mut unmap = 0usize;
+            {
+                let mut central = crate::classical::lock(&crate::classical::CENTRAL[c].0);
+                if head != 0 {
+                    unsafe {
+                        crate::classical::return_blocks_to_pages(&mut central, head, c, &mut unmap);
+                    }
+                }
+                if spare != 0 {
+                    unsafe {
+                        crate::classical::return_blocks_to_pages(
+                            &mut central,
+                            spare,
+                            c,
+                            &mut unmap,
+                        );
+                    }
+                }
+            }
+            unsafe { crate::classical::unmap_pages_for::<$policy>(unmap) };
+        }
+
+        /// Slow-path budget enforcement for this profile's budget.
+        ///
+        /// # Safety
+        /// `t` must be this thread's cache; no `CENTRAL` locks held.
+        #[cold]
+        #[inline(never)]
+        unsafe fn flush_coldest(t: *mut Tcache, skip_class: usize) {
+            #[cfg(feature = "profile")]
+            crate::profile::note_flush_coldest();
+            let tc = unsafe { &mut *t };
+            if tc.state != ARMED {
+                return;
+            }
+            while tc.armed_bytes > TCACHE_BIN_BUDGET {
+                let clock = tc.epoch_clock;
+                let mut best_spare = usize::MAX;
+                let mut best_spare_age = 0u32;
+                let mut best_empty = usize::MAX;
+                let mut best_empty_age = 0u32;
+                let mut best_bin = usize::MAX;
+                let mut best_bin_age = 0u32;
+
+                for c in 0..crate::classical::SMALL_CLASSES {
+                    if c == skip_class {
+                        continue;
+                    }
+                    let bin = &tc.bins[c];
+                    let epoch = bin.epoch;
+                    let age = if epoch == 0 {
+                        u32::MAX
+                    } else {
+                        clock.wrapping_sub(epoch)
+                    };
+                    if tc.spares[c] != 0 && (best_spare == usize::MAX || age >= best_spare_age) {
+                        best_spare = c;
+                        best_spare_age = age;
+                    }
+                    if epoch != 0 {
+                        if bin.head == 0 {
+                            if best_empty == usize::MAX || age >= best_empty_age {
+                                best_empty = c;
+                                best_empty_age = age;
+                            }
+                        } else if best_bin == usize::MAX || age >= best_bin_age {
+                            best_bin = c;
+                            best_bin_age = age;
+                        }
+                    }
+                }
+
+                if best_spare != usize::MAX {
+                    let c = best_spare;
+                    let b = batch(c);
+                    let chain = tc.spares[c];
+                    tc.spares[c] = 0;
+                    tc.armed_bytes -= b * crate::class::class_size(c);
+                    flush_chain_to_backend(tc, c, chain, b);
+                } else if best_empty != usize::MAX {
+                    let c = best_empty;
+                    tc.bins[c].space = 0;
+                    tc.bins[c].epoch = 0;
+                    tc.armed_bytes -= batch(c) * crate::class::class_size(c);
+                } else if best_bin != usize::MAX {
+                    let c = best_bin;
+                    let b = batch(c);
+                    let head = tc.bins[c].head;
+                    let blocks = b - tc.bins[c].space as usize;
+                    tc.bins[c].head = 0;
+                    tc.bins[c].space = 0;
+                    tc.bins[c].epoch = 0;
+                    tc.armed_bytes -= b * crate::class::class_size(c);
+                    flush_chain_to_backend(tc, c, head, blocks);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        /// Test-only accounting check for this profile's cache.
+        #[cfg(test)]
+        #[allow(dead_code)]
+        pub(crate) fn check_tcache_accounting() {
+            let t = tcache();
+            // SAFETY: current thread's cache; single-threaded test use.
+            let tc = unsafe { &*t };
+            assert!(tc.state == ARMED, "accounting check on a non-ARMED tcache");
+            let mut expected_armed = 0usize;
+            for c in 0..crate::classical::SMALL_CLASSES {
+                let b = batch(c);
+                let bin = &tc.bins[c];
+                if bin.epoch == 0 {
+                    assert_eq!(bin.head, 0);
+                    assert_eq!(bin.space, 0);
+                } else {
+                    assert!((bin.space as usize) <= b);
+                    let actual = unsafe { chain_blocks(bin.head) };
+                    assert_eq!(actual, b - bin.space as usize);
+                    expected_armed += b * crate::class::class_size(c);
+                }
+                if tc.spares[c] != 0 {
+                    let spare_n = unsafe { chain_blocks(tc.spares[c]) };
+                    assert_eq!(spare_n, b);
+                    expected_armed += b * crate::class::class_size(c);
+                }
+            }
+            assert_eq!(expected_armed, tc.armed_bytes);
+            let mut large_bytes = 0usize;
+            for slot in &tc.large {
+                large_bytes += slot.size;
+            }
+            assert_eq!(large_bytes, tc.large_bytes);
+        }
+
+        /// Arm this profile's cache before forming any `&mut Tcache` reference.
+        ///
+        /// # Safety
+        /// `t` must be this thread's cache in `FRESH` state.
+        unsafe fn try_arm(t: *mut Tcache) {
+            #[cfg(feature = "profile")]
+            crate::profile::note_try_arm();
+            unsafe { (*t).state = DEAD };
+            crate::fork_support::maybe_install();
+            if exit_guard::arm() {
+                let tc = unsafe { &mut *t };
+                for (c, bin) in tc.bins.iter().enumerate() {
+                    debug_assert_eq!(bin.head, 0, "try_arm: bin {c} not empty");
+                    debug_assert_eq!(bin.space, 0, "try_arm: bin {c} nonzero space");
+                    debug_assert_eq!(bin.epoch, 0, "try_arm: bin {c} armed");
+                }
+                tc.armed_bytes = 0;
+                tc.epoch_clock = 0;
+                tc.state = ARMED;
+            }
+        }
+
+        /// Called by this profile's exit guard: drain caches and run uncached.
+        fn thread_exit() {
+            let t = tcache();
+            #[cfg(feature = "profile")]
+            {
+                let cached_bytes = {
+                    let tc = unsafe { &*t };
+                    tc.armed_bytes.saturating_add(tc.large_bytes)
+                };
+                crate::profile::note_thread_exit_drains();
+                crate::profile::note_thread_exit_cached_bytes(cached_bytes);
+            }
+            let large = {
+                let tc = unsafe { &mut *t };
+                tc.state = DEAD;
+                for c in 0..crate::classical::SMALL_CLASSES {
+                    drain_bin_to_pages(tc, c);
+                }
+                tc.armed_bytes = 0;
+                let saved = tc.large;
+                tc.large = [LargeSlot::EMPTY; LARGE_SLOTS];
+                tc.large_bytes = 0;
+                saved
+            };
+            for slot in large {
+                if slot.ptr != 0 {
+                    if let Ok(l) = core::alloc::Layout::from_size_align(slot.size, slot.align) {
+                        unsafe {
+                            crate::os::big_dealloc_for::<$policy>(slot.ptr as *mut u8, l);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod exit_guard {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    super::thread_exit();
+                    #[cfg(feature = "profile")]
+                    crate::profile::flush_current_thread_on_exit();
+                }
+            }
+            std::thread_local! {
+                static GUARD: Guard = const { Guard };
+            }
+            pub(super) fn arm() -> bool {
+                GUARD.try_with(|_| {}).is_ok()
+            }
+        }
+
+        #[cfg(feature = "hardening")]
+        #[allow(dead_code)]
+        pub(crate) unsafe fn fork_rekey_tcache_links(old: usize, new: usize) {
+            let _ = TC.try_with(|cell| {
+                // SAFETY: single-threaded fork child; rekey own Tcache.
+                let tc = unsafe { &mut *cell.get() };
+                for c in 0..crate::classical::SMALL_CLASSES {
+                    unsafe { crate::classical::rekey_next_list(tc.bins[c].head, old, new) };
+                    unsafe { crate::classical::rekey_next_list(tc.spares[c], old, new) };
+                }
+            });
+        }
+
+        impl crate::classical::TcacheEngine for $policy {
+            unsafe fn tcache_alloc_small(size: usize, c: usize) -> *mut u8 {
+                unsafe { alloc_small(size, c) }
+            }
+
+            unsafe fn tcache_dealloc_small(ptr: *mut u8, size: usize, c: usize) {
+                unsafe { dealloc_small(ptr, size, c) }
+            }
+
+            fn tcache_large_pop(size: usize, align: usize) -> Option<*mut u8> {
+                large_cache_pop(size, align)
+            }
+
+            fn tcache_large_push(ptr: *mut u8, size: usize, align: usize) -> bool {
+                large_cache_push(ptr, size, align)
+            }
+
+            fn tcache_cached_bytes_current_thread() -> usize {
+                cached_bytes_current_thread_impl()
+            }
+        }
+    };
+}
+
+// Default Yimalloc engine hooks (the concrete Tcache lives in this module).
+impl TcacheEngine for crate::Yimalloc {
+    unsafe fn tcache_alloc_small(size: usize, c: usize) -> *mut u8 {
+        unsafe { alloc_small(size, c) }
+    }
+
+    unsafe fn tcache_dealloc_small(ptr: *mut u8, size: usize, c: usize) {
+        unsafe { dealloc_small(ptr, size, c) }
+    }
+
+    fn tcache_large_pop(size: usize, align: usize) -> Option<*mut u8> {
+        large_cache_pop(size, align)
+    }
+
+    fn tcache_large_push(ptr: *mut u8, size: usize, align: usize) -> bool {
+        large_cache_push(ptr, size, align)
+    }
+
+    fn tcache_cached_bytes_current_thread() -> usize {
+        cached_bytes_current_thread_impl()
+    }
+}
+
+mod escape_agent_engine {
+    define_tcache_engine!(crate::profiles::EscapeAgent, 4);
+}
+
+mod fud_charts_app_engine {
+    define_tcache_engine!(crate::profiles::FudChartsApp, 12);
+}
+
+mod fud_charts_footprint_engine {
+    define_tcache_engine!(crate::profiles::FudChartsFootprint, 16);
+}
+
+/// Bytes retained in the calling thread's caches across the default engine and
+/// every profile engine. One-profile-per-process means at most one engine has
+/// an armed cache; untouched engines are `FRESH` and contribute 0.
+pub(crate) fn cached_bytes_current_thread() -> usize {
+    let mut bytes = cached_bytes_current_thread_impl();
+    bytes = bytes.saturating_add(escape_agent_engine::cached_bytes_current_thread_impl());
+    bytes = bytes.saturating_add(fud_charts_app_engine::cached_bytes_current_thread_impl());
+    bytes = bytes.saturating_add(fud_charts_footprint_engine::cached_bytes_current_thread_impl());
+    bytes
+}
+
+#[cfg(feature = "hardening")]
+unsafe fn fork_rekey_all_tcaches(old: usize, new: usize) {
+    let _ = TC.try_with(|cell| {
+        // SAFETY: single-threaded fork child; rekey calling thread's own Tcache.
+        let tc = unsafe { &mut *cell.get() };
+        for c in 0..SMALL_CLASSES {
+            unsafe { rekey_next_list(tc.bins[c].head, old, new) };
+            unsafe { rekey_next_list(tc.spares[c], old, new) };
+        }
+    });
+    unsafe { escape_agent_engine::fork_rekey_tcache_links(old, new) };
+    unsafe { fud_charts_app_engine::fork_rekey_tcache_links(old, new) };
+    unsafe { fud_charts_footprint_engine::fork_rekey_tcache_links(old, new) };
+}
+
 #[cfg(any(debug_assertions, feature = "hardening"))]
-fn debug_check(ptr: *mut u8, c: usize) {
+pub(crate) fn debug_check(ptr: *mut u8, c: usize) {
     let addr = ptr as usize;
     let base = addr & !(PAGE_SIZE - 1);
     // SAFETY: a classical block lies in a page whose immutable header lives at
@@ -2475,6 +3312,24 @@ mod tests {
     }
 
     #[test]
+    fn profile_tcache_layouts_are_distinct_and_default_matches() {
+        assert_eq!(LARGE_SLOTS, 8);
+        assert_eq!(escape_agent_engine::test_large_slots(), 4);
+        assert_eq!(fud_charts_app_engine::test_large_slots(), 12);
+        assert_eq!(fud_charts_footprint_engine::test_large_slots(), 16);
+        let default_size = core::mem::size_of::<Tcache>();
+        let ea = escape_agent_engine::test_tcache_size();
+        let app = fud_charts_app_engine::test_tcache_size();
+        let fp = fud_charts_footprint_engine::test_tcache_size();
+        assert_ne!(ea, default_size);
+        assert_ne!(app, default_size);
+        assert_ne!(fp, default_size);
+        assert_ne!(ea, app);
+        assert_ne!(ea, fp);
+        assert_ne!(app, fp);
+    }
+
+    #[test]
     fn tcache_cached_bytes_matches_bins_and_spares() {
         let _guard = locked();
         let sizes = [16usize, 48, 128, 1024, 8192];
@@ -2683,15 +3538,9 @@ mod tests {
         }
         let parked = || -> isize {
             let mut n = 0isize;
-            for shard in 0..TRANSFER_SHARDS {
-                let h = TRANSFER[idx][shard]
-                    .head
-                    .0
-                    .load(core::sync::atomic::Ordering::Acquire);
-                let t = TRANSFER[idx][shard]
-                    .tail
-                    .0
-                    .load(core::sync::atomic::Ordering::Acquire);
+            for shard in &TRANSFER[idx] {
+                let h = shard.head.0.load(core::sync::atomic::Ordering::Acquire);
+                let t = shard.tail.0.load(core::sync::atomic::Ordering::Acquire);
                 n += t.wrapping_sub(h) as isize;
             }
             n
