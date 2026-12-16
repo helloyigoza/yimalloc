@@ -33,6 +33,9 @@ default = []
 # Per-operation heap accounting (three atomics per alloc, three per free).
 # OFF by default: a global allocator must not pay for counters nobody reads.
 stats = []
+# Per-thread allocation histograms + slow-path counters with safe snapshot API.
+# OFF by default: zero code/overhead when disabled.
+profile = []
 hardening = []
 c-abi = []
 system-backing = []
@@ -85,6 +88,11 @@ harness = false
 [[bench]]
 name = "procon"
 path = "benches/procon.rs"
+harness = false
+
+[[bench]]
+name = "replay"
+path = "benches/replay.rs"
 harness = false
 
 [profile.release]

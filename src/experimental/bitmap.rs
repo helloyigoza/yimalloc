@@ -135,7 +135,7 @@ unsafe fn page_has_free(page: *mut u8) -> bool {
     }
     let nblocks = hdr.nblocks as usize;
     let mut first_block = 0usize;
-    for w in 0..MAX_WORDS {
+    for word_slot in hdr.words.iter() {
         if first_block >= nblocks {
             break;
         }
@@ -146,7 +146,7 @@ unsafe fn page_has_free(page: *mut u8) -> bool {
             (1u64 << in_range) - 1
         };
         // SAFETY: `words[w]` is an initialised atomic inside a live header.
-        let word = hdr.words[w].load(Ordering::SeqCst);
+        let word = word_slot.load(Ordering::SeqCst);
         if (!word) & mask != 0 {
             return true;
         }
@@ -553,11 +553,11 @@ unsafe fn new_page(idx: u8, stride: usize) -> *mut u8 {
     hdr.stride = stride as u32;
     hdr.data_off = DATA_OFFSET as u32;
     hdr.nblocks = nblocks as u32;
-    for w in 0..MAX_WORDS {
+    for (w, slot) in hdr.words.iter_mut().enumerate() {
         let word = initial_word(w, nblocks);
-        // SAFETY: `words` is an inline array inside the freshly allocated
-        // header; each element is written exactly once during initialisation.
-        core::ptr::write(&mut hdr.words[w], AtomicU64::new(word));
+        // SAFETY: `slot` is an inline array element inside the freshly
+        // allocated header; each element is written exactly once here.
+        core::ptr::write(slot, AtomicU64::new(word));
     }
     #[cfg(test)]
     ALLOCATED_PAGES.fetch_add(1, Ordering::Relaxed);
@@ -590,9 +590,9 @@ unsafe fn take_from_page(page: *mut u8) -> *mut u8 {
     let stride = hdr.stride as usize;
     let nblocks = hdr.nblocks as usize;
     let data = page.add(hdr.data_off as usize);
-    for w in 0..MAX_WORDS {
-        // SAFETY: `words[w]` is an initialised atomic inside a live page header.
-        let word_ptr: *const AtomicU64 = &hdr.words[w] as *const AtomicU64;
+    for (w, word_slot) in hdr.words.iter().enumerate() {
+        // SAFETY: `word_slot` is an initialised atomic inside a live page header.
+        let word_ptr: *const AtomicU64 = word_slot as *const AtomicU64;
         loop {
             // SAFETY: pointer points to an initialised AtomicU64.
             let cur = (*word_ptr).load(Ordering::Acquire);

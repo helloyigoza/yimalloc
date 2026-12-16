@@ -1230,6 +1230,8 @@ mod imp {
     }
 
     pub(crate) fn alloc_small_page() -> *mut u8 {
+        #[cfg(feature = "profile")]
+        crate::profile::note_small_page_alloc();
         maybe_decay_huge_cache();
         let mut pool = lock(&SMALL_POOL);
         let len = pool.segs.len;
@@ -1314,6 +1316,8 @@ mod imp {
         if ptr.is_null() {
             return;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::note_small_page_free();
         let addr = ptr as usize;
         let seg_base = addr & !(SEG_SIZE - 1);
         let slice = (addr - seg_base) / PAGE_SIZE;
@@ -2240,6 +2244,8 @@ mod imp {
                     cache.slots[i] = cache.slots[cache.len];
                     unmap[*n_unmap] = (slot.ptr, slot.mapped);
                     *n_unmap += 1;
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_huge_cache_evict();
                 } else {
                     i += 1;
                 }
@@ -2248,6 +2254,8 @@ mod imp {
 
         pub(super) fn pop(mapped: usize, align: usize, zeroed: bool, zero_len: usize) -> *mut u8 {
             if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
+                #[cfg(feature = "profile")]
+                crate::profile::note_huge_cache_miss();
                 return null_mut();
             }
             let mut hit = 0usize;
@@ -2279,6 +2287,8 @@ mod imp {
                 unsafe { raw_munmap(p as *mut u8, len) };
             }
             if hit != 0 {
+                #[cfg(feature = "profile")]
+                crate::profile::note_huge_cache_hit();
                 if zeroed {
                     let zlen = zero_len.min(mapped);
                     if zlen != 0 {
@@ -2288,11 +2298,15 @@ mod imp {
                 }
                 hit as *mut u8
             } else {
+                #[cfg(feature = "profile")]
+                crate::profile::note_huge_cache_miss();
                 null_mut()
             }
         }
 
         pub(super) fn push(ptr: *mut u8, mapped: usize) {
+            #[cfg(feature = "profile")]
+            crate::profile::note_huge_cache_push();
             // Sized for an expiry sweep plus capacity/byte-budget evictions.
             let mut unmap = [(0usize, 0usize); HUGE_CACHE_SLOTS * 2 + 1];
             let mut n_unmap = 0usize;
@@ -2308,9 +2322,9 @@ mod imp {
                 {
                     let mut oldest_i = 0usize;
                     let mut oldest_ts = cache.slots[0].freed_ns;
-                    for i in 1..cache.len {
-                        if cache.slots[i].freed_ns < oldest_ts {
-                            oldest_ts = cache.slots[i].freed_ns;
+                    for (i, slot) in cache.slots.iter().enumerate().take(cache.len).skip(1) {
+                        if slot.freed_ns < oldest_ts {
+                            oldest_ts = slot.freed_ns;
                             oldest_i = i;
                         }
                     }
@@ -2320,6 +2334,8 @@ mod imp {
                     cache.slots[oldest_i] = cache.slots[cache.len];
                     unmap[n_unmap] = (old.ptr, old.mapped);
                     n_unmap += 1;
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_huge_cache_evict();
                 }
                 let idx = cache.len;
                 cache.slots[idx] = HugeSlot {
@@ -2391,6 +2407,8 @@ mod imp {
                 HUGE_CACHE_NONEMPTY.store(false, Ordering::Relaxed);
             }
             for &(p, len) in &unmap[..n_unmap] {
+                #[cfg(feature = "profile")]
+                crate::profile::note_huge_cache_evict();
                 unsafe { raw_munmap(p as *mut u8, len) };
             }
             freed_bytes
@@ -2430,6 +2448,8 @@ mod imp {
     }
 
     pub(crate) unsafe fn big_alloc(layout: Layout) -> *mut u8 {
+        #[cfg(feature = "profile")]
+        crate::profile::note_big_alloc();
         debug_assert!(
             !(uses_large_pool(layout) && layout.size() > 16384)
                 || layout.size() == canonical_large_size(layout.size()),
@@ -2444,8 +2464,12 @@ mod imp {
                     bin.head = next;
                     bin.count -= 1;
                     LARGE_BIN_TOTAL_BYTES.fetch_sub(layout.size(), Ordering::Release);
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_large_bin_hit();
                     return head as *mut u8;
                 }
+                #[cfg(feature = "profile")]
+                crate::profile::note_large_bin_miss();
             }
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
             return large_pool_alloc(granules, false, 0);
@@ -2462,6 +2486,8 @@ mod imp {
     }
 
     pub(crate) unsafe fn big_alloc_zeroed(layout: Layout, zero_len: usize) -> *mut u8 {
+        #[cfg(feature = "profile")]
+        crate::profile::note_big_alloc_zeroed();
         debug_assert!(
             !(uses_large_pool(layout) && layout.size() > 16384)
                 || layout.size() == canonical_large_size(layout.size()),
@@ -2481,8 +2507,12 @@ mod imp {
                     if zlen != 0 {
                         unsafe { core::ptr::write_bytes(head as *mut u8, 0, zlen) };
                     }
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_large_bin_hit();
                     return head as *mut u8;
                 }
+                #[cfg(feature = "profile")]
+                crate::profile::note_large_bin_miss();
             }
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
             return large_pool_alloc(granules, true, zlen);
@@ -2502,6 +2532,8 @@ mod imp {
         if ptr.is_null() {
             return;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::note_big_dealloc();
         debug_assert!(
             !(uses_large_pool(layout) && layout.size() > 16384)
                 || layout.size() == canonical_large_size(layout.size()),
@@ -3178,6 +3210,8 @@ mod imp {
     /// inverted and `CENTRAL[c]` (possibly held by `alloc_small_page`) is never
     /// touched here.
     fn purge_cached_va_on_oom() -> bool {
+        #[cfg(feature = "profile")]
+        crate::profile::note_oom_purge();
         let mut freed = purge_huge_cache() != 0;
         if purge_large_bins() != 0 {
             freed = true;
@@ -3198,6 +3232,8 @@ mod imp {
     /// `MADV_DONTNEED` by temporarily claiming the slices/granules under lock,
     /// and coalesces contiguous free dirty ranges into single `madvise` syscalls.
     pub(crate) fn purge_warm_pools() -> usize {
+        #[cfg(feature = "profile")]
+        crate::profile::note_purge_warm_call();
         drain_small_dirty_pages() + drain_large_dirty_pages(0) + purge_huge_cache()
     }
 
@@ -3207,6 +3243,8 @@ mod imp {
     /// Lock order: each `LARGE_BINS_ARR[idx]` lock is dropped before
     /// `large_pool_free` takes `LARGE_POOL`; runtime order is never inverted.
     pub(crate) fn purge_large_bins() -> usize {
+        #[cfg(feature = "profile")]
+        crate::profile::note_purge_large_bin_call();
         let mut drained = [(0usize, 0usize); LARGE_BINS]; // (head, count)
         let mut bytes = 0usize;
         for idx in 0..LARGE_BINS {
@@ -3803,6 +3841,8 @@ mod imp {
     /// No warm OS pools on the `System`-backed path.
     #[inline]
     pub(crate) fn purge_warm_pools() -> usize {
+        #[cfg(feature = "profile")]
+        crate::profile::note_purge_warm_call();
         0
     }
 
@@ -3854,6 +3894,8 @@ mod imp {
     }
 
     pub(crate) fn alloc_small_page() -> *mut u8 {
+        #[cfg(feature = "profile")]
+        crate::profile::note_small_page_alloc();
         let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) else {
             return core::ptr::null_mut();
         };
@@ -3861,20 +3903,28 @@ mod imp {
     }
 
     pub(crate) unsafe fn free_small_page(ptr: *mut u8) {
+        #[cfg(feature = "profile")]
+        crate::profile::note_small_page_free();
         if let Ok(layout) = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
             unsafe { System.dealloc(ptr, layout) };
         }
     }
 
     pub(crate) unsafe fn big_alloc(layout: Layout) -> *mut u8 {
+        #[cfg(feature = "profile")]
+        crate::profile::note_big_alloc();
         unsafe { System.alloc(layout) }
     }
 
     pub(crate) unsafe fn big_alloc_zeroed(layout: Layout, _zero_len: usize) -> *mut u8 {
+        #[cfg(feature = "profile")]
+        crate::profile::note_big_alloc_zeroed();
         unsafe { System.alloc_zeroed(layout) }
     }
 
     pub(crate) unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
+        #[cfg(feature = "profile")]
+        crate::profile::note_big_dealloc();
         unsafe { System.dealloc(ptr, layout) };
     }
 
@@ -3943,6 +3993,8 @@ mod imp {
     /// No retained large-bin blocks on the `System`-backed path.
     #[inline]
     pub(crate) fn purge_large_bins() -> usize {
+        #[cfg(feature = "profile")]
+        crate::profile::note_purge_large_bin_call();
         0
     }
 }

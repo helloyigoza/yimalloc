@@ -13,15 +13,23 @@
 //!   `aarch64`, or `std::alloc::System` elsewhere / under `--features system-backing`),
 //!   avoiding recursion even when installed as `#[global_allocator]` or `LD_PRELOAD`.
 
+pub mod buffer;
 #[cfg(feature = "c-abi")]
 pub mod cabi;
 pub mod class;
 pub mod classical;
 pub mod experimental;
 pub(crate) mod os;
+pub mod profile;
 pub mod stats;
 pub(crate) mod sync;
 
+pub use buffer::{buffer_pool_stats, clear_buffer_pool, PoolStats, PooledBuf};
+pub use profile::{
+    align_bucket, flush_profile_thread, heap_histogram, profile_enabled, reset_profile,
+    size_bucket, snapshot_profile, HeapHistogram, ProfileSnapshot, SlowCounters,
+    PROFILE_ALIGN_BUCKETS, PROFILE_SIZE_BUCKETS,
+};
 pub use stats::{
     current_rss_bytes, heap_stats, peak_rss_bytes, reset_stats, stats_enabled, HeapStats,
 };
@@ -76,6 +84,8 @@ pub use stats::{
 /// Because live per-thread caches keep their contents, a single call while
 /// threads stay parked may return less than the process's total cached bytes.
 pub fn purge() -> usize {
+    #[cfg(feature = "profile")]
+    crate::profile::note_purge_call();
     // Highest-level caches first: pages they release fall back into the `os`
     // warm pools, which the final stage advises/unmaps in this same call. The
     // reverse order would leave those pages resident until the next `purge()`.
@@ -88,6 +98,8 @@ pub fn purge() -> usize {
     {
         freed += crate::cabi::purge_shards();
     }
+    #[cfg(feature = "profile")]
+    crate::profile::note_purge_bytes(freed);
     freed
 }
 
@@ -271,6 +283,11 @@ mod fork_support {
                 crate::classical::atfork_child();
             }
         }
+        // The child must not inherit the parent's committed profile totals or
+        // the forking thread's local counters. The parent process is unaffected
+        // (copy-on-write). Non-Linux has no atfork handlers, so no call there.
+        #[cfg(feature = "profile")]
+        crate::profile::fork_reset_child();
     }
 
     pub(super) fn install() -> bool {
@@ -843,6 +860,26 @@ unsafe fn experiment_dealloc(ptr: *mut u8, layout: Layout) {
 /// layout at deallocation time.
 #[inline(always)]
 pub(crate) unsafe fn raw_alloc(layout: Layout) -> *mut u8 {
+    let p = unsafe { raw_alloc_impl(layout) };
+    #[cfg(feature = "profile")]
+    {
+        if p.is_null() {
+            crate::profile::note_alloc_fail();
+        } else {
+            crate::profile::note_alloc(layout.size(), layout.align());
+        }
+    }
+    p
+}
+
+/// Unprofiled allocation dispatcher shared by profiled entry points and
+/// internal paths (e.g. `GlobalAlloc::alloc_zeroed` and `realloc` under
+/// experiments) that account at their outermost operation boundary.
+///
+/// # Safety
+/// Same contract as [`raw_alloc`].
+#[inline(always)]
+unsafe fn raw_alloc_impl(layout: Layout) -> *mut u8 {
     let size = layout.size();
     let align = layout.align();
 
@@ -891,6 +928,21 @@ pub(crate) unsafe fn raw_dealloc(ptr: *mut u8, layout: Layout) {
     if ptr.is_null() {
         return;
     }
+    #[cfg(feature = "profile")]
+    crate::profile::note_dealloc(layout.size());
+    unsafe { raw_dealloc_impl(ptr, layout) };
+}
+
+/// Unprofiled deallocation dispatcher shared by profiled entry points and
+/// internal paths that account at their outermost operation boundary.
+///
+/// # Safety
+/// Same contract as [`raw_dealloc`].
+#[inline(always)]
+unsafe fn raw_dealloc_impl(ptr: *mut u8, layout: Layout) {
+    if ptr.is_null() {
+        return;
+    }
     let size = layout.size();
     let align = layout.align();
 
@@ -936,7 +988,11 @@ unsafe impl GlobalAlloc for Yimalloc {
         let layout = if layout.size() == 0 {
             match Layout::from_size_align(1, layout.align()) {
                 Ok(l) => l,
-                Err(_) => return core::ptr::null_mut(),
+                Err(_) => {
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_alloc_fail();
+                    return core::ptr::null_mut();
+                }
             }
         } else {
             layout
@@ -967,7 +1023,11 @@ unsafe impl GlobalAlloc for Yimalloc {
         let norm_layout = if layout.size() == 0 {
             match Layout::from_size_align(1, layout.align()) {
                 Ok(l) => l,
-                Err(_) => return core::ptr::null_mut(),
+                Err(_) => {
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_alloc_zeroed(1, layout.align(), false);
+                    return core::ptr::null_mut();
+                }
             }
         } else {
             layout
@@ -975,35 +1035,53 @@ unsafe impl GlobalAlloc for Yimalloc {
         let class = class::class_for_layout(norm_layout.size(), norm_layout.align(), BIG_MAX);
         let Some(c) = class else {
             // SAFETY: non-empty big layout routed directly to big zeroed path.
-            return unsafe { big_alloc_zeroed(norm_layout) };
+            let p = unsafe { big_alloc_zeroed(norm_layout) };
+            #[cfg(feature = "profile")]
+            crate::profile::note_alloc_zeroed(
+                norm_layout.size(),
+                norm_layout.align(),
+                !p.is_null(),
+            );
+            return p;
         };
         let p = if !has_experiment() {
             // SAFETY: `c` is the class for this layout.
             unsafe { classical::alloc_small(norm_layout.size(), c) }
         } else {
-            // SAFETY: experiments may own the small route.
-            unsafe { raw_alloc(norm_layout) }
+            // SAFETY: experiments may own the small route; use the unprofiled
+            // dispatcher because `alloc_zeroed` accounts the operation once.
+            unsafe { raw_alloc_impl(norm_layout) }
         };
         if p.is_null() {
+            #[cfg(feature = "profile")]
+            crate::profile::note_alloc_zeroed(norm_layout.size(), norm_layout.align(), false);
             return p;
         }
         // SAFETY: p has at least layout.size() writable bytes.
         unsafe { core::ptr::write_bytes(p, 0, layout.size()) };
+        #[cfg(feature = "profile")]
+        crate::profile::note_alloc_zeroed(norm_layout.size(), norm_layout.align(), true);
         p
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if ptr.is_null() {
-            // SAFETY: null input; delegate to alloc with normalized size.
-            return unsafe {
-                self.alloc(
-                    match Layout::from_size_align(new_size.max(1), layout.align()) {
-                        Ok(l) => l,
-                        Err(_) => return core::ptr::null_mut(),
-                    },
-                )
+            let new_layout = match Layout::from_size_align(new_size.max(1), layout.align()) {
+                Ok(l) => l,
+                Err(_) => {
+                    #[cfg(feature = "profile")]
+                    crate::profile::note_alloc_fail();
+                    return core::ptr::null_mut();
+                }
             };
+            // SAFETY: null input; delegate to alloc with normalized size.
+            let p = unsafe { self.alloc(new_layout) };
+            #[cfg(feature = "profile")]
+            if !p.is_null() {
+                crate::profile::note_realloc_null_success();
+            }
+            return p;
         }
         let new_size = new_size.max(1);
         let old_norm = layout.size().max(1);
@@ -1014,6 +1092,8 @@ unsafe impl GlobalAlloc for Yimalloc {
         // Fast path: both requests resolve to the exact same size class.
         if old_class.is_some() && old_class == new_class {
             stats::note_realloc(old_norm, new_size);
+            #[cfg(feature = "profile")]
+            crate::profile::note_realloc_success(old_norm, new_size, layout.align());
             return ptr;
         }
 
@@ -1021,18 +1101,33 @@ unsafe impl GlobalAlloc for Yimalloc {
         // in-place growth/shrink, or `mremap` for standalone mappings).
         if old_class.is_none() && new_class.is_none() {
             // SAFETY: both layouts route to the big path.
-            return unsafe { big_realloc_system(ptr, layout, new_size) };
+            let p = unsafe { big_realloc_system(ptr, layout, new_size) };
+            #[cfg(feature = "profile")]
+            if p.is_null() {
+                crate::profile::note_realloc_fail();
+            } else {
+                crate::profile::note_realloc_success(old_norm, new_size, layout.align());
+            }
+            return p;
         }
 
         let new_layout = match Layout::from_size_align(new_size, layout.align()) {
             Ok(l) => l,
-            Err(_) => return core::ptr::null_mut(),
+            Err(_) => {
+                #[cfg(feature = "profile")]
+                crate::profile::note_realloc_fail();
+                return core::ptr::null_mut();
+            }
         };
         // Validate the normalized old layout before allocating anything so an
         // impossible invalid layout cannot leak a newly allocated block.
         let old_layout = match Layout::from_size_align(old_norm, layout.align()) {
             Ok(l) => l,
-            Err(_) => return core::ptr::null_mut(),
+            Err(_) => {
+                #[cfg(feature = "profile")]
+                crate::profile::note_realloc_fail();
+                return core::ptr::null_mut();
+            }
         };
         let new_ptr = if !has_experiment() {
             match new_class {
@@ -1042,10 +1137,13 @@ unsafe impl GlobalAlloc for Yimalloc {
                 None => unsafe { big_alloc(new_layout) },
             }
         } else {
-            // SAFETY: experiments may own the small route.
-            unsafe { raw_alloc(new_layout) }
+            // SAFETY: experiments may own the small route; unprofiled because
+            // `realloc` accounts the logical transition once at the end.
+            unsafe { raw_alloc_impl(new_layout) }
         };
         if new_ptr.is_null() {
+            #[cfg(feature = "profile")]
+            crate::profile::note_realloc_fail();
             return core::ptr::null_mut();
         }
         let copy = layout.size().min(new_size);
@@ -1060,8 +1158,10 @@ unsafe impl GlobalAlloc for Yimalloc {
             }
         } else {
             // SAFETY: pointer came from this allocator with the original layout.
-            unsafe { raw_dealloc(ptr, old_layout) };
+            unsafe { raw_dealloc_impl(ptr, old_layout) };
         }
+        #[cfg(feature = "profile")]
+        crate::profile::note_realloc_success(old_norm, new_size, layout.align());
         new_ptr
     }
 }
@@ -1080,7 +1180,11 @@ pub fn with_allocator<R>(f: impl FnOnce() -> R) -> R {
 pub fn benchmark_alloc(size: usize, align: usize) -> *mut u8 {
     let layout = match Layout::from_size_align(size.max(1), align.max(1)) {
         Ok(l) => l,
-        Err(_) => return core::ptr::null_mut(),
+        Err(_) => {
+            #[cfg(feature = "profile")]
+            crate::profile::note_alloc_fail();
+            return core::ptr::null_mut();
+        }
     };
     // SAFETY: layout is non-empty and valid; caller pairs with benchmark_dealloc.
     unsafe { raw_alloc(layout) }

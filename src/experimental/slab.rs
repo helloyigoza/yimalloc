@@ -139,9 +139,9 @@ fn claim_from_slab(base: usize, c: usize) -> Option<*mut u8> {
     let data_off = hdr.data_off as usize;
     let slot = hdr.slot as usize;
     let nslots = hdr.nslots as usize;
-    for w in 0..MAP_WORDS {
+    for (w, map_slot) in hdr.free_map.iter().enumerate() {
         loop {
-            let word = hdr.free_map[w].load(Ordering::Relaxed);
+            let word = map_slot.load(Ordering::Relaxed);
             let clear = !word;
             if clear == 0 {
                 break;
@@ -152,7 +152,7 @@ fn claim_from_slab(base: usize, c: usize) -> Option<*mut u8> {
                 break;
             }
             let mask = 1u64 << bit;
-            if hdr.free_map[w]
+            if map_slot
                 .compare_exchange_weak(word, word | mask, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
