@@ -2,12 +2,23 @@
 
 **A pure-Rust general-purpose memory allocator — zero dependencies, direct Linux VM syscalls, and a lock-free thread-local fast path.**
 
-`yimalloc` (`0.2.1`) is a drop-in `#[global_allocator]` for Rust and an `LD_PRELOAD` / static-link allocator for C and C++. It contains no C sources, no `build.rs`, no `libc` crate, and no external dependencies.
+`yimalloc` (`0.2.2`) is a drop-in `#[global_allocator]` for Rust and an `LD_PRELOAD` / static-link allocator for C and C++. It contains no C sources, no `build.rs`, no `libc` crate, and no external dependencies.
 
 ```rust
 #[global_allocator]
 static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 ```
+
+---
+
+## v0.2.2 Feature Release
+
+`v0.2.2` is an additive release; the default `Yimalloc` allocator keeps the `0.2.1` constants and behavior:
+
+- Opt-in `profile` feature (off by default): per-thread size/alignment histograms, slow-path counters, and safe snapshot/flush/reset API.
+- Compile-time application profiles `EscapeAgent`, `FudChartsApp`, and `FudChartsFootprint` with per-profile `Tcache` layout and pool knobs (see [`docs/profiles.md`](docs/profiles.md)).
+- Safe `yimalloc::buffer::PooledBuf` reusable buffer API and dependency-free `benches/replay.rs`.
+- Added profile, cross-thread, realloc, fork, feature-off, buffer, and app-profile tests.
 
 ---
 
@@ -184,7 +195,7 @@ Full per-platform tables and methodology: [`BENCHMARKS.md`](BENCHMARKS.md) (Plat
 
 ```toml
 [dependencies]
-yimalloc = "0.2.1"
+yimalloc = "0.2.2"
 ```
 
 ```rust

@@ -4,6 +4,26 @@ All notable changes to `yimalloc` are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-17
+
+### Added
+- Opt-in `profile` feature (off by default): per-thread size/alignment
+  histograms, slow-path counters, and safe snapshot/flush/reset API
+  (`yimalloc::profile`).
+- Compile-time application profiles `EscapeAgent`, `FudChartsApp`, and
+  `FudChartsFootprint` with per-profile `Tcache` layout and slow-path/OS pool
+  knobs, documented in `docs/profiles.md`; default `Yimalloc` constants and
+  behavior are unchanged.
+- Safe `#![forbid(unsafe_code)]` reusable buffer API (`yimalloc::buffer`,
+  `PooledBuf` and pool stats).
+- Dependency-free `benches/replay.rs` replay benchmark.
+- Tests covering profile accounting, cross-thread/realloc/fork behavior,
+  feature-off stubs, buffer pooling, and application profiles.
+
+### Changed
+- Documentation updated for the profile feature, application profiles, and
+  buffer pool API.
+
 ## [0.2.1] - 2026-12-15
 
 ### Fixed
