@@ -60,6 +60,34 @@ jobs:
             cargo test
           fi
 
+  test-windows:
+    name: test / windows ${{ matrix.features || 'default' }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: ""
+          - features: "stats"
+          - features: "hardening"
+          - features: "c-abi"
+          - features: "system-backing"
+          - features: "profile"
+          - features: "hardening-light"
+          - features: "hardening-quarantine"
+          - features: "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: |
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo test --features "${{ matrix.features }}"
+          else
+            cargo test
+          fi
+        shell: bash
+
   release:
     name: test / release
     runs-on: ubuntu-latest
@@ -270,7 +298,7 @@ jobs:
       # `hardening-quarantine` implies `hardening` -> `hardening-light`; the
       # declared MSRV (`Cargo.toml` `rust-version = "1.80"`) must compile the
       # quarantine code, so it is in the list below. Independent 1.80.0
-      # verification of the 0.3.0 tree: default and feature builds compile,
+      # verification of the current tree: default and feature builds compile,
       # and `cargo test --no-default-features` passes.
       - run: cargo build --features "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
       - run: cargo test --no-default-features

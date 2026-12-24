@@ -85,9 +85,15 @@ fn reset_stats_zeroes_counters() {
 fn rss_helpers_are_callable() {
     let current = yimalloc::current_rss_bytes();
     let peak = yimalloc::peak_rss_bytes();
-    assert!(peak > 0, "VmHWM should be positive on Linux");
-    if let Some(current) = current {
-        assert!(current > 0, "VmRSS should be positive on Linux");
+    if cfg!(any(target_os = "linux", target_os = "windows")) {
+        assert!(peak > 0, "peak RSS should be positive on Linux and Windows");
+        let current = current.expect("current RSS must be available on Linux and Windows");
+        assert!(
+            current > 0,
+            "current RSS should be positive on Linux and Windows"
+        );
+        assert!(peak >= current, "peak RSS must be >= current RSS");
+    } else if let Some(current) = current {
         assert!(peak >= current, "peak RSS must be >= current RSS");
     }
 }

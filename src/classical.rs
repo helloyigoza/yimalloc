@@ -2,7 +2,8 @@
 //!
 //! Small 64 KiB pages and large-object backing come from `crate::os` (direct
 //! Linux `mmap` / `madvise` / `mremap` segment pools on `x86_64` and `aarch64`,
-//! falling back to `std::alloc::System` elsewhere or under `system-backing`).
+//! native Windows `VirtualAlloc` segments, falling back to `std::alloc::System`
+//! elsewhere or under `system-backing`).
 //!
 //! * **Pages.** 64 KiB, 64 KiB-aligned. Under direct VM (`os::uses_direct_vm()`)
 //!   metadata is out-of-line in slice 0 of each 2 MiB segment: `[PageFull; 32]`

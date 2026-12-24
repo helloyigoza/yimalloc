@@ -1,6 +1,6 @@
-# yimalloc internals — design notes (`v0.3.0`)
+# yimalloc internals — design notes (`v0.3.1`)
 
-Authoritative design documentation for the current `0.3.0` implementation (structural design introduced in `0.2.0`; `0.2.1`/`0.2.3` added correctness/perf fixes listed in `CHANGELOG.md`; `0.3.0` replaces the per-profile macro engines with one unified engine and adds graded hardening tiers, `stats` v2/v3, and `profile` v2). Deep measurement detail lives under `reports/`.
+Authoritative design documentation for the current `0.3.1` implementation (structural design introduced in `0.2.0`; `0.2.1`/`0.2.3` added correctness/perf fixes listed in `CHANGELOG.md`; `0.3.0` replaces the per-profile macro engines with one unified engine and adds graded hardening tiers, `stats` v2/v3, and `profile` v2). Deep measurement detail lives under `reports/`.
 
 ## Unified engine architecture (`v0.3.0`, `src/classical.rs` + `src/profiles.rs`)
 
@@ -13,9 +13,9 @@ Authoritative design documentation for the current `0.3.0` implementation (struc
 
 `v0.2.1` (since `v0.2.0`) uses **`36` geometric small classes** (`<= 16 KiB`) out of **`44` total size classes**, indexed via a compact **256 B `SMALL_LUT`** lookup table rather than a 4 KiB linear table. `class_align(idx)` returns the natural power-of-two alignment dividing `class_size(idx)` (`>= 16`), and `class_for_layout(size, align, max)` rounds `size` up to `align` when `align > 16` before mapping to a class `<= max` (`BIG_MAX = 16384`).
 
-## OS virtual memory backend (`src/os.rs`)
+## OS virtual memory backend (`src/os/`)
 
-On Linux (`x86_64` and `aarch64`), default builds bypass `std::alloc::System` / `glibc` and talk directly to the kernel via inline-`asm!` syscalls (`SYS_mmap`, `SYS_mprotect`, `SYS_munmap`, `SYS_mremap`, `SYS_madvise`, `SYS_getrandom`, `SYS_futex`). Non-Linux targets, Miri, and `--features system-backing` fall back cleanly to `std::alloc::System`.
+The OS layer is a module tree with one shared `imp` surface. Linux (`src/os/linux.rs`, `x86_64` and `aarch64`) talks directly to the kernel via inline-`asm!` syscalls (`SYS_mmap`, `SYS_mprotect`, `SYS_munmap`, `SYS_mremap`, `SYS_madvise`, `SYS_getrandom`, `SYS_futex`). Windows (`src/os/windows/`) uses `VirtualAlloc` / `VirtualFree` / `VirtualProtect`, 2 MiB small segments, large-bin reuse, and `MEM_DECOMMIT` purge. Miri, `--features system-backing`, and remaining hosts use `src/os/fallback.rs` (`std::alloc::System`).
 
 - **Small 64 KiB page pool (`SmallSegmentPool`):** Maps 2 MiB-aligned segments divided into 32 x 64 KiB slices, keeps **out-of-line slice-0 `PageFull` metadata** decoupled from slice 0 payload alignment constraints, caches warm slices, eagerly decommits empty pages via `madvise(MADV_DONTNEED)`, and calls `munmap` on fully empty segments respecting **`empty_segs`** hysteresis. Under `--features c-abi`, `SEG_BITMAP` uses an **`LA57` radix** structure to track active small slices lock-free for O(1) headerless pointer identification.
 - **Sharded large bins & segment pool (`LARGE_BINS_ARR` + `LargeSegmentPool`):** Pooled large objects in `(16 KiB ..= 1 MiB]` use per-bin sharded **`LARGE_BINS_ARR`** (up to **48 MiB** sharded pool capacity) backed by lock-free **`LargeSeg` granule-0 metadata**, maintaining `max_runs` / `empty_segs` hysteresis, `MADV_DONTNEED` decommit (including trailing decommit on in-place shrink), full-segment `munmap`, and in-place `mremap`/trailing-granule realloc fast paths.

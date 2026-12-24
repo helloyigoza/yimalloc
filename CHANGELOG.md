@@ -4,6 +4,22 @@ All notable changes to `yimalloc` are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-24
+
+### Added
+- Native Windows VM backend (`src/os/windows/`): `VirtualAlloc` 2 MiB small
+  segments, `MEM_DECOMMIT` purge, large-bin reuse, huge-cache retention, and
+  `hardening` guard pages. `--features system-backing` still selects the
+  `std::alloc::System` fallback.
+- Windows `WaitOnAddress` / `WakeByAddressSingle` wait path for `ForkMutex`.
+- Windows RSS helpers via `K32GetProcessMemoryInfo`.
+- Native Windows CI job and `results/` machine-named benchmark records.
+
+### Changed
+- `src/os.rs` is now a module tree: `linux`, `windows`, and `fallback` share
+  one `imp` surface.
+- Crate version is `0.3.1`.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

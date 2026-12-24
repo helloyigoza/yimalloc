@@ -2,7 +2,24 @@
 
 Sections §1–§5 preserve the historical `0.1.0` / `0.1.1` baseline and remediation checks recorded on the 8-vCPU Ryzen 9 9950X host (`2026-11-28` / `2026-11-29`). **Section §6** records the full, current **`0.2.0`** release-verification suite executed after all source edits on the 2-vCPU Intel Xeon VM (`2026-11-30`), including **Miri**, **ASan**, **TSan (`-Zbuild-std`)**, 21 Cargo feature/doc/release configurations, 29-symbol `preload` C/C++17 checks, `660k`-op differential fuzzing, and `cargo package`.
 
-**The current release is `0.3.0`.** Its full verification record (gates A–E, 2026-12-24, frozen tree) is the **“`0.3.0` release verification”** section immediately below. §1–§6 are kept as history and are **not** claimed to cover the `0.3.0` tree.
+**The current release is `0.3.1`.** Windows native verification for this tree is recorded in **“`0.3.1` Windows verification”** below. The `0.3.0` Linux gates A–E remain the previous release record. §1–§6 are kept as history.
+
+## `0.3.1` Windows verification (2026-12-24)
+
+Host: Intel Xeon Platinum 8559C, 4 logical CPUs, 16 GiB RAM, Windows Server 2022 Datacenter (`10.0.20348`), `rustc 1.100.1`. Native `VirtualAlloc` backend, `RUST_TEST_THREADS=1`.
+
+| config | result |
+|---|---|
+| default `cargo test` | pass |
+| `--features hardening` | pass |
+| `--features c-abi` | pass |
+| `--features hardening-quarantine` | pass |
+| `--features system-backing` | pass |
+| stable full list (`c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap`) | pass |
+| `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo clippy` stable full list `-- -D warnings` | pass |
+
+Machine-named records live under [`results/`](results/).
 
 ## `0.3.0` release verification (2026-12-24, frozen tree) — CURRENT
 

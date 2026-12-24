@@ -72,8 +72,8 @@ Aşağıdaki dosyalarda `0.1.1` içine giren `256 KiB` `Tcache` bütçesi ve gü
 
 1. **Gerçek ARM64 (`aarch64`) ve 16 KiB / 64 KiB Sayfa Çekirdeği Doğrulaması:**
    - Mevcut `page_size()` (`AT_PAGESZ`) çözümü `x86_64` 4 KiB çekirdekte test edildi (`docs/limitations.md:26-27,41-43`). `qemu-aarch64-static` / ARM64 runner ile 16 KiB ve 64 KiB sayfa boyutlu ortamda doğrudan test + CI adımı eklemek.
-2. **macOS ve Windows Yerel Backend'leri (`src/os.rs`):**
-   - Şu an Linux dışındaki tüm işletim sistemleri doğrudan `std::alloc::System` kullanıyor (`docs/limitations.md:14`). macOS (`mmap`/`mach_vm` + `MADV_FREE`) ve Windows (`VirtualAlloc`/`MEM_RESET` + `FLS` thread teardown) desteği olmadan cross-platform Rust uygulamalarında gerçek `yimalloc` kazanımı sağlanamıyor.
+2. **macOS Yerel Backend (`src/os/`):**
+   - Windows `VirtualAlloc` backend `v0.3.1` ile geldi (`src/os/windows/`). macOS (`mmap`/`mach_vm` + `MADV_FREE`) hâlâ `std::alloc::System` fallback kullanıyor.
 3. **Ağır `LD_PRELOAD` ve Fuzz / Sanitizer Otomasyonu:**
    - `sqlite3`, `redis-server` ve `rustc` gibi C/karma ikililer altında `libyimalloc_preload.so` regresyon koşuları.
    - CI (`.github/workflows/ci.yml`) içine Miri, ASan/TSan ve stateful/differential fuzzer hedeflerinin periyodik koşularını eklemek.

@@ -18,7 +18,8 @@
 //!   block of class `c` to `class_align(c)`).
 //! - Everything larger routes to the big-object path backed by `src/os.rs`
 //!   (direct Linux `mmap` / `madvise` / `mremap` segment pools on `x86_64` and
-//!   `aarch64`, or `std::alloc::System` elsewhere / under `--features system-backing`),
+//!   `aarch64`, native Windows `VirtualAlloc` segments, or `std::alloc::System`
+//!   elsewhere / under `--features system-backing`),
 //!   avoiding recursion even when installed as `#[global_allocator]` or `LD_PRELOAD`.
 
 pub mod buffer;
