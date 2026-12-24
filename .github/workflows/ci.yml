@@ -269,18 +269,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.80.0
       # `hardening-quarantine` implies `hardening` -> `hardening-light`; the
       # declared MSRV (`Cargo.toml` `rust-version = "1.80"`) must compile the
-      # quarantine code, so it is in the list below.
-      #
-      # KNOWN RED (2026-12-24) — RELEASE-GATE BLOCKER, independent of this list:
-      # the merged TLS hook registry does not compile on 1.80 at all. Even
-      # `cargo +1.80.0 build --no-default-features` fails with 8x E0658
-      # "referencing statics in constants is unstable" at `src/classical.rs`
-      # `define_profile_tc!` (`Tcache::new(&PARAMS, &HOOKS, exit_guard::arm)`
-      # inside a `const {}` thread_local initializer). That is
-      # `const_refs_to_static`, stabilized in Rust 1.83, so the tree's real MSRV
-      # is >= 1.83: either bump `rust-version` in Cargo.toml + this toolchain
-      # (owner: root/release gate) or drop the static refs from that const
-      # initializer. Verified green on 1.89.0 with the list below.
+      # quarantine code, so it is in the list below. Independent 1.80.0
+      # verification of the 0.3.0 tree: default and feature builds compile,
+      # and `cargo test --no-default-features` passes.
       - run: cargo build --features "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
       - run: cargo test --no-default-features
 

@@ -6,7 +6,7 @@ Sections §1–§5 preserve the historical `0.1.0` / `0.1.1` baseline and remedi
 
 ## `0.3.0` release verification (2026-12-24, frozen tree) — CURRENT
 
-Scope: frozen `/root/yimalloc` tree, manifests `version = "0.3.0"`. Evidence: Gate A `reports/release-gate/test-matrix.md` (+ `logs/gate-a/`), Gate B `reports/release-gate/miri-sanitizers.md` (+ `logs/gate-b/`), Gate C `reports/release-gate/preload-package.md` (+ `logs/gate-c/`), Gate D `reports/release-gate/platform-e.md` (+ `logs/gate-d/`), Gate E2 differential accumulation `logs/gate-e2/`, checklist `reports/release-gate/FINAL-CHECKLIST.md`.
+Scope: frozen `/root/yimalloc` tree, manifests `version = "0.3.0"`. The published record of gates A–E is this section plus [`BENCHMARKS.md`](BENCHMARKS.md#platform-e--v030-frozen-tree-5-process-interleaved). The original campaign wrote Gate A `reports/release-gate/test-matrix.md` (+ `logs/gate-a/`), Gate B `reports/release-gate/miri-sanitizers.md` (+ `logs/gate-b/`), Gate C `reports/release-gate/preload-package.md` (+ `logs/gate-c/`), Gate D `reports/release-gate/platform-e.md` (+ `logs/gate-d/`), Gate E2 `logs/gate-e2/`, and checklist `reports/release-gate/FINAL-CHECKLIST.md` on the measurement host. Those raw files live under the gitignored `reports/` tree and are not in the repository.
 
 ### 7.1 Feature matrix (Gate A) — 22 configs, `RUST_TEST_THREADS=1`
 
@@ -70,13 +70,13 @@ Honest triage notes (Gate B findings #1–#4): (1) Miri's leak checker flags the
 - **Export surface: 29 `T` symbols** (default and `IE_TLS` builds); `__tls_get_addr` sites 50 → **12** with the optional nightly `-Z tls-model=initial-exec` recipe (0 in `malloc`).
 - Smoke matrix: `smoke.c`, `smoke_cpp17.cpp`, `c23_sized.c`, `cpp17_sized.cpp` under static `.a` and `LD_PRELOAD` → all rc=0 with identical checksums; glibc-baseline `smoke.c` rc=11 is the documented yimalloc-specific `malloc_usable_size` guarantee (usable 4096 vs glibc 104), not a defect.
 - Real apps under `LD_PRELOAD`: `git`, `python3`, `tar`, `bash`, `cc`, `sqlite3` → all rc=0 (8 invocations).
-- `cargo package --list`: **94 entries**, no forbidden paths (`tools/`, `reports/`, `target/`, `.cargo/config.toml`, …); `.crate` = 352,269 B; isolated `cargo build --offline` rc=0; isolated serial tests **177 passed / 0 failed across 40 test binaries** (both default and `--no-default-features`).
+- `cargo package --list` on the published crates.io `0.3.0` tarball: **92 entries**, no forbidden paths (`tools/`, `reports/`, `target/`, `.cargo/config.toml`, …). After the unused `src/experimental/transfer.rs` stub was removed from the tree, the same command lists **91 entries**. Isolated serial tests **177 passed / 0 failed across 40 test binaries** (both default and `--no-default-features`).
 - **Packaged-tarball parallel flake (root-caused, not a packaging defect):** the dev-only `.cargo/config.toml` (`RUST_TEST_THREADS = "1"`) is excluded from the tarball; process-global-state tests flake when run in parallel from an extracted package. Consumers should run `RUST_TEST_THREADS=1 cargo test` (documented in `README.md` / `docs/limitations.md`).
-- Version sync: root `0.3.0` = preload `0.3.0` → `VERSION_SYNC_OK` (rc=0). ⚠️ HEAD commit message still reads `chore(release): yimalloc v0.2.2` — the release commit must fix this (see checklist part C).
+- Version sync: root `0.3.0` = preload `0.3.0` → `VERSION_SYNC_OK` (rc=0). The `v0.3.0` tag points at commit `3b96f1f` (`release: yimalloc v0.3.0`).
 
 ### 7.5 Platform E benchmark campaign (Gate D) — summary
 
-Full tables + methodology: `reports/release-gate/platform-e.md`; per-suite Markdown under `logs/gate-d/reports/`.
+Full tables + methodology: [`BENCHMARKS.md`](BENCHMARKS.md#platform-e--v030-frozen-tree-5-process-interleaved).
 
 | suite (vs `System`/glibc 2.43) | geomean | verdict |
 |---|---:|---|
@@ -119,7 +119,7 @@ Per-run op budgets are from `tests/differential_extended.rs:117` (`50_000`) and 
 - **aarch64 / 16K–64K page kernels: compile-only locally** (cross-checks rc=0; native `ubuntu-24.04-arm` CI job added) — real 16K/64K runtime **not executed** — `reports/e10-platform-crosscheck.md`, `reports/release-gate/test-matrix.md` §9.
 - **`x-transfer` is a no-op**; E1–E3/E8b/MADV_FREE/THP and V1–V3 batch/CAPS variants rejected (see `BENCHMARKS.md` “Rejected / not landed” for reasons + sources).
 
-Gate status and KPI MET/NOT-MET tables: `reports/release-gate/FINAL-CHECKLIST.md`.
+Gate status and KPI MET/NOT-MET tables were recorded in the measurement-host checklist `reports/release-gate/FINAL-CHECKLIST.md`; the published summaries are this section and `BENCHMARKS.md`.
 
 ## 1. Lint, Cross-Target, Preload & Package Checks
 

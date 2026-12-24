@@ -13,11 +13,11 @@ static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 
 ## v0.3.0 Feature Release
 
-`v0.3.0` is an additive release; the default `Yimalloc` allocator keeps the `0.2.1` constants and behavior. Measured numbers below come from the frozen-tree Platform E campaign (`reports/release-gate/platform-e.md`); full tables are in [`BENCHMARKS.md`](BENCHMARKS.md).
+`v0.3.0` is an additive release; the default `Yimalloc` allocator keeps the `0.2.1` constants and behavior. Measured numbers below come from the frozen-tree Platform E campaign; full tables are in [`BENCHMARKS.md`](BENCHMARKS.md#platform-e--v030-frozen-tree-5-process-interleaved). Raw campaign logs live under the gitignored `reports/` tree on the measurement host; the published record is `BENCHMARKS.md` and [`TEST_RESULTS.md`](TEST_RESULTS.md).
 
 ### Performance (measured, v0.3.0)
 
-Against `glibc 2.43` on the frozen v0.3.0 tree (5-process interleaved, `taskset`-pinned): `alloc_churn` **1.97x**, `micro` **1.71x**, `mixed` **1.37x**, `replay` **3.30x**, `multithread` **4.68x**, `procon` **5.09x** geomean speedups; the 7-app suite is at parity with `System` (**0.9982x**, 2 wins / 5 ties) and **+9.7%** vs `mimalloc` (`1.0968x`). The one measured **lose** is `realloc` (**0.82x** geomean vs glibc; `grow_shrink` 0.59x) — see `reports/release-gate/logs/gate-d/reports/s1-realloc.md`. RSS: 12T/18T `free_all` returns **99.89% / 99.92%** of peak, and parked live-subtracted overhead is ~3.4x lower than mimalloc (12T: 210,247 KiB vs 707,351 KiB).
+Against `glibc 2.43` on the frozen v0.3.0 tree (5-process interleaved, `taskset`-pinned): `alloc_churn` **1.97x**, `micro` **1.71x**, `mixed` **1.37x**, `replay` **3.30x**, `multithread` **4.68x**, `procon` **5.09x** geomean speedups; the 7-app suite is at parity with `System` (**0.9982x**, 2 wins / 5 ties) and **+9.7%** vs `mimalloc` (`1.0968x`). The one measured **lose** is `realloc` (**0.82x** geomean vs glibc; `grow_shrink` 0.59x) — see [`BENCHMARKS.md`](BENCHMARKS.md#platform-e--v030-frozen-tree-5-process-interleaved). RSS: 12T/18T `free_all` returns **99.89% / 99.92%** of peak, and parked live-subtracted overhead is ~3.4x lower than mimalloc (12T: 210,247 KiB vs 707,351 KiB).
 
 ### New public APIs
 
@@ -41,7 +41,7 @@ Against `glibc 2.43` on the frozen v0.3.0 tree (5-process interleaved, `taskset`
 
 ### Hardening tiers
 
-Feature chain: `hardening-quarantine` → `hardening` → `hardening-light`. Costs are measured on the frozen tree (`reports/hardening-tiers-v2.md`, `reports/release-gate/platform-e.md` campaign 5) — all tiers are LOSE on small-op churn by design.
+Feature chain: `hardening-quarantine` → `hardening` → `hardening-light`. Costs are measured on the frozen tree (`reports/hardening-tiers-v2.md`, Platform E campaign 5 in [`BENCHMARKS.md`](BENCHMARKS.md)) — all tiers are LOSE on small-op churn by design.
 
 | feature | one-line semantics | measured cost (alloc_churn geomean vs default) |
 |---|---|---|
@@ -54,7 +54,7 @@ Feature chain: `hardening-quarantine` → `hardening` → `hardening-light`. Cos
 ### Other notes
 
 - **`x-transfer` is a deprecated no-op compatibility flag.** The feature still exists in `Cargo.toml` so old feature lists keep compiling, but it selects no code path (`Route::Transfer` was removed). See `reports/e1-x-transfer.md`.
-- **Packaged test suite:** the crates.io tarball deliberately excludes the dev-only `.cargo/config.toml` (`RUST_TEST_THREADS = "1"`), so a few unit tests that snapshot process-global counters need a serial harness: run `RUST_TEST_THREADS=1 cargo test` after `cargo package` extraction (`reports/release-gate/preload-package.md` §5d).
+- **Packaged test suite:** the crates.io tarball deliberately excludes the dev-only `.cargo/config.toml` (`RUST_TEST_THREADS = "1"`), so a few unit tests that snapshot process-global counters need a serial harness: run `RUST_TEST_THREADS=1 cargo test` after `cargo package` extraction (see [`TEST_RESULTS.md`](TEST_RESULTS.md) §7.4).
 
 ---
 
@@ -100,7 +100,8 @@ Feature chain: `hardening-quarantine` → `hardening` → `hardening-light`. Cos
 
 | Platform | Version / Date | Host / OS | Rivals | Headline result |
 |---|---|---|---|---|
-| **C (current)** | `v0.2.0` / `2026-12-14` | 2-vCPU AMD EPYC 9684X, Debian 13, `glibc 2.41`, `rustc 1.100.1` | `glibc 2.41` | **`1.783x` geomean vs glibc** (`29/32` metrics faster) |
+| **E (current)** | `v0.3.0` / `2026-12-24` | AMD Ryzen 9 9950X, 8-vCPU VMware guest, `glibc 2.43` | `glibc 2.43`, `mimalloc` | **`alloc_churn` `1.97x` vs glibc**; 7-app **`0.9982x` vs System** |
+| **C** | `v0.2.0` / `2026-12-14` | 2-vCPU AMD EPYC 9684X, Debian 13, `glibc 2.41`, `rustc 1.100.1` | `glibc 2.41` | **`1.783x` geomean vs glibc** (`29/32` metrics faster) |
 | **B** | `v0.2.0` / `2026-11-30` | 2-vCPU Intel Xeon @ 2.30 GHz, Ubuntu 24.04, `glibc 2.39`, `rustc 1.100.0` | `glibc 2.39`, `libmimalloc 2.1.2` | **`1.766x` vs glibc** / **`1.257x` vs mimalloc** (32 metrics) |
 | **A (historical)** | `0.1.x` | 8-vCPU AMD Ryzen 9 9950X, Ubuntu 26.04, `glibc 2.43` | `glibc`, `mimalloc 3.2.8`/`3.7.1`, `jemalloc 5.3` | **`924.42 Mops/s` scratch 8T**; `3.89 ns` `alloc_churn 16 B` |
 
@@ -108,7 +109,7 @@ Feature chain: `hardening-quarantine` → `hardening` → `hardening-light`. Cos
 
 ### Platform C — `v0.2.0` on 2-vCPU AMD EPYC 9684X Cloud VM (`2026-12-14`)
 
-Measured on the current `v0.2.0` tree against `std::alloc::System` (`glibc 2.41`) with `bash benches/run_all.sh --full` (default features, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`).
+Measured on the `v0.2.0` tree against `std::alloc::System` (`glibc 2.41`) with `bash benches/run_all.sh --full` (default features, release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`).
 
 | Environment | Value |
 |---|---|
@@ -319,7 +320,7 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 
 **Further reading**
 
-- [`BENCHMARKS.md`](BENCHMARKS.md) — current Platform C run and historical Platform A/B campaigns.
+- [`BENCHMARKS.md`](BENCHMARKS.md) — current Platform E (`v0.3.0`) run and historical Platform A/B/C campaigns.
 - [`TEST_RESULTS.md`](TEST_RESULTS.md) — Miri, ASan, TSan, feature-matrix, preload, fuzzer, and packaging results.
 - [`docs/internals.md`](docs/internals.md) — page, segment, locking invariants, and feature precedence.
 - [`docs/profiles.md`](docs/profiles.md) — compile-time app profiles: knob table, specialization mechanism, invariants, and integration notes.

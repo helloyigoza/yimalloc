@@ -22,6 +22,16 @@ All notable changes to `yimalloc` are documented here. This project follows
 - Extended differential shadow fuzz `tests/differential_extended.rs`: four
   profiles, 50,000 ops/profile, interleaved purge/trim, plus a C-ABI section
   (faz5-status box).
+- `PooledBuf` v2: `into_vec`, `from_vec`, `shrink_pool_to(max_retained_bytes)`,
+  plus thread-local `LocalBufPool` / `LocalPooledBuf`
+  (`MAX_LOCAL_BUFFERS = 8`), re-exported at the crate root
+  (release-master-plan box).
+- `benches/replay.rs` gained a `System` A/B baseline
+  (`common::sys_alloc` / `common::sys_dealloc`), warmup, and a three-round
+  median with checksum matching; wired into `benches/run_all.sh` /
+  `benches/run_matrix.sh` (release-master-plan box).
+- Regression tests `tests/buffer_regressions.rs`, `tests/buffer_v2.rs`,
+  `tests/profile_cabi.rs` and `examples/buffer_pool.rs`.
 
 ### Changed
 - Single unified non-generic `Tcache` engine replaces the per-profile
@@ -35,6 +45,7 @@ All notable changes to `yimalloc` are documented here. This project follows
   documented in `scripts/build_preload.sh` (58 → 12 `__tls_get_addr` call
   sites; not a default build flag — IE TLS fails with multiple late
   `dlopen`s) (reports/e5-cabi.md).
+- CI `lint` job enforces that the root and `preload/` package versions match.
 
 ### Fixed
 - Sized free never derives the bin class from the caller's size hint; the real
@@ -46,6 +57,11 @@ All notable changes to `yimalloc` are documented here. This project follows
 - Hardening v2 `big_alloc_zeroed_for` explicitly zeroes standalone/GLC blocks
   (`zlen = zero_len.min(layout.size())`), so the Guarded Large Cache cannot
   hand out dirty bytes on reuse (reports/hardening-tiers-v2.md).
+- `PooledBuf` drop guard: zero-capacity buffers are no longer returned to the
+  pool, and `acquire(min_cap)` picks the smallest sufficient buffer (best fit)
+  instead of first fit (release-master-plan box).
+- C-ABI `profile` accounting hooks on small paths fire exactly once per
+  operation (no double counting on fallback paths) (release-master-plan box).
 
 ### Performance (measured)
 - Faz 0, 7-app geomean: 1.2342x vs `System`, 0.9680x vs mimalloc (within
@@ -95,6 +111,7 @@ All notable changes to `yimalloc` are documented here. This project follows
 - `x-transfer` routing (`Route::Transfer` and the `transfer` module) is
   removed; the `x-transfer` cargo feature remains as a deprecated no-op
   compatibility flag (reports/e1-x-transfer.md).
+- The unused `src/experimental/transfer.rs` stub is no longer packaged.
 
 ### Experimental notes (NO-GO / rejected, listed honestly)
 - `MADV_FREE` / two-stage reclamation (E2): no ≥15% `mixed_live_32` win;
@@ -123,30 +140,6 @@ All notable changes to `yimalloc` are documented here. This project follows
   as v0.4.0 candidates ("purge-time TRANSFER-ring drain" could make the
   shard-limit win RSS-neutral, but needs a concurrency-safe drain)
   (reports/faz2-v6-l1.md §9; faz2-v6-l1-results box).
-
-## [0.2.3] - unreleased (development cycle; all changes below are included in [0.3.0])
-
-### Added
-- `PooledBuf` v2: `into_vec`, `from_vec`, `shrink_pool_to(max_retained_bytes)`,
-  plus thread-local `LocalBufPool` / `LocalPooledBuf`
-  (`MAX_LOCAL_BUFFERS = 8`), re-exported at the crate root
-  (release-master-plan box).
-- `benches/replay.rs` gained a `System` A/B baseline
-  (`common::sys_alloc` / `common::sys_dealloc`), warmup, and a three-round
-  median with checksum matching; wired into `benches/run_all.sh` /
-  `benches/run_matrix.sh` (release-master-plan box).
-- Regression tests `tests/buffer_regressions.rs`, `tests/buffer_v2.rs`,
-  `tests/profile_cabi.rs` and `examples/buffer_pool.rs`.
-
-### Fixed
-- `PooledBuf` drop guard: zero-capacity buffers are no longer returned to the
-  pool, and `acquire(min_cap)` picks the smallest sufficient buffer (best fit)
-  instead of first fit (release-master-plan box).
-- C-ABI `profile` accounting hooks on small paths fire exactly once per
-  operation (no double counting on fallback paths) (release-master-plan box).
-
-### Changed
-- CI `lint` job enforces that the root and `preload/` package versions match.
 
 ## [0.2.2] - 2026-12-17
 
