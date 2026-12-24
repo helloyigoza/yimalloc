@@ -46,7 +46,7 @@
     not(miri),
     not(feature = "system-backing")
 ))]
-#[path = "linux.rs"]
+#[path = "linux/mod.rs"]
 mod imp;
 
 #[cfg(all(

@@ -12,4 +12,5 @@ matching Markdown file. Historical campaigns are kept beside the current run
 under the same naming scheme.
 
 These files record that the listed results were given for that machine and
-version.
+version. The current Linux record for this modularized tree is
+[`intel-xeon-ubuntu-24.04-linux-v0.3.1.md`](intel-xeon-ubuntu-24.04-linux-v0.3.1.md).
