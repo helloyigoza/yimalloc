@@ -2,11 +2,11 @@
 
 Authoritative design documentation for the current `0.3.1` implementation (structural design introduced in `0.2.0`; `0.2.1`/`0.2.3` added correctness/perf fixes listed in `CHANGELOG.md`; `0.3.0` replaces the per-profile macro engines with one unified engine and adds graded hardening tiers, `stats` v2/v3, and `profile` v2). Deep measurement detail lives under `reports/`.
 
-## Unified engine architecture (`v0.3.0`, `src/classical.rs` + `src/profiles.rs`)
+## Unified engine architecture (`v0.3.0`, `src/classical/` + `src/profiles/`)
 
-- **One non-generic `Tcache` engine + `PolicyParams`.** `src/classical.rs` defines a single `Tcache` struct (`large: [LargeSlot; MAX_LARGE_SLOTS]` with a runtime `large_slots`) and one set of non-generic slow-path functions that read per-profile constants from a `&'static PolicyParams` (caps, batches, budgets, warm-pool caps, `HugeCache` cap/decay, `large_slots`). The `define_tcache_engine!` macro expansions of `0.2.x` are gone, so there is exactly one machine-code copy of the slow paths and no per-profile `.text` bloat (faz1-verification box; `reports/`).
+- **One non-generic `Tcache` engine + `PolicyParams`.** `src/classical/` defines a single `Tcache` struct (`large: [LargeSlot; MAX_LARGE_SLOTS]` with a runtime `large_slots`) and one set of non-generic slow-path functions that read per-profile constants from a `&'static PolicyParams` (caps, batches, budgets, warm-pool caps, `HugeCache` cap/decay, `large_slots`). The `define_tcache_engine!` macro expansions of `0.2.x` are gone, so there is exactly one machine-code copy of the slow paths and no per-profile `.text` bloat (faz1-verification box; `reports/`).
 - **Per-profile tiny TLS cells + cold hook registry.** Each profile keeps its own const-initialised `thread_local!` `UnsafeCell<Tcache>` (a few lines per profile, not a 450-line expansion), and `static PROFILE_HOOKS_SLOTS: [AtomicUsize; 4]` holds `*const ProfileHooks` fn-pointer tables (`cached_bytes`, `purge_current_thread`, `trim_current_thread`, `fork_rekey`) registered on a thread's first arm. Unused profiles keep no reachable TLS/code references, and `cached_bytes_current_thread()`/`fork_rekey_all_tcaches()` walk the registry instead of statically touching all four cells. `CURRENT_TC` (`Cell<*mut Tcache>`) tracks the armed cache for the calling thread so `purge_current_thread`/`trim_current_thread` can act without a TLS lookup on the fast path.
-- **Tcache bitmasks.** `Tcache` carries `armed_mask` (armed small classes), `spare_mask` (classes with a full spare batch), and `large_mask` (occupied large slots), so eviction/flush/trim scan only occupied slots instead of iterating every class/slot; `flush_coldest` and the large-slot pop/push use the masks directly (`src/classical.rs`).
+- **Tcache bitmasks.** `Tcache` carries `armed_mask` (armed small classes), `spare_mask` (classes with a full spare batch), and `large_mask` (occupied large slots), so eviction/flush/trim scan only occupied slots instead of iterating every class/slot; `flush_coldest` and the large-slot pop/push use the masks directly (`src/classical/`).
 - **`purge()` policy drift fixed.** `purge()` and the OOM reclaim path (`os::purge_cached_va_on_oom` via `active_purge_large_bins()`) drain the **active** profile's central/large-bin state; `0.2.x` helpers could drain the default `Yimalloc` policy while a profile was armed (faz1-verification box).
 
 ## Size classes (`src/class.rs`)
@@ -15,7 +15,7 @@ Authoritative design documentation for the current `0.3.1` implementation (struc
 
 ## OS virtual memory backend (`src/os/`)
 
-The OS layer is a module tree with one shared `imp` surface. Linux (`src/os/linux.rs`, `x86_64` and `aarch64`) talks directly to the kernel via inline-`asm!` syscalls (`SYS_mmap`, `SYS_mprotect`, `SYS_munmap`, `SYS_mremap`, `SYS_madvise`, `SYS_getrandom`, `SYS_futex`). Windows (`src/os/windows/`) uses `VirtualAlloc` / `VirtualFree` / `VirtualProtect`, 2 MiB small segments, large-bin reuse, and `MEM_DECOMMIT` purge. Miri, `--features system-backing`, and remaining hosts use `src/os/fallback.rs` (`std::alloc::System`).
+The OS layer is a module tree with one shared `imp` surface. Linux (`src/os/linux/`, `x86_64` and `aarch64`) talks directly to the kernel via inline-`asm!` syscalls (`SYS_mmap`, `SYS_mprotect`, `SYS_munmap`, `SYS_mremap`, `SYS_madvise`, `SYS_getrandom`, `SYS_futex`). Windows (`src/os/windows/`) uses `VirtualAlloc` / `VirtualFree` / `VirtualProtect`, 2 MiB small segments, large-bin reuse, and `MEM_DECOMMIT` purge. Miri, `--features system-backing`, and remaining hosts use `src/os/fallback.rs` (`std::alloc::System`).
 
 - **Small 64 KiB page pool (`SmallSegmentPool`):** Maps 2 MiB-aligned segments divided into 32 x 64 KiB slices, keeps **out-of-line slice-0 `PageFull` metadata** decoupled from slice 0 payload alignment constraints, caches warm slices, eagerly decommits empty pages via `madvise(MADV_DONTNEED)`, and calls `munmap` on fully empty segments respecting **`empty_segs`** hysteresis. Under `--features c-abi`, `SEG_BITMAP` uses an **`LA57` radix** structure to track active small slices lock-free for O(1) headerless pointer identification.
 - **Sharded large bins & segment pool (`LARGE_BINS_ARR` + `LargeSegmentPool`):** Pooled large objects in `(16 KiB ..= 1 MiB]` use per-bin sharded **`LARGE_BINS_ARR`** (up to **48 MiB** sharded pool capacity) backed by lock-free **`LargeSeg` granule-0 metadata**, maintaining `max_runs` / `empty_segs` hysteresis, `MADV_DONTNEED` decommit (including trailing decommit on in-place shrink), full-segment `munmap`, and in-place `mremap`/trailing-granule realloc fast paths.
@@ -25,7 +25,7 @@ The OS layer is a module tree with one shared `imp` surface. Linux (`src/os/linu
 
 Global allocator locks (`SmallSegmentPool`, `LargeSegmentPool`, `CENTRAL[c]`, `LARGE_MAP`, etc.) use `ForkMutex<T>` (`AtomicU32` + direct Linux `SYS_futex` wait/wake on `x86_64`/`aarch64` non-Miri builds, yielding fallback elsewhere). `install_fork_handlers()` registers `pthread_atfork(atfork_prepare, atfork_parent, atfork_child)` once per process from a `.init_array` process constructor and lazily on slow paths; in the child, `atfork_child` resets fork mutexes and reseeds the hardening cookie so child processes never inherit parent XOR masks or deadlocked mutex state. Experimental modules (`x-*`) still use `std::sync::Mutex` and remain outside the `atfork` protocol.
 
-## Classical core (`src/classical.rs`)
+## Classical core (`src/classical/`)
 
 - **Out-of-line slice-0 `PageFull` metadata:** Each 64 KiB page separates its immutable `PageHdr` and mutable `PageMeta` (plus `alloc_bits` under `--features hardening`), using `STRIDE_RECIP` fast reciprocal division instead of hardware integer division when mapping interior pointers to block indices during free/hardening validation.
 - **256 KiB per-thread `Tcache` budget:** Thread-local `UnsafeCell<Tcache>` handles small allocations (`<= 16 KiB`) with zero locks/atomics on the fast path, enforcing a **256 KiB per-thread byte budget** (evicting excess blocks back to `TRANSFER` / `CENTRAL` rather than retaining multi-megabyte per-thread small caches across idle threads) alongside `Tcache.large`.
@@ -60,9 +60,9 @@ listed in `reports/hardening-tiers-v2.md` §3:
 Measured costs (frozen-tree Gate D campaign 5): `alloc_churn` geomean 0.33x / 0.22x / 0.18x vs default
 for light / hardening / quarantine; `hardening-light` is a wash on `large` ≥256 KiB but 0.65x at
 64 KiB, while `hardening`/`quarantine` large rows are bimodal (GLC hit ≈56–65 ns vs fresh guarded
-`mmap` ≈40–70 µs). See `reports/release-gate/platform-e.md` and `BENCHMARKS.md`.
+`mmap` ≈40–70 µs). See `reports/release-gate/platform-e.md`, [`docs/benchmarks.md`](benchmarks.md), and `BENCHMARKS.md`.
 
-## C ABI & preload library (`src/cabi.rs`, `preload/`)
+## C ABI & preload library (`src/cabi/`, `preload/`)
 
 Enabling `--features c-abi` provides Rust-callable `yimalloc::cabi::yi_c_*` C allocator primitives backed by the **`LA57` radix `SEG_BITMAP`** for O(1) headerless small-pointer lookup and sharded **`LARGE_MAP`** (with `purge_shards()` reclamation during `purge()` / `malloc_trim()`).
 
@@ -74,9 +74,9 @@ Enabling `--features c-abi` provides Rust-callable `yimalloc::cabi::yi_c_*` C al
 
 ## Feature precedence
 
-Default features are empty (`classical` over `os.rs`). Any active hardening tier (`hardening-light` / `hardening` / `hardening-quarantine`) disables the experimental `x-*` routes so hardening invariants can never be bypassed; otherwise the experimental routes (`x-freelist`, `x-slab`, `x-arena`, `x-bitmap`) follow their priority order for `size <= 16384 && align <= 16`, falling back to `classical`. `x-transfer` is a **deprecated no-op compatibility flag** (kept so old feature lists compile; it selects no route — `reports/e1-x-transfer.md`).
+Default features are empty (`classical` over `src/os/`). Any active hardening tier (`hardening-light` / `hardening` / `hardening-quarantine`) disables the experimental `x-*` routes so hardening invariants can never be bypassed; otherwise the experimental routes (`x-freelist`, `x-slab`, `x-arena`, `x-bitmap`) follow their priority order for `size <= 16384 && align <= 16`, falling back to `classical`. `x-transfer` is a **deprecated no-op compatibility flag** (kept so old feature lists compile; it selects no route — `reports/e1-x-transfer.md`).
 
-## Statistics (`src/stats.rs`, `--features stats`) and profiling (`src/profile.rs`, `--features profile`)
+## Statistics (`src/stats/`, `--features stats`) and profiling (`src/profile/`, `--features profile`)
 
 Both features are OFF by default and compile to nothing in the default build.
 

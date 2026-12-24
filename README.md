@@ -11,7 +11,7 @@ static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 
 ## Result
 
-Measured on this host: Intel Xeon, 4 vCPUs, Ubuntu 24.04, Linux `6.12.120+`, glibc 2.39, `rustc 1.83.0`. Protocol: `bash benches/run_rivals.sh --full`, default features, release profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`). Full record: [`results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md`](results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md).
+Measured on this host: Intel Xeon, 4 vCPUs, Ubuntu 24.04, Linux `6.12.120+`, glibc 2.39, `rustc 1.83.0`. Protocol: `bash benches/run_rivals.sh --full`, default features, release profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`). Method and full tables: [`docs/benchmarks.md`](docs/benchmarks.md). Machine record: [`results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md`](results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md).
 
 The in-tree harness times yimalloc against `std::alloc::System` in the same process. On Linux that System path is glibc `malloc`. This run keeps the same binaries and measures the production rivals by replacing `malloc` with `LD_PRELOAD`:
 
@@ -127,11 +127,12 @@ The crate is split so each source file stays at most 500 lines:
 
 ## Documentation
 
+- [`docs/benchmarks.md`](docs/benchmarks.md) — current rival protocol and this host's tables
 - [`BENCHMARKS.md`](BENCHMARKS.md) — historical campaign tables
-- `bash benches/run_rivals.sh --full` — mimalloc / jemalloc / glibc comparison
 - [`TEST_RESULTS.md`](TEST_RESULTS.md) — sanitizer and feature-matrix notes
 - [`docs/internals.md`](docs/internals.md) — page, segment, and locking invariants
 - [`docs/limitations.md`](docs/limitations.md) — known limits
+- [`docs/environment.md`](docs/environment.md) — host and toolchain records
 - [`results/`](results/) — machine-named measurement records
 
 ## License

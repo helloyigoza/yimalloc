@@ -15,3 +15,4 @@ These files record that the listed results were given for that machine and
 version. The current Linux record compares yimalloc with mimalloc, jemalloc,
 and glibc:
 [`intel-xeon-ubuntu-24.04-linux-v0.3.1.md`](intel-xeon-ubuntu-24.04-linux-v0.3.1.md).
+The protocol is documented in [`docs/benchmarks.md`](../docs/benchmarks.md).

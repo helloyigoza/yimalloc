@@ -2,7 +2,9 @@
 
 This report records what was changed in response to the read-only audit
 ([`audit-verification.md`](audit-verification.md)), what was verified, and what
-was deliberately left alone. Baseline commit: `c961951`. The remediation work
+was deliberately left alone. Baseline commit: `c961951`. File paths and line
+numbers below are the `0.1.0` / `0.1.1` layout. The `v0.3.1` tree uses
+`src/classical/`, `src/os/`, `src/cabi/`, `src/stats/`, and `src/profile/`. The remediation work
 **is committed** (`c961951..fec54ff`), and the crate was published to
 crates.io as **0.1.0** on 2026-11-29T05:28:49Z and **0.1.1** on
 2026-11-29T10:12:17Z. Additional production-RSS fixes in 0.1.1 are described in

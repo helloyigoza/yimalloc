@@ -6,6 +6,10 @@ describe the code as audited, before the remediation recorded in
 [`remediation-report.md`](remediation-report.md). Post-fix locations live in
 that report, not here.
 
+The `v0.3.1` tree later split those monoliths into `src/classical/`,
+`src/os/`, `src/cabi/`, `src/stats/`, and `src/profile/`. Paths below are the
+audited `0.1.0` layout. Current design notes: [`internals.md`](internals.md).
+
 ## Methodology
 
 * Four disjoint scopes, one `explore` worker each, in a single parallel wave,
