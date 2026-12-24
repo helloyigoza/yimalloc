@@ -4,6 +4,18 @@ All notable changes to `yimalloc` are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `benches/run_rivals.sh` and `tools/summarize_rivals.py` compare native
+  yimalloc with mimalloc, jemalloc, glibc, and yimalloc `LD_PRELOAD` on the
+  same bench binaries.
+
+### Changed
+- README **Result** tables now report mimalloc `v3.7.3`, jemalloc `5.4.0`, and
+  glibc `2.39` on this host. `std::alloc::System` stays the in-process glibc
+  baseline beside those rivals.
+
 ## [0.3.1] - 2026-12-24
 
 ### Added
