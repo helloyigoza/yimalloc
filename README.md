@@ -11,25 +11,39 @@ static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 
 ## Result
 
-Measured on this host after the module split: Intel Xeon, 4 vCPUs, Ubuntu 24.04, Linux `6.12.120+`, glibc 2.39, `rustc 1.83.0`. Protocol: `bash benches/run_all.sh --full --rss-compare`, default features, release profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`). Full record: [`results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md`](results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md).
+Measured on this host: Intel Xeon, 4 vCPUs, Ubuntu 24.04, Linux `6.12.120+`, glibc 2.39, `rustc 1.83.0`. Protocol: `bash benches/run_rivals.sh --full`, default features, release profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`). Method and full tables: [`docs/benchmarks.md`](docs/benchmarks.md). Machine record: [`results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md`](results/intel-xeon-ubuntu-24.04-linux-v0.3.1.md).
 
-Values are medians against `std::alloc::System`. Speedup above `1.0x` means yimalloc is faster.
+The in-tree harness times yimalloc against `std::alloc::System` in the same process. On Linux that System path is glibc `malloc`. This run keeps the same binaries and measures the production rivals by replacing `malloc` with `LD_PRELOAD`:
 
-| Suite | yimalloc | System | Speedup |
-|---|---:|---:|---:|
-| `alloc_churn` 64 B | 6.228 ns | 10.160 ns | **1.631x** |
-| `alloc_churn_aligned` 1024/1024 | 6.154 ns | 64.061 ns | **10.410x** |
-| `micro` 64 B | 5.967 ns | 10.262 ns | **1.720x** |
-| `mixed` mixed | 36.969 ns | 89.246 ns | **2.414x** |
-| `large` 64 KiB | 62.372 ns | 71.456 ns | **1.146x** |
-| `multithread` scratch 4T | 297.95 Mops/s | 135.68 Mops/s | **2.196x** |
-| `procon` 4T | 24.349 Mops/s | 5.748 Mops/s | **4.236x** |
-| `replay` small_churn | 10.642 ns | 23.142 ns | **2.175x** |
-| `realloc` grow_shrink | 1795.665 ns | 1187.496 ns | 0.661x |
+- mimalloc `v3.7.3` (upstream release build)
+- jemalloc `5.4.0`
+- glibc `2.39`
+- yimalloc `LD_PRELOAD` (`preload/target/release/libyimalloc_preload.so`)
 
-RSS after `free_all` is **12.38 MiB** for yimalloc and **210.05 MiB** for System. After `post_blowout_purge`, yimalloc settles at **5.73 MiB**.
+Native yimalloc is the Rust API / `#[global_allocator]` path. Speedup above `1.0x` means yimalloc is faster.
 
-`realloc grow_shrink` is the measured loss on this host. `large` 8 MiB is `0.987x` versus System.
+| Suite | yimalloc | mimalloc | jemalloc | glibc | vs mimalloc |
+|---|---:|---:|---:|---:|---:|
+| `alloc_churn` 64 B | 6.254 ns | 6.415 ns | 7.323 ns | 10.163 ns | **1.026x** |
+| `alloc_churn_aligned` 1024/1024 | 6.130 ns | 15.872 ns | 13.799 ns | 64.457 ns | **2.589x** |
+| `micro` 64 B | 5.973 ns | 7.014 ns | 8.166 ns | 10.248 ns | **1.174x** |
+| `mixed` mixed | 35.233 ns | 69.215 ns | 78.176 ns | 87.081 ns | **1.964x** |
+| `large` 64 KiB | 61.968 ns | 79.333 ns | 363.673 ns | 73.842 ns | **1.280x** |
+| `large` 8 MiB | 11990.042 ns | 12972.362 ns | 2336631.245 ns | 11920.888 ns | **1.082x** |
+| `multithread` scratch 4T | 291.94 Mops/s | 322.48 Mops/s | 376.73 Mops/s | 137.20 Mops/s | 0.905x |
+| `procon` 4T | 25.38 Mops/s | 41.18 Mops/s | 40.67 Mops/s | 6.05 Mops/s | 0.616x |
+| `replay` small_churn | 5.876 ns | 5.963 ns | 6.600 ns | 14.070 ns | **1.015x** |
+| `realloc` grow_shrink | 1794.564 ns | 3914.511 ns | 2220.703 ns | 1190.083 ns | **2.181x** |
+
+Headline geomean: **1.265x** vs mimalloc, **2.035x** vs glibc, **2.393x** vs jemalloc. The jemalloc geomean is pulled up by `large` 8 MiB: default jemalloc returns that mapping to the OS, so every alloc/free pays page faults. Without that row the jemalloc geomean is **1.467x**.
+
+Measured losses against mimalloc on this host: `multithread` scratch 4T (`0.905x`) and `procon` 4T (`0.616x`). `realloc grow_shrink` still loses to glibc (`0.663x`) and wins against mimalloc.
+
+RSS after `free_all`: yimalloc **11.81 MiB**, glibc **200.30 MiB**, mimalloc **227.14 MiB**, jemalloc **225.02 MiB**. After `post_blowout_purge`, yimalloc settles at **6.01 MiB**. Rival RSS is the default configuration, without `MIMALLOC_PURGE_DELAY=0` or jemalloc `dirty_decay_ms:0`.
+
+The 7-app Rust suite geomean is **1.008x** vs mimalloc (`vec_churn` 103.537 vs 107.768 ns; `live_eviction` 475.654 vs 421.874 ns).
+
+`LD_PRELOAD` yimalloc pays the malloc ABI and default global-dynamic TLS, so its small-object churn is slower than native yimalloc and slower than mimalloc (`alloc_churn` 64 B: 13.749 vs 6.415 ns). That ABI-fair preload table is in the machine record.
 
 Earlier campaigns remain in [`BENCHMARKS.md`](BENCHMARKS.md) and [`results/`](results/).
 
@@ -113,10 +127,12 @@ The crate is split so each source file stays at most 500 lines:
 
 ## Documentation
 
+- [`docs/benchmarks.md`](docs/benchmarks.md) — current rival protocol and this host's tables
 - [`BENCHMARKS.md`](BENCHMARKS.md) — historical campaign tables
 - [`TEST_RESULTS.md`](TEST_RESULTS.md) — sanitizer and feature-matrix notes
 - [`docs/internals.md`](docs/internals.md) — page, segment, and locking invariants
 - [`docs/limitations.md`](docs/limitations.md) — known limits
+- [`docs/environment.md`](docs/environment.md) — host and toolchain records
 - [`results/`](results/) — machine-named measurement records
 
 ## License

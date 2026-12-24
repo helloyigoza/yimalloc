@@ -87,6 +87,9 @@ Per-workload ns/op medians (`vec_churn` / `json_build` / `hashmap_strings` / `so
 The `EscapeAgent` loss is dominated by `vec_churn`/`snapshot_clone` (tighter caches trade burst
 throughput for lower retention), while `FudChartsApp` stays closest to mimalloc overall.
 
+Current default-profile 7-app numbers on the `v0.3.1` Xeon host are in
+[`docs/benchmarks.md`](benchmarks.md): geomean **1.008x** vs mimalloc `v3.7.3`.
+
 ## Per-thread reclaim: `purge_current_thread` / `trim_current_thread`
 
 Both functions act **only on the calling thread's cache** and leave other threads untouched;
@@ -121,7 +124,7 @@ campaign 3).
 ### Workload hypotheses (pending longer real traces)
 
 The app profile rows are initial hypotheses derived from observed allocation
-mixtures; they are centralized in `src/profiles.rs` and exposed as
+mixtures; they are centralized in `src/profiles/` and exposed as
 `ProfileSpec`, and should be tuned after longer escape-agent / fudcharts-rs
 allocation traces and A/B measurements:
 
@@ -136,11 +139,11 @@ allocation traces and A/B measurements:
 
 ## Mechanism: genuine compile-time specialization
 
-- `src/profiles.rs` defines `ProfileSpec`, public profile types, and the
+- `src/profiles/` defines `ProfileSpec`, public profile types, and the
   internal `AllocPolicy` trait of associated constants (`LARGE_SLOTS`, budgets,
   cap input, warm-pool caps, large-bin caps, `HugeCache` cap/decay, derived
   `CAPS` / `MAX_CHAINS`, and a `USE_EXPERIMENTS` flag).
-- `src/classical.rs` defines the single **unified non-generic `Tcache` engine** (introduced in
+- `src/classical/` defines the single **unified non-generic `Tcache` engine** (introduced in
   `0.3.0`; it replaces the per-profile `define_tcache_engine!` macro expansions). All profile
   variation is read at runtime from a `&'static PolicyParams` (caps/batches/budgets/warm-pool
   caps/`large_slots`), so there is exactly one machine-code copy of the slow paths; the four
@@ -149,13 +152,13 @@ allocation traces and A/B measurements:
   `trim_current_thread`, `fork_rekey`) on a thread's first arm. `CURRENT_TC` tracks the armed cache
   for the calling thread. Bin caps, batches, budgets, flush/eviction logic, per-profile exit guard,
   and `cached_bytes_current_thread` are all driven per profile.
-- `src/os.rs` reads warm small/large caps, large-bin caps, `HugeCache` byte cap and decay window
+- `src/os/` reads warm small/large caps, large-bin caps, `HugeCache` byte cap and decay window
   from the active policy params on every production path (`alloc_small_page_for`,
   `free_small_page_for`, `big_*_for`, `large_pool_free_for`, `large_pool_try_realloc_in_place_for`,
   `huge_extents::pop/push/maybe_decay`). The OOM reclaim path uses `active_purge_large_bins()` so
   `purge_cached_va_on_oom` drains the **active** profile's bins instead of the default profile's
   (the `purge()` policy-drift fix).
-- `src/lib.rs` generic `GlobalAlloc` entry points (`global_alloc_for`,
+- `src/dispatch/` generic `GlobalAlloc` entry points (`global_alloc_for`,
   `global_dealloc_for`, `global_alloc_zeroed_for`, `global_realloc_for`) and
   the big-object path are monomorphized over the profile; default wrappers
   preserve `Yimalloc` and internal/experimental/C-ABI callers.

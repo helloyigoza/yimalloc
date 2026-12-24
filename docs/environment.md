@@ -1,6 +1,6 @@
 # Environment record (canonical)
 
-This file is the canonical, verbatim record of the machines and toolchains used for all `yimalloc` development and measurements. `BENCHMARKS.md` quotes the key lines from here; do not restate them from memory. Captured 2026-11-27 UTC by W4; Host C appended 2026-12-14. All commands were executed on the host unless noted.
+This file is the canonical, verbatim record of the machines and toolchains used for all `yimalloc` development and measurements. `BENCHMARKS.md` quotes the key lines from here; do not restate them from memory. Captured 2026-11-27 UTC by W4; Host C appended 2026-12-14; Host D appended 2026-12-24. All commands were executed on the host unless noted.
 
 ## 1. Host, kernel, OS
 
@@ -312,3 +312,61 @@ cargo 1.100.1 (3acc79c0c 2026-11-05)
 ```
 
 **Topology note:** Host C exposes 2 vCPUs (`available_parallelism() = 2`), so `multithread`/`procon` thread sweeps run at `1T`/`2T`, matching Host B's scale. The platform-specific baseline is `glibc 2.41`; no `mimalloc`/`jemalloc` comparison was run on Host C.
+
+## 7. Host D — 4-vCPU Intel Xeon Cloud VM (`2026-12-24`, `v0.3.1`)
+
+Captured on the host used for the current rival comparison (`bash benches/run_rivals.sh --full`) against mimalloc `v3.7.3`, jemalloc `5.4.0`, and glibc `2.39`. Tables: [`benchmarks.md`](benchmarks.md).
+
+```console
+$ uname -a
+Linux cursor 6.12.120+ #1 SMP PREEMPT_DYNAMIC Wed Dec 23 00:59:52 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+
+$ nproc
+4
+
+$ cat /etc/os-release
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.5 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+```
+
+`lscpu` (key lines, verbatim):
+
+```console
+Architecture:                            x86_64
+CPU(s):                                  4
+On-line CPU(s) list:                     0-3
+Vendor ID:                               GenuineIntel
+Model name:                              Intel(R) Xeon(R) Processor
+Thread(s) per core:                      1
+Core(s) per socket:                      4
+Socket(s):                               1
+Hypervisor vendor:                       KVM
+Virtualization type:                     full
+L1d cache:                               192 KiB (4 instances)
+L1i cache:                               128 KiB (4 instances)
+L2 cache:                                8 MiB (4 instances)
+L3 cache:                                320 MiB (1 instance)
+```
+
+```console
+$ free -h
+Mem:            15Gi
+
+$ cat /sys/kernel/mm/transparent_hugepage/enabled
+always [madvise] never
+
+$ ldd --version | head -1
+ldd (Ubuntu GLIBC 2.39-0ubuntu8.9) 2.39
+
+$ rustc --version
+rustc 1.83.0 (90b35a623 2024-11-26)
+
+$ cargo --version
+cargo 1.83.0 (5ffbef321 2024-10-29)
+```
+
+**Topology note:** Host D exposes 4 vCPUs, so `multithread`/`procon` thread sweeps run through `4T`. Rival libraries were built from upstream tags: mimalloc `v3.7.3` and jemalloc `5.4.0`.

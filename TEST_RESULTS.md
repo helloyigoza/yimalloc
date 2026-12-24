@@ -1,8 +1,21 @@
 # Test & Sanitizer Results
 
-Sections §1–§5 preserve the historical `0.1.0` / `0.1.1` baseline and remediation checks recorded on the 8-vCPU Ryzen 9 9950X host (`2026-11-28` / `2026-11-29`). **Section §6** records the full, current **`0.2.0`** release-verification suite executed after all source edits on the 2-vCPU Intel Xeon VM (`2026-11-30`), including **Miri**, **ASan**, **TSan (`-Zbuild-std`)**, 21 Cargo feature/doc/release configurations, 29-symbol `preload` C/C++17 checks, `660k`-op differential fuzzing, and `cargo package`.
+Sections §1–§5 preserve the historical `0.1.0` / `0.1.1` baseline and remediation checks recorded on the 8-vCPU Ryzen 9 9950X host (`2026-11-28` / `2026-11-29`). **Section §6** records the **`0.2.0`** release-verification suite executed after all source edits on the 2-vCPU Intel Xeon VM (`2026-11-30`), including **Miri**, **ASan**, **TSan (`-Zbuild-std`)**, 21 Cargo feature/doc/release configurations, 29-symbol `preload` C/C++17 checks, `660k`-op differential fuzzing, and `cargo package`.
 
-**The current release is `0.3.1`.** Windows native verification for this tree is recorded in **“`0.3.1` Windows verification”** below. The `0.3.0` Linux gates A–E remain the previous release record. §1–§6 are kept as history.
+**The current release is `0.3.1`.** Linux verification for this modularized tree is in **“`0.3.1` Linux verification”**. Windows native verification is in **“`0.3.1` Windows verification”**. The `0.3.0` Linux gates A–E remain the previous release record. §1–§6 are kept as history.
+
+## `0.3.1` Linux verification (2026-12-24) — CURRENT
+
+Host: Intel Xeon, 4 vCPUs, Ubuntu 24.04.5 LTS, Linux `6.12.120+`, glibc 2.39, `rustc 1.83.0`. Modularized `v0.3.1` tree, `RUST_TEST_THREADS=1`.
+
+| config | result |
+|---|---|
+| `cargo fmt --all --check` | pass |
+| `cargo clippy --all-targets -- -D warnings` | pass |
+| default `cargo test --lib --tests` | pass (61 lib tests + integration targets) |
+| rival benches `bash benches/run_rivals.sh --full` | recorded in [`docs/benchmarks.md`](docs/benchmarks.md) |
+
+GitHub Actions on this repository currently fail before a runner is assigned (`runner_id = 0`, empty steps). The same pattern is present on `main`. Local verification above is the record for this tree.
 
 ## `0.3.1` Windows verification (2026-12-24)
 
@@ -21,7 +34,7 @@ Host: Intel Xeon Platinum 8559C, 4 logical CPUs, 16 GiB RAM, Windows Server 2022
 
 Machine-named records live under [`results/`](results/).
 
-## `0.3.0` release verification (2026-12-24, frozen tree) — CURRENT
+## `0.3.0` release verification (2026-12-24, frozen tree)
 
 Scope: frozen `/root/yimalloc` tree, manifests `version = "0.3.0"`. The published record of gates A–E is this section plus [`BENCHMARKS.md`](BENCHMARKS.md#platform-e--v030-frozen-tree-5-process-interleaved). The original campaign wrote Gate A `reports/release-gate/test-matrix.md` (+ `logs/gate-a/`), Gate B `reports/release-gate/miri-sanitizers.md` (+ `logs/gate-b/`), Gate C `reports/release-gate/preload-package.md` (+ `logs/gate-c/`), Gate D `reports/release-gate/platform-e.md` (+ `logs/gate-d/`), Gate E2 `logs/gate-e2/`, and checklist `reports/release-gate/FINAL-CHECKLIST.md` on the measurement host. Those raw files live under the gitignored `reports/` tree and are not in the repository.
 

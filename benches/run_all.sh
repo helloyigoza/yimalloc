@@ -17,6 +17,7 @@
 #   bash benches/run_all.sh --no-default-features        # classical fallback
 #   bash benches/run_all.sh --full --rss-compare         # also emit system RSS baseline
 #   YIMALLOC_BENCH_OPS_SCALE=0.01 bash benches/run_all.sh --full  # fractional full
+#   bash benches/run_rivals.sh --full                    # mimalloc / jemalloc / glibc
 #
 # Every BENCH| line is machine-readable: BENCH|suite=...|alloc=...|key=value...
 # Raw logs: target/bench-results/<timestamp>/<bench>.log plus all.log and summary.txt.
