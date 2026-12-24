@@ -199,7 +199,7 @@ allocation traces and A/B measurements:
 
 - **escape-agent**: replace the global allocator type with
   `yimalloc::profiles::EscapeAgent` (unit value) or `EscapeAgent::new()`; keep
-  `yimalloc = "0.2.2"` (branch uses local path until published). Existing safe
+  `yimalloc = "0.3.0"`. Existing safe
   `oc-alloc` wrappers and the `yimalloc::buffer::{PooledBuf, ...}` API are
   unaffected; profile selection is a one-line type change. Validate in an
   isolated temp target/data dir before any deferred live switchover.

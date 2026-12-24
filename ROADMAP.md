@@ -66,7 +66,9 @@ Aşağıdaki dosyalarda `0.1.1` içine giren `256 KiB` `Tcache` bütçesi ve gü
 
 ---
 
-## Faz 3 — `v0.3.0`: Platform Taşınabilirliği & İleri Doğrulama
+## Faz 3 — `v0.3.0` sonrası: Platform Taşınabilirliği & İleri Doğrulama
+
+`v0.3.0` Linux x86_64 üzerinde yayınlandı. Aşağıdaki maddeler `0.3.0` kapsamına alınmadı ve açık kaldı:
 
 1. **Gerçek ARM64 (`aarch64`) ve 16 KiB / 64 KiB Sayfa Çekirdeği Doğrulaması:**
    - Mevcut `page_size()` (`AT_PAGESZ`) çözümü `x86_64` 4 KiB çekirdekte test edildi (`docs/limitations.md:26-27,41-43`). `qemu-aarch64-static` / ARM64 runner ile 16 KiB ve 64 KiB sayfa boyutlu ortamda doğrudan test + CI adımı eklemek.

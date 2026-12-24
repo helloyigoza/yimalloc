@@ -4,7 +4,8 @@ This document records three measured platforms cleanly separated:
 
 - **Platform A (Sections §1–§10, plus Campaign v2 / Rust-App / Idle-RSS 0.1.x):** AMD Ryzen 9 9950X (`8` vCPUs online `0-7`, `taskset -c 0-7`), Linux `7.0.0-43-generic` / `7.0.0-44-generic`, Ubuntu 26.04 `glibc 2.43`, measured on `0.1.0` / `0.1.1` (`cargo bench --no-default-features`).
 - **Platform B ([`v0.2.0` on 2-vCPU Intel Xeon VM](#platform-b-2-vcpu-intel-xeon--230-ghz-vm-v020-2026-11-30)):** Intel Xeon @ 2.30 GHz (`2` vCPUs, `Linux 6.18.57 #1-NixOS`, Ubuntu 24.04 `glibc 2.39-0ubuntu8.12`, `libmimalloc2.0 2.1.2+ds-2`), measured cleanly unloaded on the current **`v0.2.0`** tree (`2026-11-30`) against both `glibc 2.39` and `libmimalloc 2.1.2` across all Rust suites, `12`-thread idle-RSS, 7 pure-Rust apps, C-ABI `LD_PRELOAD`, and `--features hardening`/`stats`.
-- **Platform C ([`v0.2.0` on 2-vCPU AMD EPYC 9684X Cloud VM](#platform-c-v020-on-2-vcpu-amd-epyc-9684x-cloud-vm-2026-12-14)):** **current-headline run** (`v0.2.0`, `2026-12-14`), Debian 13 `glibc 2.41`, default features, all nine Rust suites (`bash benches/run_all.sh --full`) against `std::alloc::System` only.
+- **Platform C ([`v0.2.0` on 2-vCPU AMD EPYC 9684X Cloud VM](#platform-c-v020-on-2-vcpu-amd-epyc-9684x-cloud-vm-2026-12-14)):** `v0.2.0` headline run (`2026-12-14`), Debian 13 `glibc 2.41`, default features, all nine Rust suites (`bash benches/run_all.sh --full`) against `std::alloc::System` only.
+- **Platform E ([`v0.3.0` frozen tree](#platform-e--v030-frozen-tree-5-process-interleaved)):** **current-headline run** (`v0.3.0`, `2026-12-24`), AMD Ryzen 9 9950X 8-vCPU guest, `glibc 2.43`, 5-process interleaved suites against `std::alloc::System`, plus the 7-app campaign against `System` and `mimalloc`.
 
 ### Platform A Environment & Methodology (`0.1.x`, Ryzen 9 9950X)
 - **CPU / Pinning:** AMD Ryzen 9 9950X (8 vCPUs online `0-7`, `taskset -c 0-7`), Linux `7.0.0-43-generic`
@@ -983,8 +984,8 @@ Timer quantization floors `p50` near `30 ns`; compare distribution shapes rather
 
 ## Platform E — `v0.3.0` (frozen tree, 5-process interleaved)
 
-Source: `reports/release-gate/platform-e.md` (Release Gate D, 2026-12-24) with raw logs under
-`reports/release-gate/logs/gate-d/` and per-suite Markdown under `…/logs/gate-d/reports/`.
+Source: Release Gate D campaign of 2026-12-24. Raw logs were written under the gitignored
+`reports/release-gate/` tree on the measurement host; the tables below are the published record.
 This is the current headline campaign for the `v0.3.0` tree; Platforms C/B/A above are kept as history.
 
 ### Environment

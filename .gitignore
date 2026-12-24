@@ -10,3 +10,7 @@ Cargo.lock.orig
 *.profraw
 perf.data*
 reports/
+**/target/
+**/__pycache__/
+*.pyc
+*.pyo
