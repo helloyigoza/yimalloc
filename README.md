@@ -1,8 +1,8 @@
 # yimalloc
 
-**A pure-Rust general-purpose memory allocator — zero dependencies, direct Linux VM syscalls, and a lock-free thread-local fast path.**
+**A pure-Rust general-purpose memory allocator — zero dependencies, direct Linux VM syscalls, native Windows `VirtualAlloc`, and a lock-free thread-local fast path.**
 
-`yimalloc` (`0.3.0`) is a drop-in `#[global_allocator]` for Rust and an `LD_PRELOAD` / static-link allocator for C and C++. It contains no C sources, no `build.rs`, no `libc` crate, and **no external dependencies**; MSRV is `1.80`.
+`yimalloc` (`0.3.1`) is a drop-in `#[global_allocator]` for Rust and an `LD_PRELOAD` / static-link allocator for C and C++. It contains no C sources, no `build.rs`, no `libc` crate, and **no external dependencies**; MSRV is `1.80`.
 
 ```rust
 #[global_allocator]
@@ -10,6 +10,10 @@ static ALLOC: yimalloc::Yimalloc = yimalloc::Yimalloc;
 ```
 
 ---
+
+## v0.3.1 Windows Support
+
+`v0.3.1` keeps the `0.3.0` public API and adds a native Windows backend. On Windows `x86_64` / `aarch64` (outside Miri and without `--features system-backing`) small pages come from 2 MiB `VirtualAlloc` segments, large objects reuse sharded bins, and `purge()` decommits warm slices with `MEM_DECOMMIT`. Machine-named measurement records live under [`results/`](results/).
 
 ## v0.3.0 Feature Release
 
@@ -83,7 +87,7 @@ Feature chain: `hardening-quarantine` → `hardening` → `hardening-light`. Cos
 ## Highlights
 
 - **Zero external dependencies.** Standard `cargo`, no native toolchain requirements, MSRV `1.80`, dual-licensed `MIT OR Apache-2.0`.
-- **Direct kernel interface on Linux.** Uses inline `asm!` for `mmap`, `munmap`, `madvise`, `mremap`, `getrandom`, and private `futex` on `x86_64` and `aarch64`. Falls back to `std::alloc::System` on Windows, macOS, Miri, or with `--features system-backing`.
+- **Direct kernel interface on Linux and Windows.** Linux uses inline `asm!` for `mmap`, `munmap`, `madvise`, `mremap`, `getrandom`, and private `futex` on `x86_64` and `aarch64`. Windows uses `VirtualAlloc` / `VirtualFree` / `VirtualProtect` and `WaitOnAddress`. macOS, Miri, and `--features system-backing` still fall back to `std::alloc::System`.
 - **Fast path for small and over-aligned allocations.** A `const`-initialized thread-local `UnsafeCell<Tcache>` serves 36 geometric small classes (`<= 16 KiB`) through a 256-byte `SMALL_LUT` — no locks, atomics, or integer division on the hot path. Over-aligned allocations (`align = 64..1024 B`) stay on this same TLS path.
 - **Scalable multithreading.** Lock-free Vyukov bounded MPMC `TRANSFER` rings, a 48 MiB sharded `LARGE_BINS_ARR` pool, an `1..8 MiB` `HugeCache`, LA57 radix `SEG_BITMAP`, and sharded `LARGE_MAP` shrinking.
 - **Aggressive RSS reclamation.** A 256 KiB per-thread `Tcache` budget, coarse `HugeCache` decay, pool hysteresis, and `purge()` drain and return idle memory.
@@ -243,7 +247,7 @@ Full per-platform tables and methodology: [`BENCHMARKS.md`](BENCHMARKS.md) (Plat
 
 ```toml
 [dependencies]
-yimalloc = "0.3.0"
+yimalloc = "0.3.1"
 ```
 
 ```rust
@@ -316,11 +320,12 @@ gcc -O3 app.c $PWD/preload/target/release/libyimalloc_preload.a -lpthread -ldl -
 - `install_fork_handlers()` / `fork_handlers_installed()` — idempotent `.init_array` + lazy `pthread_atfork` registration; children reset fork mutexes and reseed hardening cookies.
 - `benchmark_alloc(size, align)`, `benchmark_dealloc`, `benchmark_realloc` — direct allocator entry points used by the benchmark harness.
 - `heap_stats()` / `reset_stats()` — operation and byte counters (`--features stats` or `cfg(test)`).
-- `current_rss_bytes()` / `peak_rss_bytes()` — Linux `VmRSS` / `VmHWM` helpers.
+- `current_rss_bytes()` / `peak_rss_bytes()` — Linux `VmRSS` / `VmHWM` helpers, or Windows working-set counters.
 
 **Further reading**
 
 - [`BENCHMARKS.md`](BENCHMARKS.md) — current Platform E (`v0.3.0`) run and historical Platform A/B/C campaigns.
+- [`results/`](results/) — machine-named measurement records, including the Windows `v0.3.1` run.
 - [`TEST_RESULTS.md`](TEST_RESULTS.md) — Miri, ASan, TSan, feature-matrix, preload, fuzzer, and packaging results.
 - [`docs/internals.md`](docs/internals.md) — page, segment, locking invariants, and feature precedence.
 - [`docs/profiles.md`](docs/profiles.md) — compile-time app profiles: knob table, specialization mechanism, invariants, and integration notes.

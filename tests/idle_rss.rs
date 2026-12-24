@@ -5,16 +5,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-/// VmRSS in KiB from `/proc/self/status`, or `None` when unavailable.
+/// Current RSS in KiB, or `None` when the platform helper is unavailable.
 fn vm_rss_kb() -> Option<usize> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb = rest.split_whitespace().next()?.parse::<usize>().ok()?;
-            return Some(kb);
-        }
-    }
-    None
+    yimalloc::current_rss_bytes().map(|bytes| bytes / 1024)
 }
 
 fn xorshift64(state: &mut u64) -> u64 {
@@ -42,7 +35,7 @@ fn idle_rss_returns_near_baseline_after_purge() {
         return;
     }
     let Some(baseline) = vm_rss_kb() else {
-        eprintln!("skipped: /proc/self/status unavailable");
+        eprintln!("skipped: RSS helper unavailable");
         return;
     };
 

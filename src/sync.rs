@@ -2,7 +2,8 @@
 //!
 //! Uses a single 32-bit atomic word (`0` = unlocked, `1` = locked uncontended,
 //! `2` = locked with potential waiters), Linux `SYS_futex` private wait/wake on
-//! Linux `x86_64`/`aarch64` outside Miri, and `std::thread::yield_now()`
+//! Linux `x86_64`/`aarch64` outside Miri, Windows `WaitOnAddress` /
+//! `WakeByAddressSingle` on Windows outside Miri, and `std::thread::yield_now()`
 //! elsewhere. Unlike `std::sync::Mutex`, it provides explicit raw acquire and
 //! release methods so `pthread_atfork(prepare, parent, child)` handlers can
 //! serialize and cleanly reset locks across `fork()`.
@@ -234,20 +235,62 @@ fn futex_wake_one(word: &AtomicU32) {
     }
 }
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(miri)
+#[cfg(all(target_os = "windows", not(miri)))]
+#[inline]
+fn futex_wait(word: &AtomicU32, expected: u32) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitOnAddress(
+            address: *const u8,
+            compare: *const u8,
+            address_size: usize,
+            milliseconds: u32,
+        ) -> i32;
+    }
+    let compare = expected;
+    // SAFETY: `word` is an aligned `AtomicU32`; `WaitOnAddress` compares
+    // `address_size` bytes and returns when the value changes or on timeout.
+    unsafe {
+        let _ = WaitOnAddress(
+            word as *const AtomicU32 as *const u8,
+            &compare as *const u32 as *const u8,
+            core::mem::size_of::<u32>(),
+            0xFFFF_FFFF,
+        );
+    }
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+#[inline]
+fn futex_wake_one(word: &AtomicU32) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WakeByAddressSingle(address: *const u8);
+    }
+    // SAFETY: `word` is the same aligned atomic waited on by `futex_wait`.
+    unsafe { WakeByAddressSingle(word as *const AtomicU32 as *const u8) };
+}
+
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(miri)
+    ),
+    all(target_os = "windows", not(miri))
 )))]
 #[inline]
 fn futex_wait(_word: &AtomicU32, _expected: u32) {
     std::thread::yield_now();
 }
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(miri)
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(miri)
+    ),
+    all(target_os = "windows", not(miri))
 )))]
 #[inline]
 fn futex_wake_one(_word: &AtomicU32) {}

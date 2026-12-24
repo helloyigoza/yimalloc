@@ -168,7 +168,7 @@ fn concurrent_threads_mixing_profiles_stay_isolated() {
     yimalloc::purge();
 }
 
-#[cfg(feature = "hardening")]
+#[cfg(all(feature = "hardening", target_os = "linux", not(miri)))]
 #[test]
 fn fork_after_multi_profile_registration_rekeys_registered_tcaches() {
     let _g = locked();
@@ -207,7 +207,7 @@ fn fork_after_multi_profile_registration_rekeys_registered_tcaches() {
     yimalloc::purge_current_thread();
 }
 
-#[cfg(feature = "hardening")]
+#[cfg(all(feature = "hardening", target_os = "linux", not(miri)))]
 extern "C" {
     fn fork() -> i32;
     fn _exit(code: i32) -> !;

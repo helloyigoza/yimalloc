@@ -815,6 +815,7 @@ mod imp {
     /// Fork-child reset: never spins on the odd epoch, because the thread that
     /// set it may not exist in the child process. Forces an even epoch and
     /// clears committed globals and this thread's local counters directly.
+    #[cfg(all(target_os = "linux", not(miri)))]
     pub(super) fn fork_reset() {
         let e = PROFILE_EPOCH.load(Ordering::Relaxed);
         let new_even = (e & !1).wrapping_add(2);
@@ -891,7 +892,7 @@ pub(crate) fn flush_current_thread_on_exit() {
 /// a `fork()` child. Called from the Linux `pthread_atfork` child handler;
 /// touches atomics and TLS only, never allocates, locks, or spins on another
 /// thread's epoch. The parent process is unaffected (copy-on-write).
-#[cfg(feature = "profile")]
+#[cfg(all(feature = "profile", target_os = "linux", not(miri)))]
 #[inline]
 pub(crate) fn fork_reset_child() {
     imp::fork_reset();
