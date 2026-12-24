@@ -1,7 +1,7 @@
 //! Compile-time application-specific allocator profiles.
 //!
 //! Each profile is a distinct unit allocator type with its own `GlobalAlloc`
-//! implementation, its own per-thread cache layout, and its own compile-time
+//! implementation, its own per-thread cache instance, and its own compile-time
 //! slow-path/OS-pool parameters. Consumers select one profile at compile time
 //! without writing any `unsafe` code (safe under `#![forbid(unsafe_code)]`):
 //!
@@ -14,17 +14,20 @@
 //! ```
 //!
 //! Profiles are **not** runtime-switchable. All profile allocator types share
-//! the process-global central/transfer rings and OS pools (one profile per
-//! process invariant), while each profile has a distinct `Tcache` type and
-//! monomorphized slow-path code. `yimalloc::purge()`, the Linux `pthread_atfork`
-//! handlers, and `profile` feature accounting all operate on the shared choke
-//! points and therefore cover whichever profile allocator a process uses.
+//! one `Tcache` layout, the process-global central/transfer rings, and OS pools,
+//! while each profile keeps its own tiny per-thread `Tcache` cell and compile-time
+//! `PolicyParams`. Multiple profiles may safely be used in one process: cold
+//! cache arming registers a profile's hooks in a bounded slot table, and
+//! `yimalloc::purge()`, `yimalloc::purge_current_thread()`,
+//! `yimalloc::trim_current_thread(...)`, the Linux `pthread_atfork` handlers,
+//! and `profile` feature accounting route through those registered hooks (or
+//! default to `Yimalloc` before any profile cache is armed).
 //!
 //! # Knob table
 //!
 //! | knob | `Yimalloc` (0.2.1) | `EscapeAgent` | `FudChartsApp` | `FudChartsFootprint` |
 //! |---|---|---|---|---|
-//! | `LARGE_SLOTS` (Tcache array length) | 8 | 4 | 12 | 16 |
+//! | `LARGE_SLOTS` (active Tcache large slots) | 8 | 4 | 12 | 16 |
 //! | `TCACHE_BIN_BUDGET` | 256 KiB | 128 KiB | 384 KiB | 512 KiB |
 //! | `TCACHE_LARGE_BUDGET` | 1 MiB | 256 KiB | 1 MiB | 2 MiB |
 //! | `CAP_BYTES_PER_CLASS` | 10 KiB | 8 KiB | 12 KiB | 12 KiB |
@@ -114,11 +117,12 @@ pub(crate) trait AllocPolicy: 'static {
     const HUGE_DECAY_NS: u64;
     const CAPS: [u32; SMALL_CLASSES];
     const MAX_CHAINS: [usize; SMALL_CLASSES];
+    fn policy_params() -> &'static crate::classical::PolicyParams;
 }
 
 /// Implement `AllocPolicy` + safe unit allocator type + `GlobalAlloc` from a
 /// single ordered knob list, so `ProfileSpec`, trait constants, and the
-/// generated engine cannot drift apart.
+/// per-profile `PolicyParams` cannot drift apart.
 macro_rules! define_app_profile {
     (
         $(#[$meta:meta])*
@@ -134,7 +138,8 @@ macro_rules! define_app_profile {
         large_bin_max_bytes = $bin_max:expr,
         large_bin_per_bin_bytes = $bin_per_bin:expr,
         huge_cache_max_bytes = $huge_max:expr,
-        huge_decay_ns = $decay:expr
+        huge_decay_ns = $decay:expr,
+        tc_module = $tc_mod:ident
     ) => {
         /// Compile-time compatible metadata for this profile.
         pub const $spec: ProfileSpec = ProfileSpec {
@@ -200,6 +205,9 @@ macro_rules! define_app_profile {
                 crate::class::build_caps_with(Self::CAP_BYTES_PER_CLASS);
             const MAX_CHAINS: [usize; SMALL_CLASSES] =
                 crate::class::build_max_chains_with(Self::CAP_BYTES_PER_CLASS);
+            fn policy_params() -> &'static crate::classical::PolicyParams {
+                &crate::classical::$tc_mod::PARAMS
+            }
         }
 
         // SAFETY: delegates to the crate's internal allocator engine with this
@@ -249,7 +257,8 @@ define_app_profile! {
     large_bin_max_bytes = 24 * 1024 * 1024,
     large_bin_per_bin_bytes = 4 * 1024 * 1024,
     huge_cache_max_bytes = 32 * 1024 * 1024,
-    huge_decay_ns = 100_000_000
+    huge_decay_ns = 100_000_000,
+    tc_module = escape_agent_tc
 }
 
 define_app_profile! {
@@ -266,7 +275,8 @@ define_app_profile! {
     large_bin_max_bytes = 48 * 1024 * 1024,
     large_bin_per_bin_bytes = 8 * 1024 * 1024,
     huge_cache_max_bytes = 48 * 1024 * 1024,
-    huge_decay_ns = 200_000_000
+    huge_decay_ns = 200_000_000,
+    tc_module = fud_charts_app_tc
 }
 
 define_app_profile! {
@@ -284,8 +294,55 @@ define_app_profile! {
     large_bin_max_bytes = 64 * 1024 * 1024,
     large_bin_per_bin_bytes = 12 * 1024 * 1024,
     huge_cache_max_bytes = 64 * 1024 * 1024,
-    huge_decay_ns = 150_000_000
+    huge_decay_ns = 150_000_000,
+    tc_module = fud_charts_footprint_tc
 }
+
+/// Semantic preset for low-RSS, many-thread services: exact type alias of
+/// [`EscapeAgent`] (128 KiB bin budget, 4 large slots, 32 MiB huge-cache cap).
+///
+/// Being an alias, `<LowRss as core::alloc::GlobalAlloc>` is the exact same
+/// implementation as `EscapeAgent` and shares its thread-local cache; its
+/// [`EscapeAgent::profile_spec()`] `name` remains `"escape-agent"`. No extra
+/// TLS statics or `GlobalAlloc` impls are introduced.
+///
+/// ```
+/// #![forbid(unsafe_code)]
+/// let p = yimalloc::profiles::LowRss::new();
+/// assert_eq!(yimalloc::profiles::LowRss::profile_spec(), yimalloc::profiles::ESCAPE_AGENT_SPEC);
+/// let _ = p;
+/// ```
+pub type LowRss = EscapeAgent;
+
+/// Semantic preset for general-purpose mixed application workloads: exact
+/// type alias of [`FudChartsApp`] ("Balanced web/bot profile"; 384 KiB bin
+/// budget, 12 large slots, 48 MiB huge-cache cap).
+///
+/// `Balanced` is an alias of `FudChartsApp` (same `GlobalAlloc` impl and
+/// thread-local cache; `profile_spec().name` is `"fudcharts-app"`).
+///
+/// ```
+/// #![forbid(unsafe_code)]
+/// let p = yimalloc::profiles::Balanced::new();
+/// assert_eq!(yimalloc::profiles::Balanced::profile_spec(), yimalloc::profiles::FUD_CHARTS_APP_SPEC);
+/// let _ = p;
+/// ```
+pub type Balanced = FudChartsApp;
+
+/// Semantic preset for maximum-throughput burst workloads with large caches
+/// and pools: exact type alias of [`FudChartsFootprint`] (512 KiB bin budget,
+/// 16 large slots, 2 MiB large-block Tcache budget, 64 MiB huge-cache cap).
+///
+/// `HighThroughput` is an alias of `FudChartsFootprint` (same `GlobalAlloc`
+/// impl and thread-local cache; `profile_spec().name` is `"fudcharts-footprint"`).
+///
+/// ```
+/// #![forbid(unsafe_code)]
+/// let p = yimalloc::profiles::HighThroughput::new();
+/// assert_eq!(yimalloc::profiles::HighThroughput::profile_spec(), yimalloc::profiles::FUD_CHARTS_FOOTPRINT_SPEC);
+/// let _ = p;
+/// ```
+pub type HighThroughput = FudChartsFootprint;
 
 // The default `Yimalloc` profile keeps exact 0.2.1 behavior and precedence.
 impl AllocPolicy for crate::Yimalloc {
@@ -303,6 +360,9 @@ impl AllocPolicy for crate::Yimalloc {
     const CAPS: [u32; SMALL_CLASSES] = crate::class::build_caps_with(Self::CAP_BYTES_PER_CLASS);
     const MAX_CHAINS: [usize; SMALL_CLASSES] =
         crate::class::build_max_chains_with(Self::CAP_BYTES_PER_CLASS);
+    fn policy_params() -> &'static crate::classical::PolicyParams {
+        &crate::classical::yimalloc_tc::PARAMS
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +484,10 @@ mod tests {
     }
 
     fn check_policy<P: AllocPolicy>(s: ProfileSpec) {
+        assert_eq!(P::policy_params().caps, P::CAPS);
+        assert_eq!(P::policy_params().large_slots, s.large_slots);
+        assert_eq!(P::policy_params().bin_budget, s.tcache_bin_budget);
+        assert_eq!(P::policy_params().large_budget, s.tcache_large_budget);
         assert_eq!(P::LARGE_SLOTS, s.large_slots);
         assert_eq!(P::TCACHE_BIN_BUDGET, s.tcache_bin_budget);
         assert_eq!(P::TCACHE_LARGE_BUDGET, s.tcache_large_budget);

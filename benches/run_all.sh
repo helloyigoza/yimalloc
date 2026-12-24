@@ -9,6 +9,7 @@
 #   cargo bench --bench realloc
 #   cargo bench --bench latency
 #   cargo bench --bench rss
+#   cargo bench --bench replay
 #   bash benches/run_all.sh                              # fast smoke (YIMALLOC_BENCH_OPS=20000)
 #   bash benches/run_all.sh --full                       # full runs (per-binary default counts)
 #   bash benches/run_all.sh --features x-freelist        # one feature variant, fast
@@ -23,7 +24,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-BENCHES=(alloc_churn micro multithread procon mixed large realloc latency rss)
+BENCHES=(alloc_churn micro multithread procon mixed large realloc latency rss replay)
 TAG=$(printf '%s' "${*:-default}" | tr -c '[:alnum:]_=-' '_')
 OUT="target/bench-results/$(date -u +%Y%m%dT%H%M%SZ)_${TAG}"
 mkdir -p "$OUT"
@@ -102,6 +103,7 @@ bench_lines() {
   bench_lines | grep 'suite=latency' | grep -E 'metric=p(50|99|999|9999)\|' || true
   bench_lines | grep 'suite=rss' || true
   bench_lines | grep 'suite=realloc' || true
+  bench_lines | grep 'suite=replay' | grep 'stat=median' || true
 } > "$OUT/summary.txt"
 
 cat "$OUT/summary.txt"

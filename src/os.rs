@@ -601,7 +601,7 @@ mod imp {
     /// `None` when the syscall is unavailable (pre-3.17 kernels, seccomp
     /// filters) so callers can mix whatever other entropy they have instead of
     /// failing hardening entirely.
-    #[cfg_attr(not(feature = "hardening"), allow(dead_code))]
+    #[cfg_attr(not(feature = "hardening-light"), allow(dead_code))]
     pub(crate) fn random_seed() -> Option<u64> {
         let mut out: u64 = 0;
         // SAFETY: `out` is a valid, aligned, writable 8-byte buffer and the
@@ -679,20 +679,16 @@ mod imp {
 
     // --------------------------------------------------- lock-free 2 MiB segment radix bitmap (`c-abi`)
 
-    #[cfg(feature = "c-abi")]
-    const NULL_LEAF_PTR: AtomicPtr<AtomicU64> = AtomicPtr::new(null_mut());
-    #[cfg(feature = "c-abi")]
-    const NULL_DIR_PTR: AtomicPtr<AtomicPtr<AtomicU64>> = AtomicPtr::new(null_mut());
-
     /// Static L1 directory for 48-bit VA (`2048 * 65536` segments x 2 MiB = 256 TiB),
     /// occupying 16 KiB in `.bss` with zero startup `mmap`. Each populated 128 GiB
     /// region lazily faults a single 16 KiB leaf.
     #[cfg(feature = "c-abi")]
-    static SEG_ROOT_LOW: [AtomicPtr<AtomicU64>; SEG_ROOT_LEN] = [NULL_LEAF_PTR; SEG_ROOT_LEN];
+    static SEG_ROOT_LOW: [AtomicPtr<AtomicU64>; SEG_ROOT_LEN] =
+        [const { AtomicPtr::new(null_mut()) }; SEG_ROOT_LEN];
     /// Sparse upper directory extending coverage to 57-bit Linux VA (`LA57`).
     #[cfg(feature = "c-abi")]
     static SEG_ROOT_HIGH: [AtomicPtr<AtomicPtr<AtomicU64>>; SEG_HIGH_SLOTS] =
-        [NULL_DIR_PTR; SEG_HIGH_SLOTS];
+        [const { AtomicPtr::new(null_mut()) }; SEG_HIGH_SLOTS];
     #[cfg(feature = "c-abi")]
     static SEG_BITMAP_INIT_LOCK: ForkMutex<()> = ForkMutex::new(());
 
@@ -2068,6 +2064,10 @@ mod imp {
         let align = layout.align().max(page);
         #[cfg(feature = "hardening")]
         {
+            let cached = guarded_large_cache::pop(req, align);
+            if !cached.is_null() {
+                return cached;
+            }
             let total = match req.checked_add(align).and_then(|v| v.checked_add(page)) {
                 Some(t) => t,
                 None => return null_mut(),
@@ -2107,12 +2107,177 @@ mod imp {
         let req = align_up(layout.size().max(1), page);
         #[cfg(feature = "hardening")]
         {
-            let guard_pre = (ptr as usize) - page;
+            let addr = ptr as usize;
+            let guard_pre = addr - page;
+            if guarded_large_cache::push(addr, req, page) {
+                return;
+            }
             unsafe { raw_munmap(guard_pre as *mut u8, page + req + page) };
         }
         #[cfg(not(feature = "hardening"))]
         {
             unsafe { raw_munmap(ptr, req) };
+        }
+    }
+
+    // ------------------------------------------- Guarded Large Cache (hardening)
+    // Retains standalone `PROT_NONE`-guarded extents without unmapping them.
+    // Payload is `mprotect(PROT_NONE)` on free (so dangling access faults with
+    // SIGSEGV and guard pages remain intact) and `mprotect(RW)` on exact hit.
+    // Guard pages stay `PROT_NONE` at all times. Capacity and total bytes are
+    // bounded and drained by `purge()` / OOM recovery.
+    #[cfg(feature = "hardening")]
+    mod guarded_large_cache {
+        use super::*;
+        use core::sync::atomic::AtomicBool;
+
+        pub(super) const SLOTS: usize = 16;
+        pub(super) const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_ENTRY_BYTES: usize = 256 * 1024;
+
+        #[derive(Clone, Copy)]
+        pub(super) struct Entry {
+            pub user: usize,
+            pub req: usize,
+            pub align: usize,
+            pub total_span: usize, // page + req + page from guard_pre
+        }
+
+        const EMPTY: Entry = Entry {
+            user: 0,
+            req: 0,
+            align: 0,
+            total_span: 0,
+        };
+
+        pub(super) struct Cache {
+            pub entries: [Entry; SLOTS],
+            pub len: usize,
+            pub bytes: usize,
+            pub cursor: usize,
+        }
+
+        pub(super) static CACHE: ForkMutex<Cache> = ForkMutex::new(Cache {
+            entries: [EMPTY; SLOTS],
+            len: 0,
+            bytes: 0,
+            cursor: 0,
+        });
+        static NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+        pub(super) fn pop(req: usize, align: usize) -> *mut u8 {
+            if !NONEMPTY.load(Ordering::Relaxed) {
+                return null_mut();
+            }
+            let hit = {
+                let mut c = lock(&CACHE);
+                let mut found = null_mut();
+                let mut i = 0usize;
+                while i < c.len {
+                    let e = c.entries[i];
+                    if e.req == req && e.align == align {
+                        let new_len = c.len - 1;
+                        c.len = new_len;
+                        c.bytes -= e.req;
+                        let last = c.entries[new_len];
+                        c.entries[i] = last;
+                        c.entries[new_len] = EMPTY;
+                        found = e.user as *mut u8;
+                        break;
+                    }
+                    i += 1;
+                }
+                NONEMPTY.store(c.len > 0, Ordering::Relaxed);
+                found
+            };
+            if !hit.is_null() {
+                if unsafe { raw_mprotect(hit, req, PROT_READ | PROT_WRITE) } {
+                    return hit;
+                }
+                let page = page_size();
+                unsafe { raw_munmap((hit as usize - page) as *mut u8, page + req + page) };
+                return null_mut();
+            }
+            null_mut()
+        }
+
+        /// Try to retain a guarded standalone extent in the cache. Returns
+        /// `true` if cached (ownership transferred); on `false` caller unmaps.
+        pub(super) fn push(user: usize, req: usize, align: usize) -> bool {
+            let page = page_size();
+            let total_span = page + req + page;
+            if req > MAX_ENTRY_BYTES || align != page {
+                return false;
+            }
+            let mut evict = [(0usize, 0usize); SLOTS + 1];
+            let mut n_evict = 0usize;
+            let mut pushed = false;
+            {
+                let mut c = lock(&CACHE);
+                while c.len == SLOTS || (c.len > 0 && c.bytes + req > MAX_TOTAL_BYTES) {
+                    let cur_len = c.len;
+                    if cur_len == 0 {
+                        break;
+                    }
+                    let idx = c.cursor % cur_len;
+                    c.cursor = c.cursor.wrapping_add(1);
+                    let old = c.entries[idx];
+                    let last = c.entries[cur_len - 1];
+                    c.entries[idx] = last;
+                    c.entries[cur_len - 1] = EMPTY;
+                    c.len = cur_len - 1;
+                    c.bytes -= old.req;
+                    evict[n_evict] = (old.user - page, old.total_span);
+                    n_evict += 1;
+                }
+                let cur_len = c.len;
+                if cur_len < SLOTS
+                    && c.bytes + req <= MAX_TOTAL_BYTES
+                    && unsafe { raw_mprotect(user as *mut u8, req, PROT_NONE) }
+                {
+                    c.entries[cur_len] = Entry {
+                        user,
+                        req,
+                        align,
+                        total_span,
+                    };
+                    c.len = cur_len + 1;
+                    c.bytes += req;
+                    NONEMPTY.store(true, Ordering::Relaxed);
+                    pushed = true;
+                }
+            }
+            for &(p, l) in &evict[..n_evict] {
+                unsafe { raw_munmap(p as *mut u8, l) };
+            }
+            pushed
+        }
+
+        pub(super) fn purge() -> usize {
+            if !NONEMPTY.load(Ordering::Relaxed) {
+                return 0;
+            }
+            let mut unmap = [(0usize, 0usize); SLOTS];
+            let mut n = 0usize;
+            let freed;
+            {
+                let mut c = lock(&CACHE);
+                freed = c.bytes;
+                let cur_len = c.len;
+                for slot in c.entries.iter_mut().take(cur_len) {
+                    let e = *slot;
+                    unmap[n] = (e.user - page_size(), e.total_span);
+                    n += 1;
+                    *slot = EMPTY;
+                }
+                c.len = 0;
+                c.bytes = 0;
+                NONEMPTY.store(false, Ordering::Relaxed);
+            }
+            for &(p, l) in &unmap[..n] {
+                unsafe { raw_munmap(p as *mut u8, l) };
+            }
+            freed
         }
     }
 
@@ -2407,6 +2572,12 @@ mod imp {
             }
         }
 
+        #[cfg(test)]
+        pub(super) fn cached_len() -> usize {
+            let cache = lock(&HUGE_CACHE);
+            cache.len
+        }
+
         pub(super) fn purge() -> usize {
             if !HUGE_CACHE_NONEMPTY.load(Ordering::Relaxed) {
                 return 0;
@@ -2447,7 +2618,7 @@ mod imp {
         }
         #[cfg(feature = "hardening")]
         {
-            0
+            guarded_large_cache::purge()
         }
     }
 
@@ -2495,6 +2666,7 @@ mod imp {
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
             return large_pool_alloc(granules, false, 0);
         }
+        maybe_decay_huge_cache::<P>();
         #[cfg(not(feature = "hardening"))]
         if huge_extents::uses_huge_cache(layout) {
             let mapped = align_up(layout.size().max(1), page_size());
@@ -2541,6 +2713,7 @@ mod imp {
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
             return large_pool_alloc(granules, true, zlen);
         }
+        maybe_decay_huge_cache::<P>();
         #[cfg(not(feature = "hardening"))]
         if huge_extents::uses_huge_cache(layout) {
             let mapped = align_up(layout.size().max(1), page_size());
@@ -2549,7 +2722,18 @@ mod imp {
                 return hit;
             }
         }
-        unsafe { alloc_standalone(layout) }
+        #[cfg(feature = "hardening")]
+        {
+            let p = unsafe { alloc_standalone(layout) };
+            if !p.is_null() && zlen != 0 {
+                unsafe { core::ptr::write_bytes(p, 0, zlen) };
+            }
+            p
+        }
+        #[cfg(not(feature = "hardening"))]
+        unsafe {
+            alloc_standalone(layout)
+        }
     }
 
     pub(crate) unsafe fn big_dealloc_for<P: AllocPolicy>(ptr: *mut u8, layout: Layout) {
@@ -2584,6 +2768,7 @@ mod imp {
             let granules = align_up(layout.size(), OS_PAGE) / OS_PAGE;
             large_pool_free_for::<P>(ptr, granules);
         } else {
+            maybe_decay_huge_cache::<P>();
             #[cfg(not(feature = "hardening"))]
             if huge_extents::uses_huge_cache(layout) {
                 let mapped = align_up(layout.size().max(1), page_size());
@@ -2678,6 +2863,8 @@ mod imp {
             LARGE_POOL.lock_raw();
             #[cfg(not(feature = "hardening"))]
             HUGE_CACHE.lock_raw();
+            #[cfg(feature = "hardening")]
+            guarded_large_cache::CACHE.lock_raw();
             #[cfg(feature = "c-abi")]
             SEG_BITMAP_INIT_LOCK.lock_raw();
         }
@@ -2688,6 +2875,8 @@ mod imp {
         unsafe {
             #[cfg(feature = "c-abi")]
             SEG_BITMAP_INIT_LOCK.unlock_raw();
+            #[cfg(feature = "hardening")]
+            guarded_large_cache::CACHE.unlock_raw();
             #[cfg(not(feature = "hardening"))]
             HUGE_CACHE.unlock_raw();
             LARGE_POOL.unlock_raw();
@@ -2703,6 +2892,8 @@ mod imp {
         unsafe {
             #[cfg(feature = "c-abi")]
             SEG_BITMAP_INIT_LOCK.unlock_fork_child();
+            #[cfg(feature = "hardening")]
+            guarded_large_cache::CACHE.unlock_fork_child();
             #[cfg(not(feature = "hardening"))]
             HUGE_CACHE.unlock_fork_child();
             LARGE_POOL.unlock_fork_child();
@@ -3238,7 +3429,7 @@ mod imp {
         #[cfg(feature = "profile")]
         crate::profile::note_oom_purge();
         let mut freed = purge_huge_cache() != 0;
-        if purge_large_bins_for::<crate::Yimalloc>() != 0 {
+        if crate::active_purge_large_bins() != 0 {
             freed = true;
         }
         if drain_empty_large_segs(true) {
@@ -3302,6 +3493,7 @@ mod imp {
     }
 
     #[cfg(test)]
+    #[cfg_attr(feature = "hardening", allow(dead_code))]
     unsafe fn big_dealloc(ptr: *mut u8, layout: Layout) {
         unsafe { big_dealloc_for::<crate::Yimalloc>(ptr, layout) }
     }
@@ -3312,6 +3504,7 @@ mod imp {
     }
 
     #[cfg(test)]
+    #[cfg_attr(feature = "hardening", allow(dead_code))]
     fn purge_large_bins() -> usize {
         purge_large_bins_for::<crate::Yimalloc>()
     }
@@ -3503,6 +3696,44 @@ mod imp {
                 sum, total,
                 "large bins: total_bytes does not match sum of bin counts"
             );
+        }
+    }
+
+    #[cfg(all(test, not(feature = "hardening")))]
+    mod huge_decay_tests {
+        use super::*;
+
+        #[test]
+        fn huge_cache_decays_on_large_only_workload() {
+            let _ = purge_huge_cache();
+            let cached_layout = Layout::from_size_align(3 * 1024 * 1024, 16).unwrap();
+            let uncached_layout = Layout::from_size_align(10 * 1024 * 1024, 16).unwrap();
+            let mut ptrs = Vec::new();
+            for _ in 0..4 {
+                let p = unsafe { big_alloc_for::<crate::Yimalloc>(cached_layout) };
+                assert!(!p.is_null());
+                ptrs.push(p);
+            }
+            for p in ptrs.drain(..) {
+                unsafe { big_dealloc_for::<crate::Yimalloc>(p, cached_layout) };
+            }
+            assert!(
+                huge_extents::cached_len() > 0,
+                "HugeCache must retain cached extents before decay"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(260));
+            // Pure large-only traffic on >8 MiB extents (never enter HugeCache).
+            for _ in 0..80 {
+                let p = unsafe { big_alloc_for::<crate::Yimalloc>(uncached_layout) };
+                assert!(!p.is_null());
+                unsafe { big_dealloc_for::<crate::Yimalloc>(p, uncached_layout) };
+            }
+            assert_eq!(
+                huge_extents::cached_len(),
+                0,
+                "stale HugeCache entries were not decayed by large-only traffic"
+            );
+            let _ = purge_huge_cache();
         }
     }
 
@@ -3876,11 +4107,25 @@ mod imp {
 
     pub(crate) const PAGE_SIZE: usize = 64 * 1024;
 
-    /// No kernel page detection on the `System`-backed path; callers only use
-    /// this for C `valloc`/`pvalloc` rounding, where 4096 is always safe.
+    /// Kernel page size for C `valloc`/`pvalloc` rounding on the `System`-backed
+    /// path (non-Linux, Miri, or `--features system-backing`). Linux 16/64 KiB
+    /// kernels running with `system-backing` must still report the real
+    /// `AT_PAGESZ` so `valloc`/`pvalloc` honour the platform page alignment.
     #[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
     #[inline]
     pub(crate) fn page_size() -> usize {
+        #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+        {
+            const AT_PAGESZ: core::ffi::c_ulong = 6;
+            extern "C" {
+                fn getauxval(type_: core::ffi::c_ulong) -> core::ffi::c_ulong;
+            }
+            // SAFETY: `getauxval` reads loader state without allocating.
+            let v = unsafe { getauxval(AT_PAGESZ) } as usize;
+            if v.is_power_of_two() && (4096..=65536).contains(&v) {
+                return v;
+            }
+        }
         4096
     }
 
@@ -4048,8 +4293,8 @@ mod imp {
     }
 }
 
-/// Only the `hardening` build consumes the CSPRNG seed.
-#[cfg(feature = "hardening")]
+/// Only the `hardening-light` (and above) builds consume the CSPRNG seed.
+#[cfg(feature = "hardening-light")]
 pub(crate) use imp::random_seed;
 #[allow(unused_imports)]
 pub(crate) use imp::{
@@ -4118,6 +4363,7 @@ pub(crate) unsafe fn try_big_realloc_in_place(
 }
 
 /// Default-profile wrapper: purge sharded large bins.
+#[allow(dead_code)]
 pub(crate) fn purge_large_bins() -> usize {
     imp::purge_large_bins_for::<crate::Yimalloc>()
 }

@@ -1,6 +1,13 @@
-# yimalloc internals — design notes (`v0.2.1`)
+# yimalloc internals — design notes (`v0.3.0`)
 
-Authoritative design documentation for the current `0.2.1` implementation (structural design introduced in `0.2.0`; `0.2.1` adds correctness/perf fixes listed in `CHANGELOG.md`).
+Authoritative design documentation for the current `0.3.0` implementation (structural design introduced in `0.2.0`; `0.2.1`/`0.2.3` added correctness/perf fixes listed in `CHANGELOG.md`; `0.3.0` replaces the per-profile macro engines with one unified engine and adds graded hardening tiers, `stats` v2/v3, and `profile` v2). Deep measurement detail lives under `reports/`.
+
+## Unified engine architecture (`v0.3.0`, `src/classical.rs` + `src/profiles.rs`)
+
+- **One non-generic `Tcache` engine + `PolicyParams`.** `src/classical.rs` defines a single `Tcache` struct (`large: [LargeSlot; MAX_LARGE_SLOTS]` with a runtime `large_slots`) and one set of non-generic slow-path functions that read per-profile constants from a `&'static PolicyParams` (caps, batches, budgets, warm-pool caps, `HugeCache` cap/decay, `large_slots`). The `define_tcache_engine!` macro expansions of `0.2.x` are gone, so there is exactly one machine-code copy of the slow paths and no per-profile `.text` bloat (faz1-verification box; `reports/`).
+- **Per-profile tiny TLS cells + cold hook registry.** Each profile keeps its own const-initialised `thread_local!` `UnsafeCell<Tcache>` (a few lines per profile, not a 450-line expansion), and `static PROFILE_HOOKS_SLOTS: [AtomicUsize; 4]` holds `*const ProfileHooks` fn-pointer tables (`cached_bytes`, `purge_current_thread`, `trim_current_thread`, `fork_rekey`) registered on a thread's first arm. Unused profiles keep no reachable TLS/code references, and `cached_bytes_current_thread()`/`fork_rekey_all_tcaches()` walk the registry instead of statically touching all four cells. `CURRENT_TC` (`Cell<*mut Tcache>`) tracks the armed cache for the calling thread so `purge_current_thread`/`trim_current_thread` can act without a TLS lookup on the fast path.
+- **Tcache bitmasks.** `Tcache` carries `armed_mask` (armed small classes), `spare_mask` (classes with a full spare batch), and `large_mask` (occupied large slots), so eviction/flush/trim scan only occupied slots instead of iterating every class/slot; `flush_coldest` and the large-slot pop/push use the masks directly (`src/classical.rs`).
+- **`purge()` policy drift fixed.** `purge()` and the OOM reclaim path (`os::purge_cached_va_on_oom` via `active_purge_large_bins()`) drain the **active** profile's central/large-bin state; `0.2.x` helpers could drain the default `Yimalloc` policy while a profile was armed (faz1-verification box).
 
 ## Size classes (`src/class.rs`)
 
@@ -24,12 +31,36 @@ Global allocator locks (`SmallSegmentPool`, `LargeSegmentPool`, `CENTRAL[c]`, `L
 - **256 KiB per-thread `Tcache` budget:** Thread-local `UnsafeCell<Tcache>` handles small allocations (`<= 16 KiB`) with zero locks/atomics on the fast path, enforcing a **256 KiB per-thread byte budget** (evicting excess blocks back to `TRANSFER` / `CENTRAL` rather than retaining multi-megabyte per-thread small caches across idle threads) alongside `Tcache.large`.
 - **Thread-exit guard & lock-free `TRANSFER` reclamation:** `try_arm()` guards TLS teardown against re-entrant `__cxa_thread_atexit_impl` allocations. `TRANSFER[c]` uses cache-line-padded Vyukov bounded MPMC rings (`compare_exchange` on uncontended Miri-safe retry paths and nibble-swapped slot indexing). Overflow flushes and `purge()` reclaim `CENTRAL[c]` empty pages, drain sharded `LARGE_BINS_ARR`, shrink `LARGE_MAP` shards (`purge_shards()` under `c-abi`), flush `HugeCache`, and issue `MADV_DONTNEED` over warm OS pools (verified dropping 12-thread mixed-churn idle RSS to **2.14 MiB** on Host B vs `41.30 MiB` in `0.1.0` and `23.11 MiB` in `0.1.1`).
 
-## Security hardening (`--features hardening`)
+## Security hardening tiers (`--features hardening-light|hardening|hardening-quarantine`)
 
-Off by default so release builds preserve zero-overhead throughput. Enabling `--features hardening` activates:
-- **SplitMix64 / Murmur3 cookie & XOR freelist encoding (`mix_mask`):** Intrusive word-0 `next` and word-1 `chain_link` pointers are XOR-obfuscated using strong SplitMix64/Murmur3 mixing seeded per process and reseeded on `fork()`.
-- **Per-page atomic allocation bitmap (`alloc_bits`):** Catches immediate, `A->B->A` non-consecutive, `16 B`, and cross-thread double frees cleanly using lock-free `AtomicU64` bitmaps and `STRIDE_RECIP` slot indexing.
-- **Use-after-free `0xDF` poisoning + `check_uaf_poison` & guard pages:** Freed payloads (`16..stride` / `bsize`) are poisoned with `0xDF` and **verified (`check_uaf_poison`) on reallocation**, catching stale writes before block reuse; standalone mappings also receive `PROT_NONE` guard pages.
+Off by default so release builds preserve zero-overhead throughput. The `0.3.0` feature chain is
+`hardening-quarantine = ["hardening"]` → `hardening = ["hardening-light"]`; semantics per tier are
+listed in `reports/hardening-tiers-v2.md` §3:
+
+- **`hardening-light`** — SplitMix64/Murmur3 cookie & XOR freelist/chain encoding (`mix_mask` /
+  `next_mask` / `chain_mask`, reseeded on `fork()` via `reseed_hardening_cookie_after_fork` +
+  `fork_rekey_all_tcaches` over `PROFILE_HOOKS_SLOTS`), per-page atomic `alloc_bits` double-free
+  bitmap with `STRIDE_RECIP` slot indexing, `debug_check` promoted to always-on, strict page-return
+  asserts, and experimental `x-*` routes disabled (`has_experiment()` false). `large_pool` /
+  `LARGE_BINS_ARR` stay enabled; only the **TLS** large cache (`Tcache.large`) is disabled.
+- **`hardening`** — everything above plus the **Guarded Large Cache (GLC)**: 16 slots / 2 MiB total /
+  256 KiB max entry of standalone guarded extents (`mmap` + `PROT_NONE` guard pages) whose payload is
+  `mprotect(PROT_NONE)` on free and `mprotect(RW)` on an exact `(req, align)` hit; SSE2 `0xDF` payload
+  poison on free (`fill_uaf_poison`) verified on reuse (`check_uaf_poison`, panics on corruption);
+  `big_alloc_zeroed_for` explicitly zeroes standalone/GLC blocks; GLC participates in the atfork lock
+  order and is drained by `purge_huge_cache()` / `purge()` / OOM reclaim.
+- **`hardening-quarantine`** — everything above plus a standalone per-thread FIFO quarantine ring
+  `QUAR_TLS` (512 slots, 128 KiB budget, `QUAR_MAX_STRIDE = 2048`, 1-in-4 sampling). A deferred block
+  skips `set_next`/bin push (payload stays pure `0xDF`) and is returned to its owning page on ring
+  eviction after a poison check; `quar_flush_to_pages()` runs at thread exit, `purge_central`/
+  `purge_current_thread` entry, and atfork prepare/child (after the CENTRAL fork-child unlock).
+  UAF writes are therefore detected **on quarantine eviction**, not at immediate reuse
+  (`tests/quarantine.rs`; `docs/limitations.md`).
+
+Measured costs (frozen-tree Gate D campaign 5): `alloc_churn` geomean 0.33x / 0.22x / 0.18x vs default
+for light / hardening / quarantine; `hardening-light` is a wash on `large` ≥256 KiB but 0.65x at
+64 KiB, while `hardening`/`quarantine` large rows are bimodal (GLC hit ≈56–65 ns vs fresh guarded
+`mmap` ≈40–70 µs). See `reports/release-gate/platform-e.md` and `BENCHMARKS.md`.
 
 ## C ABI & preload library (`src/cabi.rs`, `preload/`)
 
@@ -43,8 +74,30 @@ Enabling `--features c-abi` provides Rust-callable `yimalloc::cabi::yi_c_*` C al
 
 ## Feature precedence
 
-Default features are empty (`classical` over `os.rs`). In `0.2.0`/`0.2.1`, `!hardening` feature precedence prevents experimental routes from bypassing `classical` hardening invariants when `--features hardening` (or `--all-features`) is enabled; when `!hardening`, experimental routes (`x-freelist`, `x-transfer`, `x-slab`, `x-arena`, `x-bitmap`) follow their priority order for `size <= 16384 && align <= 16`, falling back to `classical`.
+Default features are empty (`classical` over `os.rs`). Any active hardening tier (`hardening-light` / `hardening` / `hardening-quarantine`) disables the experimental `x-*` routes so hardening invariants can never be bypassed; otherwise the experimental routes (`x-freelist`, `x-slab`, `x-arena`, `x-bitmap`) follow their priority order for `size <= 16384 && align <= 16`, falling back to `classical`. `x-transfer` is a **deprecated no-op compatibility flag** (kept so old feature lists compile; it selects no route — `reports/e1-x-transfer.md`).
 
-## Statistics (`src/stats.rs`)
+## Statistics (`src/stats.rs`, `--features stats`) and profiling (`src/profile.rs`, `--features profile`)
 
-`stats` is OFF by default (`note_alloc`, `note_dealloc`, `note_realloc` compile to no-ops; `heap_stats()` returns zeros). With `--features stats` (or `cfg(test)`), `LIVE_BYTES`, `LIVE_ALLOCS`, `TOTAL_ALLOCS`, and `TOTAL_DEALLOCS` use relaxed wrapping atomics without CAS loops.
+Both features are OFF by default and compile to nothing in the default build.
+
+- **`stats` v2/v3 — per-thread batched counters.** Each thread buffers deltas in a const-initialised
+  TLS `UnsafeCell<ThreadStats>` (no lazy-init wrapper on the hot path) and flushes them in batches
+  into four cache-line-padded global `AtomicUsize` counters. `v3` uses a single combined **flush
+  score**: every operation adds 1 point and every full KiB of touched bytes adds one more (capped),
+  so one add + compare + branch covers both the op and byte bounds (≈64 KiB worst-case buffered
+  volume). A separate tiny TLS exit guard flushes remaining deltas on thread exit. `reset_stats()`
+  is lock-free: `STATS_EPOCH` (no `Mutex` anywhere in `stats`, so `fork()` children never inherit a
+  held lock) is bumped and global counters zeroed; threads lazily discard stale pre-reset buffers.
+  `heap_stats()` merges globals with the calling thread's unflushed deltas (exact on that thread;
+  bounded drift for other live threads). Measured cost: ≈+39% median `alloc_churn`, ≈+3% MT
+  (`reports/release-gate/platform-e.md` campaign 4).
+- **`profile` v2 — epoch reset + dependency-free reporters.** Per-thread histograms and slow-path
+  counters stay non-atomic; committed totals are `AtomicU64` arrays updated by
+  `flush_profile_thread()`/thread exit. `reset_profile()` zeroes committed totals and advances a
+  `PROFILE_EPOCH` seqlock (even = active, odd = resetting); other live threads discard unflushed
+  pre-reset local histograms on their next hook/flush/snapshot, and overlapped commits roll their
+  deltas back. `ProfileSnapshot`/`HeapHistogram` gain `Display`, `format_summary()`,
+  `write_tsv()` (3-column `section\tmetric\tvalue`), `derived_metrics()`, and `top_size_classes()`.
+  `fork_reset_child()` uses a dedicated non-spinning child path (`fork_reset()`), keeping the
+  `pthread_atfork` child handler lock-free (`tests/profile.rs` fork test unchanged).
+  See `reports/release-gate/miri-sanitizers.md` (TSan 0 races on `stats_batch`/`profile_v2`).

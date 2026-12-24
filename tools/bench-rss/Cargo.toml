@@ -1,0 +1,28 @@
+[package]
+name = "bench-rss"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+yimalloc = { path = "../.." }
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
+
+[features]
+default = ["alloc-yimalloc"]
+alloc-yimalloc = []
+alloc-escape-agent = []
+alloc-lowrss-escape = ["alloc-escape-agent"]
+alloc-mimalloc = ["dep:mimalloc"]
+# Enable once `yimalloc::purge_current_thread()` has landed in the root crate.
+purge-current-thread = []
+
+[[bin]]
+name = "bench_rss"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

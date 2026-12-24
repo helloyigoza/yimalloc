@@ -978,3 +978,158 @@ Timer quantization floors `p50` near `30 ns`; compare distribution shapes rather
 | `post_blowout_purge` | 1 | 0 | **5.43 MiB** | — | 217.30 MiB |
 
 `free_all` releases **94.7%** of peak RSS (`227,856,384 B -> 12,087,296 B`); `post_blowout_purge` settles at `5,689,344 B`. These are `yimalloc`-only harness phases (no `System` row is emitted by `rss`).
+
+---
+
+## Platform E — `v0.3.0` (frozen tree, 5-process interleaved)
+
+Source: `reports/release-gate/platform-e.md` (Release Gate D, 2026-12-24) with raw logs under
+`reports/release-gate/logs/gate-d/` and per-suite Markdown under `…/logs/gate-d/reports/`.
+This is the current headline campaign for the `v0.3.0` tree; Platforms C/B/A above are kept as history.
+
+### Environment
+
+| item | value |
+|---|---|
+| CPU | AMD Ryzen 9 9950X (Zen 5), 8 vCPU VMware guest, 1 thread/core |
+| Kernel | Linux `7.0.0-48-generic` (x86_64), THP `enabled=[madvise]`, `defrag=[madvise]` |
+| libc | glibc `2.43` (Ubuntu GLIBC 2.43-2ubuntu2.9) |
+| Rust | nightly `1.102.0` (default toolchain) |
+| `perf` | blocked (`perf_event_paranoid=4`) — wall-clock + RSS only |
+| Protocol | builds/timed runs `taskset -c 0-3`; timed runs under exclusive `flock -x`, lock released between runs; campaign 1 bounded by `YIMALLOC_BENCH_OPS=100000`, `YIMALLOC_MT_BUDGET_S=2`, `YIMALLOC_REPLAY_SCALE=0.1` |
+| Load caveat | Gates A/B/C ran concurrently on CPUs 4-7 (loadavg ≈ 5–18); verdicts are range-based (non-overlapping `[min,max]`), per-process CV% printed per row |
+
+### 1. In-tree suite vs `System` (glibc), 5 processes, rotated order
+
+| suite | verdict (yi vs System) | geomean speedup | matched | notes |
+|---|---|---|---|---|
+| `alloc_churn` | 7W / 3T / 0L | **1.9697x** | 10/10 | 16 B–1 KiB churn |
+| `micro` | 2W / 3T / 0L | **1.7119x** | 5/5 | |
+| `mixed` | 2W / 1T / 0L | **1.3729x** | 3/3 | |
+| `large` | 0W / 5T / 0L | **1.1062x** | 5/5 | all rows TIE; 64 KiB row ≈0.79x of System ns |
+| `realloc` | 0W / 2T / 0L | **0.8216x** | 2/2 | **only sub-1.0 geomean**; see below |
+| `latency` | 0W / 20T / 0L | **1.0575x** | 20/20 | all 20 percentile rows TIE |
+| `rss` | 0W / 26T / 0L | **1.0000x** | 26/26 | byte-for-byte identical medians |
+| `replay` | 1W / 3T / 0L | **3.2997x** | 4/4 | scaled 0.1 |
+| `multithread` | 5W / 1T / 0L | **4.6793x** | 6/6 | scratch + cross-thread, threads 1/2/4 |
+| `procon` | 1W / 2T / 0L | **5.0860x** | 3/3 | producer/consumer MT |
+
+Selected rows (median ns/op or Mops/s, `System` → `yimalloc`):
+
+| metric | `System` | `yimalloc` | speedup |
+|---|---:|---:|---:|
+| `alloc_churn` 16 B / 64 B / 1024 B | 10.878 / 10.996 / 10.108 ns | 7.466 / 7.198 / 6.715 ns | 1.457x / 1.528x / 1.505x |
+| `alloc_churn_aligned` 64/64 / 1024/1024 | 13.423 / 92.168 ns | 6.918 / 6.560 ns | 1.940x / **14.050x** |
+| `micro` 16 B / 64 B / 1024 B | 8.922 / 12.577 / 8.532 ns | 5.700 / 6.875 / 6.108 ns | 1.565x / 1.829x / 1.397x |
+| `mixed long` / `mixed mixed` | 39.002 / 166.46 ns | 25.510 / 68.361 ns | 1.529x / 2.435x |
+| `large` 64 KiB / 256 KiB / 1 MiB / 8 MiB | 62.688 / 1763.53 / 2456.04 / 20231 ns | 59.743 / 730.32 / 2499.01 / 20561 ns | 1.049x / 2.415x / 0.983x / 0.984x (all TIE) |
+| `replay medium_churn` | 2987.43 ns | **43.981 ns** | 67.93x |
+| `multithread scratch` 1T / 2T / 4T | 12.36 / 19.41 / 21.48 Mops/s | 34.11 / 160.38 / 62.18 Mops/s | 2.760x / 8.264x / 2.895x |
+| `multithread cross_thread_free` 2T / 4T | 0.725 / 0.615 Mops/s | 8.69 / 8.19 Mops/s | 11.99x / 13.32x |
+| `procon vec_grow` 4T / `larson` 4T | 22.593 / 21.278 Mops/s | 105.36 / 52.884 Mops/s | 4.663x / 2.485x |
+
+**`realloc` is the one measured LOSE** (`reports/release-gate/logs/gate-d/reports/s1-realloc.md`):
+`grow_shrink` median 3253.20 ns vs System 1935.16 ns (**0.5948x**, TIE by ranges), `fragmented_rotate`
+205.21 vs 232.85 ns (1.1347x, TIE); geomean **0.8216x**.
+
+### 2. bench-apps 7-app vs `System` and `mimalloc`, 5 processes, rotated
+
+| variant | geomean vs System | W/T/L |
+|---|---|---|
+| yimalloc | **0.9982x** | 2W / 5T / 0L |
+| mimalloc | **0.9101x** | 2W / 5T / 0L |
+| yimalloc vs mimalloc | **1.0968x** | 1W / 6T / 0L |
+
+| workload | System | yimalloc | mimalloc | yi/System | yi verdict |
+|---|---:|---:|---:|---:|---|
+| `box_tree` | 4245.23 | **1859.80** | 2151.62 | 2.2826x | WIN |
+| `snapshot_clone` | 15618 | **5775.67** | 19523 | 2.7040x | WIN |
+| `json_build` | 3058.47 | 2258.90 | 2262.61 | 1.3540x | TIE |
+| `hashmap_strings` | 233.85 | 319.28 | 213.38 | 0.7325x | TIE |
+| `sort_strings` | 280.75 | 382.30 | 372.88 | 0.7344x | TIE |
+| `live_eviction` | 346.76 | 698.61 | 1370.20 | 0.4964x | TIE |
+| `vec_churn` | 151.06 | 341.39 | 130.19 | 0.4425x | TIE |
+
+First-pass `vec_churn`/`live_eviction` medians were host-polluted (CV 55–111%). Quiet-host focused
+re-run (7 processes per workload × variant, loadavg ≈ 7; `…/reports/s2b-focused.md`):
+
+| workload | System | yimalloc | mimalloc | yi/System | verdict |
+|---|---:|---:|---:|---:|---|
+| `vec_churn` | 145.92 | **99.456** | 101.36 | **1.4672x** | TIE (ranges overlap) |
+| `sort_strings` | 381.34 | **152.77** | 326.88 | **2.4961x** | TIE |
+| `hashmap_strings` | 219.51 | 245.16 | 168.69 | 0.8954x | TIE |
+| `live_eviction` | 380.94 | 494.62 | 522.43 | 0.7702x | TIE |
+
+Focused geomean: yimalloc **1.2606x** vs System; mimalloc 1.1235x. The `vec_churn` median (99.5 ns/op)
+matches the expected ≈98 ns/op after the `tools/bench-apps` harness fix (`reports/vec-churn-calibration.md`).
+
+### 3. RSS 12T/18T (`tools/bench-rss`), 5 processes, `taskset -c 0-7`
+
+Stage medians (KiB), 12T:
+
+| impl | baseline | post_burst | after_half_free | after_thread_park | after_global_purge | after_join | after_final_purge | free_all % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| yimalloc | 2632 | 916,244 | 650,376 | 649,988 | 650,060 | 3,680 | 3,680 | **99.89** |
+| yimalloc+pct | 2628 | 916,124 | 650,060 | 650,212 | 650,060 | 3,684 | 3,680 | **99.89** |
+| mimalloc | 6660 | 1,162,160 | 1,150,512 | 1,150,512 | 1,152,500 | 7,856 | 8,304 | 99.81 |
+
+18T:
+
+| impl | baseline | post_burst | after_half_free | after_thread_park | after_global_purge | after_join | after_final_purge | free_all % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| yimalloc | 2632 | 1,377,308 | 973,540 | 972,432 | 973,540 | 3,796 | 3,796 | **99.92** |
+| yimalloc+pct | 2636 | 1,377,048 | 974,548 | 972,432 | 973,540 | 3,796 | 3,792 | **99.92** |
+| mimalloc | 6656 | 1,745,984 | 1,728,256 | 1,728,256 | 1,728,784 | 8,448 | 8,460 | 99.90 |
+
+Live-subtracted overhead at global purge: 12T yimalloc **210,247 KiB** vs mimalloc **707,351 KiB**
+(3.36x better); 18T **313,471 KiB** vs **1,061,011 KiB** (3.39x). After join: 12T yimalloc
+76,600–83,032 KiB vs mimalloc 1,114,688 KiB (**14.1x**); 18T ≈78,000 vs ≈1,727,000 KiB (**~22x**).
+`purge-current-thread` is neutral in this harness (global `purge()` dominates), not a demonstrated win.
+
+### 4. C-ABI `LD_PRELOAD` ST churn (2M ops, 256 live slots, 16 B–1 KiB)
+
+| impl | median ns/op | [min,max] | CV% | Mops/s |
+|---|---:|---|---:|---:|
+| glibc (no preload) | 33.300 | [15.907, 39.733] | 35.1% | 30.03 |
+| **yimalloc** `libyimalloc_preload.so` | **18.129** | [17.438, 30.374] | 23.4% | **55.16** |
+| mimalloc `libmimalloc.so.3` | 20.877 | [15.655, 77.915] | 64.8% | 47.90 |
+
+Ratios: yimalloc/glibc **1.84x**, yimalloc/mimalloc **1.15x**. Preload export surface stays at **29**
+`T` symbols; optional nightly `-Z tls-model=initial-exec` build drops `__tls_get_addr` sites
+50 → 12 (58 → 12 in the E5 campaign) with all smoke binaries rc=0 (`reports/release-gate/preload-package.md`).
+
+### 5. Feature costs (frozen tree)
+
+`stats` on/off (Gate D campaign 4): `alloc_churn` geomean **0.7191x** (stats ON ≈ **+39% slower**
+median; e.g. 6.90 → 13.62 ns/op at 1024 B; per-metric TIE due to CV, consistent direction),
+`multithread scratch` **0.9685x** (≈ **+3%**). `stats` remains opt-in; the MT path is batched.
+
+Hardening tiers vs default (`alloc_churn`, Gate D campaign 5):
+
+| tier | geomean vs default | reading |
+|---|---|---|
+| `hardening-light` | **0.3315x** | ≈3.0x slower |
+| `hardening` | **0.2202x** | ≈4.5x slower |
+| `hardening-quarantine` | **0.1751x** | ≈5.7x slower |
+
+`large` confirmation (bounded `YIMALLOC_BENCH_OPS=1000`, 3-round rotated; `…/reports/s5-hard-large.md`):
+`light` 64 KiB 71.15 ns vs default 46.30 ns (**0.65x LOSE**), 256 KiB/1 MiB/8 MiB/mixed_live_32 all TIE
+(geomean 0.9302x); `hardening`/`quarantine` are ~250–600x slower on large rows by design (GLC hit
+≈56–65 ns vs fresh guarded `mmap` ≈40–70 µs; medians depend on churn working-set size). Consistent with
+`reports/hardening-tiers-v2.md` §8.
+
+### 6. Rejected / not landed (with reasons)
+
+| candidate | verdict | reason (source) |
+|---|---|---|
+| E2 `MADV_FREE` two-stage reclaim | NO-GO | `mixed_live_32` −0.93% to −3.59% vs required ≥15%; pre-purge `LazyFree` +23.66 MB (`reports/e2-e3.md`) |
+| E3-A HugeCache best-fit + side table | NO-GO | `mixed_live_32` +4.0% to +6.9% slower; 128-slot mutex scan on every huge alloc (`reports/e2-e3.md`) |
+| E3-B HugeCache max 8 → 16 MiB | NO-GO | no measurable benefit; 8–16 MiB band not exercised by benches (`reports/e2-e3.md`) |
+| E3-C THP `MADV_HUGEPAGE` ≥2 MiB | TIE / NO-GO | 8 MiB churn +0.6% median / pair-ratio 1.016 (`reports/e2-e3.md`) |
+| E8b per-bin large byte counters | NO-GO | same-bin +4.7% median (+10.4% paired) slower (`reports/e2-e3.md`) |
+| `x-transfer` route (E1) | NO-GO | real-speedup claim was a code-layout/VM artifact; now a deprecated no-op compat flag (`reports/e1-x-transfer.md`) |
+| `batch`/`CAPS` variants V1–V3 | NO-GO | medians move ≤5% on the 21-rotation tight run; V3 exceeds the 256 KiB budget (`reports/vec-churn-calibration.md`) |
+| V6 / V2-only transfer chain limit | NO-GO | counters −27% to −58%, but `free_all` **93.61% < 94%** RSS red line (+2.26 MB retained) (`reports/faz2-v6-l1.md` §9) |
+| L1 single-TLS cross-class realloc | NO-GO | effect below this host's noise floor (identical binaries' ratios spanned 1.0–4.0) (`reports/faz2-v6-l1.md`) |
+| E5b GD-TLS `small_seg_cache` | REJECTED | +13% slower on `tt` under plain GD TLS; kept out of the default preload (`reports/e5-cabi.md`) |
+| E5c interior-check `stride_div` gating | REJECTED | breaks the interior-pointer test in release builds (`reports/e5-cabi.md`) |

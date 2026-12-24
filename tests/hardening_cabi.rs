@@ -488,6 +488,7 @@ mod hardening_tests {
         );
     }
 
+    #[cfg(not(feature = "hardening-quarantine"))]
     #[test]
     fn write_after_free_panics_under_hardening() {
         use core::alloc::{GlobalAlloc, Layout};
@@ -515,5 +516,52 @@ mod hardening_tests {
             msg.contains("write-after-free"),
             "write-after-free panic carried unexpected message: {msg:?}"
         );
+    }
+
+    /// Under `hardening-quarantine`, sampled small blocks sit in a FIFO ring and
+    /// UAF poison is verified on quarantine eviction rather than immediate reuse.
+    #[cfg(feature = "hardening-quarantine")]
+    #[test]
+    fn write_after_free_panics_on_quarantine_eviction() {
+        use core::alloc::{GlobalAlloc, Layout};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let layout = Layout::from_size_align(64, 16).unwrap();
+        let big_layout = Layout::from_size_align(2048, 16).unwrap();
+        let h = std::thread::spawn(move || {
+            let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+                let p = yimalloc::Yimalloc.alloc(layout);
+                assert!(!p.is_null(), "alloc(64) failed");
+                yimalloc::Yimalloc.dealloc(p, layout);
+                // Simulate a UAF write into the poisoned region [16..64).
+                *p.add(24) = 0x41;
+                // Force eviction by exceeding the 128 KiB quarantine budget
+                // with 2048-byte blocks (at most 64 fit in 128 KiB).
+                let mut ptrs = Vec::new();
+                for _ in 0..1200 {
+                    let q = yimalloc::Yimalloc.alloc(big_layout);
+                    assert!(!q.is_null());
+                    ptrs.push(q);
+                }
+                for q in ptrs {
+                    yimalloc::Yimalloc.dealloc(q, big_layout);
+                }
+            }));
+            match res {
+                Ok(()) => panic!("write-after-free did not panic on quarantine eviction"),
+                Err(err) => {
+                    let msg = err
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| err.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    assert!(
+                        msg.contains("write-after-free"),
+                        "write-after-free panic carried unexpected message: {msg:?}"
+                    );
+                }
+            }
+        });
+        h.join().expect("test thread join");
     }
 }

@@ -21,5 +21,6 @@ pub(crate) mod freelist;
 pub(crate) mod registry;
 #[cfg(feature = "x-slab")]
 pub(crate) mod slab;
-#[cfg(feature = "x-transfer")]
-pub(crate) mod transfer;
+// `x-transfer` is retained as a deprecated no-op compatibility feature in
+// `Cargo.toml`; its old 22-line stub was removed from routing and is no longer
+// compiled (see crate-root `route` / `has_experiment`).

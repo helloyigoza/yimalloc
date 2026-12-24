@@ -18,9 +18,11 @@
 //!   `flush_profile_thread()` (explicit flush or thread exit);
 //! * `heap_histogram()` / `snapshot_profile()` return the committed totals
 //!   **plus** the calling thread's live local counters;
-//! * `reset_profile()` zeroes the committed totals and the calling thread's
-//!   local counters (other live threads keep their unflushed locals until they
-//!   flush/exit);
+//! * `reset_profile()` zeroes the committed totals and advances a global
+//!   `PROFILE_EPOCH`; other live threads lazily discard their unflushed
+//!   pre-reset local histograms the next time they touch their local profile
+//!   (any hook, `flush_profile_thread`, or snapshot on that thread) and start
+//!   fresh from the new epoch;
 //! * `threads_committed` counts completed profile commit events: explicit
 //!   `flush_profile_thread()` calls plus thread-exit flushes (a flush that
 //!   cannot reach the thread-local profile, e.g. after TLS teardown, does not
@@ -134,6 +136,11 @@ macro_rules! define_slow_counters {
                 Self { $($field: 0,)* }
             }
 
+            /// `(field_name, value)` pairs for all slow-path counters.
+            pub fn as_pairs(&self) -> Vec<(&'static str, u64)> {
+                vec![$( (stringify!($field), self.$field), )*]
+            }
+
             #[cfg(feature = "profile")]
             fn add_assign(&mut self, other: &Self) {
                 $(self.$field = self.$field.wrapping_add(other.$field);)*
@@ -157,12 +164,22 @@ macro_rules! define_slow_counters {
                     Self { $($field: $static.load(Ordering::Relaxed),)* }
                 }
 
-                pub(super) fn commit_into_atomics(&self) {
-                    $($static.fetch_add(self.$field, Ordering::Relaxed);)*
-                }
+
 
                 pub(super) fn clear_atomics() {
                     $($static.store(0, Ordering::Relaxed);)*
+                }
+
+                pub(super) fn commit_into_atomics_signed(&self, add: bool) {
+                    $(
+                        if self.$field != 0 {
+                            if add {
+                                $static.fetch_add(self.$field, Ordering::Relaxed);
+                            } else {
+                                $static.fetch_sub(self.$field, Ordering::Relaxed);
+                            }
+                        }
+                    )*
                 }
             }
         }
@@ -274,6 +291,270 @@ impl Default for HeapHistogram {
     }
 }
 
+/// Total number of logged allocations across all size buckets.
+pub fn total_alloc_count(h: &HeapHistogram) -> u64 {
+    h.alloc_counts.iter().sum()
+}
+
+/// Human-readable byte-range label for histogram bucket `b` in
+/// `0..PROFILE_SIZE_BUCKETS` (out-of-range indices get `"bucket N"`).
+pub fn bucket_range_label(bucket: usize) -> String {
+    if bucket < class::NUM_CLASSES {
+        let lo = if bucket == 0 {
+            1
+        } else {
+            class::class_size(bucket - 1) + 1
+        };
+        let hi = class::class_size(bucket);
+        format!("{lo}..={hi} B")
+    } else if bucket < PROFILE_SIZE_BUCKETS {
+        let k = bucket - class::NUM_CLASSES;
+        let lo = 65536u64 << k;
+        if k < 9 {
+            let hi = 65536u64 << (k + 1);
+            format!("{}..={} B", lo + 1, hi)
+        } else {
+            format!(">{} B (clamped)", lo)
+        }
+    } else {
+        format!("bucket {bucket}")
+    }
+}
+
+/// Internal-fragmentation and rate metrics derived from a [`HeapHistogram`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DerivedMetrics {
+    pub alloc_count: u64,
+    pub alloc_bytes: u64,
+    pub dealloc_count: u64,
+    pub dealloc_bytes: u64,
+    /// `alloc_bytes - dealloc_bytes` saturating at 0 (cumulative window net).
+    pub est_net_bytes: u64,
+    pub est_net_allocs: u64,
+    /// Class-rounded capacity for class buckets `0..44` plus requested bytes
+    /// for the large log2 buckets (`44..54`).
+    pub capacity_bytes: u64,
+    pub internal_frag_bytes: u64,
+    pub internal_frag_pct: f64,
+    pub large_cache_hit_rate: f64,
+    pub large_bin_hit_rate: f64,
+    pub huge_cache_hit_rate: f64,
+    pub refills_per_1k_allocs: f64,
+    pub central_locks_per_1k_allocs: f64,
+    pub alloc_slow_rate: f64,
+}
+
+fn ratio(num: u64, den: u64) -> f64 {
+    if den == 0 {
+        0.0
+    } else {
+        num as f64 / den as f64
+    }
+}
+
+impl HeapHistogram {
+    /// Compute totals, estimated net live bytes, internal fragmentation and
+    /// derived slow-path rates. Division by zero yields `0.0`.
+    pub fn derived_metrics(&self) -> DerivedMetrics {
+        let alloc_count: u64 = self.alloc_counts.iter().sum();
+        let dealloc_count: u64 = self.dealloc_counts.iter().sum();
+        let alloc_bytes: u64 = self.alloc_bytes.iter().sum();
+        let dealloc_bytes: u64 = self.dealloc_bytes.iter().sum();
+        let mut capacity_bytes = 0u64;
+        for (b, &cnt) in self
+            .alloc_counts
+            .iter()
+            .take(class::NUM_CLASSES.min(PROFILE_SIZE_BUCKETS))
+            .enumerate()
+        {
+            capacity_bytes =
+                capacity_bytes.wrapping_add(cnt.saturating_mul(class::class_size(b) as u64));
+        }
+        for &bytes in self
+            .alloc_bytes
+            .iter()
+            .take(PROFILE_SIZE_BUCKETS)
+            .skip(class::NUM_CLASSES)
+        {
+            capacity_bytes = capacity_bytes.wrapping_add(bytes);
+        }
+        let internal_frag_bytes = capacity_bytes.saturating_sub(alloc_bytes);
+        let s = &self.slow;
+        DerivedMetrics {
+            alloc_count,
+            alloc_bytes,
+            dealloc_count,
+            dealloc_bytes,
+            est_net_bytes: alloc_bytes.saturating_sub(dealloc_bytes),
+            est_net_allocs: alloc_count.saturating_sub(dealloc_count),
+            capacity_bytes,
+            internal_frag_bytes,
+            internal_frag_pct: 100.0 * ratio(internal_frag_bytes, capacity_bytes),
+            large_cache_hit_rate: ratio(s.large_cache_hit, s.large_cache_hit + s.large_cache_miss),
+            large_bin_hit_rate: ratio(s.large_bin_hit, s.large_bin_hit + s.large_bin_miss),
+            huge_cache_hit_rate: ratio(s.huge_cache_hit, s.huge_cache_hit + s.huge_cache_miss),
+            refills_per_1k_allocs: 1000.0 * ratio(s.refill, alloc_count),
+            central_locks_per_1k_allocs: 1000.0 * ratio(s.central_lock, alloc_count),
+            alloc_slow_rate: ratio(s.alloc_slow, alloc_count),
+        }
+    }
+
+    /// Up to 10 hottest buckets as `(bucket_index, alloc_count)` sorted by
+    /// descending `alloc_count` (ties broken by ascending bucket index).
+    pub fn top_size_classes(&self) -> Vec<(usize, u64)> {
+        let mut v: Vec<(usize, u64)> = (0..PROFILE_SIZE_BUCKETS)
+            .map(|b| (b, self.alloc_counts[b]))
+            .filter(|&(_, c)| c != 0)
+            .collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(10);
+        v
+    }
+
+    /// Human-readable multi-line report (see [`ProfileSnapshot::format_summary`]).
+    pub fn format_summary(&self) -> String {
+        write_summary(self, None)
+    }
+
+    /// Write tab-separated `section\tmetric\tvalue` rows with a header line.
+    /// Every value column is numeric (integer or decimal) and contains no tabs
+    /// or newlines. Pure `std::io`, no external dependencies.
+    pub fn write_tsv<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        write_tsv(self, None, w)
+    }
+}
+
+impl core::fmt::Display for HeapHistogram {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.format_summary())
+    }
+}
+
+fn write_summary(h: &HeapHistogram, snap: Option<&ProfileSnapshot>) -> String {
+    use std::fmt::Write;
+    let m = h.derived_metrics();
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "== yimalloc profile summary ==");
+    let _ = writeln!(out, "-- totals --");
+    let _ = writeln!(out, "alloc_count: {}", m.alloc_count);
+    let _ = writeln!(out, "alloc_bytes: {}", m.alloc_bytes);
+    let _ = writeln!(out, "dealloc_count: {}", m.dealloc_count);
+    let _ = writeln!(out, "dealloc_bytes: {}", m.dealloc_bytes);
+    let _ = writeln!(out, "realloc_count: {}", h.realloc_count);
+    let _ = writeln!(out, "alloc_zeroed_count: {}", h.alloc_zeroed_count);
+    let _ = writeln!(out, "alloc_fail_count: {}", h.alloc_fail_count);
+    let _ = writeln!(out, "est_net_live_bytes: {}", m.est_net_bytes);
+    let _ = writeln!(out, "est_net_live_allocs: {}", m.est_net_allocs);
+    let _ = writeln!(out, "-- fragmentation --");
+    let _ = writeln!(out, "capacity_bytes: {}", m.capacity_bytes);
+    let _ = writeln!(out, "internal_frag_bytes: {}", m.internal_frag_bytes);
+    let _ = writeln!(out, "internal_frag_pct: {:.2}%", m.internal_frag_pct);
+    let _ = writeln!(out, "-- rates --");
+    let _ = writeln!(out, "large_cache_hit_rate: {:.4}", m.large_cache_hit_rate);
+    let _ = writeln!(out, "large_bin_hit_rate: {:.4}", m.large_bin_hit_rate);
+    let _ = writeln!(out, "huge_cache_hit_rate: {:.4}", m.huge_cache_hit_rate);
+    let _ = writeln!(out, "refills_per_1k_allocs: {:.3}", m.refills_per_1k_allocs);
+    let _ = writeln!(
+        out,
+        "central_locks_per_1k_allocs: {:.3}",
+        m.central_locks_per_1k_allocs
+    );
+    let _ = writeln!(out, "alloc_slow_rate: {:.4}", m.alloc_slow_rate);
+    let _ = writeln!(out, "-- top size classes --");
+    for (rank, (b, count)) in h.top_size_classes().iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "#{} bucket={} range=\"{}\" allocs={}",
+            rank + 1,
+            b,
+            bucket_range_label(*b),
+            count
+        );
+    }
+    let _ = writeln!(out, "-- slow counters --");
+    for (name, val) in h.slow.as_pairs() {
+        let _ = writeln!(out, "{}: {}", name, val);
+    }
+    if let Some(s) = snap {
+        let _ = writeln!(out, "-- diagnostics --");
+        let _ = writeln!(out, "rss_bytes: {}", s.rss_bytes.unwrap_or(0));
+        let _ = writeln!(out, "peak_rss_bytes: {}", s.peak_rss_bytes);
+        let _ = writeln!(
+            out,
+            "cached_bytes_current_thread: {}",
+            s.cached_bytes_current_thread
+        );
+        let _ = writeln!(out, "threads_committed: {}", s.threads_committed);
+    }
+    out
+}
+
+fn write_tsv<W: std::io::Write>(
+    h: &HeapHistogram,
+    snap: Option<&ProfileSnapshot>,
+    w: &mut W,
+) -> std::io::Result<()> {
+    let m = h.derived_metrics();
+    writeln!(w, "section\tmetric\tvalue")?;
+    for (k, v) in [
+        ("alloc_count", m.alloc_count),
+        ("alloc_bytes", m.alloc_bytes),
+        ("dealloc_count", m.dealloc_count),
+        ("dealloc_bytes", m.dealloc_bytes),
+        ("realloc_count", h.realloc_count),
+        ("alloc_zeroed_count", h.alloc_zeroed_count),
+        ("alloc_fail_count", h.alloc_fail_count),
+        ("est_net_live_bytes", m.est_net_bytes),
+        ("est_net_live_allocs", m.est_net_allocs),
+        ("capacity_bytes", m.capacity_bytes),
+        ("internal_frag_bytes", m.internal_frag_bytes),
+    ] {
+        writeln!(w, "total\t{k}\t{v}")?;
+    }
+    writeln!(w, "rate\tinternal_frag_pct\t{:.6}", m.internal_frag_pct)?;
+    for (k, v) in [
+        ("large_cache_hit_rate", m.large_cache_hit_rate),
+        ("large_bin_hit_rate", m.large_bin_hit_rate),
+        ("huge_cache_hit_rate", m.huge_cache_hit_rate),
+        ("refills_per_1k_allocs", m.refills_per_1k_allocs),
+        ("central_locks_per_1k_allocs", m.central_locks_per_1k_allocs),
+        ("alloc_slow_rate", m.alloc_slow_rate),
+    ] {
+        writeln!(w, "rate\t{k}\t{v:.6}")?;
+    }
+    for (i, &count) in h
+        .align_counts
+        .iter()
+        .take(PROFILE_ALIGN_BUCKETS)
+        .enumerate()
+    {
+        writeln!(w, "align\talign_counts.{i}\t{count}")?;
+    }
+    for b in 0..PROFILE_SIZE_BUCKETS {
+        writeln!(w, "bucket\talloc_count.{b}\t{}", h.alloc_counts[b])?;
+        writeln!(w, "bucket\talloc_bytes.{b}\t{}", h.alloc_bytes[b])?;
+        writeln!(w, "bucket\tdealloc_count.{b}\t{}", h.dealloc_counts[b])?;
+        writeln!(w, "bucket\tdealloc_bytes.{b}\t{}", h.dealloc_bytes[b])?;
+    }
+    for (rank, (b, count)) in h.top_size_classes().iter().enumerate() {
+        writeln!(w, "top\trank{}_b{b}\t{count}", rank + 1)?;
+    }
+    for (name, val) in h.slow.as_pairs() {
+        writeln!(w, "slow\t{name}\t{val}")?;
+    }
+    if let Some(s) = snap {
+        writeln!(w, "diag\trss_bytes\t{}", s.rss_bytes.unwrap_or(0))?;
+        writeln!(w, "diag\tpeak_rss_bytes\t{}", s.peak_rss_bytes)?;
+        writeln!(
+            w,
+            "diag\tcached_bytes_current_thread\t{}",
+            s.cached_bytes_current_thread
+        )?;
+        writeln!(w, "diag\tthreads_committed\t{}", s.threads_committed)?;
+    }
+    Ok(())
+}
+
 /// Snapshot returned by [`snapshot_profile`]: histogram totals plus process /
 /// thread diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -285,6 +566,37 @@ pub struct ProfileSnapshot {
     pub threads_committed: u64,
 }
 
+impl ProfileSnapshot {
+    /// Format a human-readable multi-line report covering totals, estimated
+    /// internal fragmentation, derived slow-path rates, the top-10 hottest
+    /// size classes (with byte ranges), all slow counters and process/thread
+    /// diagnostics.
+    pub fn format_summary(&self) -> String {
+        write_summary(&self.histogram, Some(self))
+    }
+
+    /// Write tab-separated `section\tmetric\tvalue` rows (with header row
+    /// `section\tmetric\tvalue`) to `w`. Every value in column 3 is numeric;
+    /// no external dependencies are used. Row layout:
+    ///
+    /// * `total` (11 rows): totals and estimated net live / fragmentation byte counts
+    /// * `rate` (7 rows): `internal_frag_pct` plus 6 cache/refill/lock rates
+    /// * `align` (`PROFILE_ALIGN_BUCKETS` rows): alignment histogram counts
+    /// * `bucket` (`4 * PROFILE_SIZE_BUCKETS` rows): per-bucket alloc/dealloc counts and bytes
+    /// * `top` (up to 10 rows): hottest buckets (`rank{R}_b{B}` metric)
+    /// * `slow` (one per [`SlowCounters`] field): slow-path counter totals
+    /// * `diag` (4 rows): `rss_bytes` (0 if unknown), `peak_rss_bytes`, `cached_bytes_current_thread`, `threads_committed`
+    pub fn write_tsv<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        write_tsv(&self.histogram, Some(self), w)
+    }
+}
+
+impl core::fmt::Display for ProfileSnapshot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.format_summary())
+    }
+}
+
 #[cfg(feature = "profile")]
 mod imp {
     use super::*;
@@ -293,11 +605,20 @@ mod imp {
     use core::sync::atomic::{AtomicU64, Ordering};
     use std::thread_local;
 
+    struct LocalProfile {
+        hist: HeapHistogram,
+        epoch: u64,
+    }
+
     thread_local! {
-        /// Per-thread counters. Const-initialised and without `Drop`, so the
-        /// TLS remains accessible while the classical exit guard flushes it.
-        static THREAD_PROFILE: UnsafeCell<HeapHistogram> =
-            const { UnsafeCell::new(HeapHistogram::zeroed()) };
+        /// Per-thread counters + epoch. Const-initialised and without `Drop`,
+        /// so the TLS remains accessible while the classical exit guard flushes it.
+        static THREAD_PROFILE: UnsafeCell<LocalProfile> = const {
+            UnsafeCell::new(LocalProfile {
+                hist: HeapHistogram::zeroed(),
+                epoch: 0,
+            })
+        };
     }
 
     static ALLOC_COUNTS: [AtomicU64; PROFILE_SIZE_BUCKETS] =
@@ -314,20 +635,48 @@ mod imp {
     static ALLOC_ZEROED_COUNT: AtomicU64 = AtomicU64::new(0);
     static ALLOC_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
     static THREADS_COMMITTED: AtomicU64 = AtomicU64::new(0);
+    /// Global profile epoch. Even values are active epochs; odd values mean a
+    /// reset is currently zeroing the committed global totals. Using a pure
+    /// atomic (no `Mutex`) keeps `reset_profile()` and the fork child handler
+    /// deadlock-free even if `fork()` happens during a reset on another thread.
+    static PROFILE_EPOCH: AtomicU64 = AtomicU64::new(2);
+
+    #[inline(always)]
+    fn local_matches_epoch(t: &mut LocalProfile, epoch: u64) {
+        let even_epoch = epoch & !1;
+        if t.epoch != even_epoch {
+            t.hist = HeapHistogram::zeroed();
+            t.epoch = even_epoch;
+        }
+    }
+
+    #[inline(always)]
+    fn load_even_epoch() -> u64 {
+        loop {
+            let e = PROFILE_EPOCH.load(Ordering::Acquire);
+            if e & 1 == 0 {
+                return e;
+            }
+            std::hint::spin_loop();
+        }
+    }
 
     #[inline(always)]
     pub(super) fn bump_local(f: impl FnOnce(&mut HeapHistogram)) {
+        let epoch = PROFILE_EPOCH.load(Ordering::Relaxed) & !1;
         let _ = THREAD_PROFILE.try_with(|cell| {
             // SAFETY: `THREAD_PROFILE` is this thread's private TLS cell.
             // Profile hooks never allocate, lock, panic, or re-enter, so no
             // other reference to the cell can be live here.
-            let h = unsafe { &mut *cell.get() };
-            f(h);
+            let t = unsafe { &mut *cell.get() };
+            local_matches_epoch(t, epoch);
+            f(&mut t.hist);
         });
     }
 
     pub(super) fn heap_histogram() -> HeapHistogram {
         let mut out = HeapHistogram::zeroed();
+        let epoch = load_even_epoch();
         for i in 0..PROFILE_SIZE_BUCKETS {
             out.alloc_counts[i] = ALLOC_COUNTS[i].load(Ordering::Relaxed);
             out.dealloc_counts[i] = DEALLOC_COUNTS[i].load(Ordering::Relaxed);
@@ -342,9 +691,10 @@ mod imp {
         out.alloc_fail_count = ALLOC_FAIL_COUNT.load(Ordering::Relaxed);
         out.slow = SlowCounters::load_committed();
         if let Ok(local) = THREAD_PROFILE.try_with(|cell| {
-            // SAFETY: copy of this thread's own TLS state; no other reference
-            // to the cell is live on this thread.
-            unsafe { *cell.get() }
+            // SAFETY: this thread's own TLS cell; no other reference is live.
+            let t = unsafe { &mut *cell.get() };
+            local_matches_epoch(t, epoch);
+            t.hist
         }) {
             out.add_assign(&local);
         }
@@ -361,48 +711,58 @@ mod imp {
         }
     }
 
+    fn add_into_atomics(h: &HeapHistogram, add: bool) {
+        macro_rules! apply {
+            ($atomic:expr, $v:expr) => {
+                if $v != 0 {
+                    if add {
+                        $atomic.fetch_add($v, Ordering::Relaxed);
+                    } else {
+                        $atomic.fetch_sub($v, Ordering::Relaxed);
+                    }
+                }
+            };
+        }
+        for i in 0..PROFILE_SIZE_BUCKETS {
+            apply!(ALLOC_COUNTS[i], h.alloc_counts[i]);
+            apply!(DEALLOC_COUNTS[i], h.dealloc_counts[i]);
+            apply!(ALLOC_BYTES[i], h.alloc_bytes[i]);
+            apply!(DEALLOC_BYTES[i], h.dealloc_bytes[i]);
+        }
+        for i in 0..PROFILE_ALIGN_BUCKETS {
+            apply!(ALIGN_COUNTS[i], h.align_counts[i]);
+        }
+        apply!(REALLOC_COUNT, h.realloc_count);
+        apply!(ALLOC_ZEROED_COUNT, h.alloc_zeroed_count);
+        apply!(ALLOC_FAIL_COUNT, h.alloc_fail_count);
+        h.slow.commit_into_atomics_signed(add);
+    }
+
     fn commit_local() {
         let _ = THREAD_PROFILE.try_with(|cell| {
             // SAFETY: this thread's own TLS cell; no other reference is live.
-            let h = unsafe { &mut *cell.get() };
-            if !h.is_zero() {
-                for i in 0..PROFILE_SIZE_BUCKETS {
-                    let ac = h.alloc_counts[i];
-                    if ac != 0 {
-                        ALLOC_COUNTS[i].fetch_add(ac, Ordering::Relaxed);
-                    }
-                    let dc = h.dealloc_counts[i];
-                    if dc != 0 {
-                        DEALLOC_COUNTS[i].fetch_add(dc, Ordering::Relaxed);
-                    }
-                    let ab = h.alloc_bytes[i];
-                    if ab != 0 {
-                        ALLOC_BYTES[i].fetch_add(ab, Ordering::Relaxed);
-                    }
-                    let db = h.dealloc_bytes[i];
-                    if db != 0 {
-                        DEALLOC_BYTES[i].fetch_add(db, Ordering::Relaxed);
-                    }
+            let t = unsafe { &mut *cell.get() };
+            loop {
+                let epoch = load_even_epoch();
+                local_matches_epoch(t, epoch);
+                let h = &mut t.hist;
+                let nonzero = !h.is_zero();
+                if nonzero {
+                    add_into_atomics(h, true);
                 }
-                for i in 0..PROFILE_ALIGN_BUCKETS {
-                    let a = h.align_counts[i];
-                    if a != 0 {
-                        ALIGN_COUNTS[i].fetch_add(a, Ordering::Relaxed);
-                    }
+                THREADS_COMMITTED.fetch_add(1, Ordering::Relaxed);
+                if PROFILE_EPOCH.load(Ordering::Acquire) == epoch {
+                    *h = HeapHistogram::zeroed();
+                    break;
                 }
-                if h.realloc_count != 0 {
-                    REALLOC_COUNT.fetch_add(h.realloc_count, Ordering::Relaxed);
+                // A reset overlapped our commit: roll back our exact deltas
+                // (commutative `fetch_sub` undoes `fetch_add` modulo 2^64) so
+                // pre-reset local activity cannot leak into the new epoch.
+                if nonzero {
+                    add_into_atomics(h, false);
                 }
-                if h.alloc_zeroed_count != 0 {
-                    ALLOC_ZEROED_COUNT.fetch_add(h.alloc_zeroed_count, Ordering::Relaxed);
-                }
-                if h.alloc_fail_count != 0 {
-                    ALLOC_FAIL_COUNT.fetch_add(h.alloc_fail_count, Ordering::Relaxed);
-                }
-                h.slow.commit_into_atomics();
-                *h = HeapHistogram::zeroed();
+                THREADS_COMMITTED.fetch_sub(1, Ordering::Relaxed);
             }
-            THREADS_COMMITTED.fetch_add(1, Ordering::Relaxed);
         });
     }
 
@@ -410,7 +770,7 @@ mod imp {
         commit_local();
     }
 
-    pub(super) fn reset_profile() {
+    fn zero_globals() {
         for i in 0..PROFILE_SIZE_BUCKETS {
             ALLOC_COUNTS[i].store(0, Ordering::Relaxed);
             DEALLOC_COUNTS[i].store(0, Ordering::Relaxed);
@@ -425,10 +785,47 @@ mod imp {
         ALLOC_FAIL_COUNT.store(0, Ordering::Relaxed);
         THREADS_COMMITTED.store(0, Ordering::Relaxed);
         SlowCounters::clear_atomics();
+    }
+
+    pub(super) fn reset_profile() {
+        // Seqlock CAS: even e -> odd e+1 (reset in progress) -> even e+2.
+        loop {
+            let e = PROFILE_EPOCH.load(Ordering::Relaxed);
+            if e & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if PROFILE_EPOCH
+                .compare_exchange_weak(e, e + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                zero_globals();
+                PROFILE_EPOCH.store(e + 2, Ordering::Release);
+                let _ = THREAD_PROFILE.try_with(|cell| {
+                    // SAFETY: this thread's own TLS cell.
+                    let t = unsafe { &mut *cell.get() };
+                    t.hist = HeapHistogram::zeroed();
+                    t.epoch = e + 2;
+                });
+                break;
+            }
+        }
+    }
+
+    /// Fork-child reset: never spins on the odd epoch, because the thread that
+    /// set it may not exist in the child process. Forces an even epoch and
+    /// clears committed globals and this thread's local counters directly.
+    pub(super) fn fork_reset() {
+        let e = PROFILE_EPOCH.load(Ordering::Relaxed);
+        let new_even = (e & !1).wrapping_add(2);
+        PROFILE_EPOCH.store(new_even | 1, Ordering::Relaxed);
+        zero_globals();
+        PROFILE_EPOCH.store(new_even, Ordering::Release);
         let _ = THREAD_PROFILE.try_with(|cell| {
-            // SAFETY: this thread's own TLS cell; no other reference is live.
-            let h = unsafe { &mut *cell.get() };
-            *h = HeapHistogram::zeroed();
+            // SAFETY: this thread's own TLS cell.
+            let t = unsafe { &mut *cell.get() };
+            t.hist = HeapHistogram::zeroed();
+            t.epoch = new_even;
         });
     }
 }
@@ -470,10 +867,14 @@ pub fn flush_profile_thread() {
 }
 
 /// Zero the committed process-wide totals and the calling thread's local
-/// counters.
+/// counters, and advance the global profile epoch.
 ///
-/// Other live threads keep their unflushed local counters until they flush or
-/// exit (documented caveat). No-op when the `profile` feature is disabled.
+/// Other live threads discard their unflushed pre-reset local counters the next
+/// time they touch their local profile (next allocation hook, explicit
+/// `flush_profile_thread()`, or `heap_histogram()`/`snapshot_profile()` call on
+/// that thread), so pre-reset unflushed activity does not pollute post-reset
+/// counts. Concurrent flushes that straddle a reset roll back their deltas.
+/// No-op when the `profile` feature is disabled.
 pub fn reset_profile() {
     imp::reset_profile();
 }
@@ -488,12 +889,12 @@ pub(crate) fn flush_current_thread_on_exit() {
 
 /// Internal: clear committed totals and the current thread's local counters in
 /// a `fork()` child. Called from the Linux `pthread_atfork` child handler;
-/// touches atomics and TLS only, never allocates or locks. The parent process
-/// is unaffected (copy-on-write).
+/// touches atomics and TLS only, never allocates, locks, or spins on another
+/// thread's epoch. The parent process is unaffected (copy-on-write).
 #[cfg(feature = "profile")]
 #[inline]
 pub(crate) fn fork_reset_child() {
-    imp::reset_profile();
+    imp::fork_reset();
 }
 
 #[cfg(feature = "profile")]

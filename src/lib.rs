@@ -1,3 +1,11 @@
+// `allocator_api` was partially stabilized in Rust 1.100 (the `Allocator` trait
+// and friends used here are stable there), so on recent toolchains this
+// `feature(...)` attribute is only needed for older Nightly compilers. Keep it
+// gated for compatibility and silence the `stable_features` transition lint
+// that fires when the feature is already stable.
+#![cfg_attr(feature = "allocator-api", allow(stable_features))]
+#![cfg_attr(feature = "allocator-api", feature(allocator_api))]
+
 //! A pure-Rust general-purpose allocator with a classical size-class baseline
 //! and feature-gated experimental designs.
 //!
@@ -25,21 +33,32 @@ pub mod profiles;
 pub mod stats;
 pub(crate) mod sync;
 
-pub use buffer::{buffer_pool_stats, clear_buffer_pool, PoolStats, PooledBuf};
+#[cfg(feature = "allocator-api")]
+mod allocator_api;
+
+pub use buffer::{
+    buffer_pool_stats, clear_buffer_pool, LocalBufPool, LocalPooledBuf, PoolStats, PooledBuf,
+};
 pub use profile::{
     align_bucket, flush_profile_thread, heap_histogram, profile_enabled, reset_profile,
     size_bucket, snapshot_profile, HeapHistogram, ProfileSnapshot, SlowCounters,
     PROFILE_ALIGN_BUCKETS, PROFILE_SIZE_BUCKETS,
 };
-pub use profiles::{EscapeAgent, FudChartsApp, FudChartsFootprint, ProfileSpec};
+pub use profiles::{
+    Balanced, EscapeAgent, FudChartsApp, FudChartsFootprint, HighThroughput, LowRss, ProfileSpec,
+};
 pub use stats::{
     current_rss_bytes, heap_stats, peak_rss_bytes, reset_stats, stats_enabled, HeapStats,
 };
 
-/// Release cached memory back to the OS and return the number of bytes released.
+/// Release cached global memory back to the OS and return the number of bytes released.
 ///
 /// Stages run from the highest-level cache to the lowest, and each stage is
-/// ordered before the OS advice that reclaims the pages it frees:
+/// ordered before the OS advice that reclaims the pages it frees. Stages 1 and 2
+/// route through the registered profile hooks of any profile whose per-thread
+/// cache has been armed (falling back to the default [`Yimalloc`] policy if no
+/// cache has been armed yet), deduplicated by profile hook table so each
+/// registered profile's policy is applied at most once:
 ///
 /// 1. `classical::purge_central` drains the lock-free `TRANSFER` rings,
 ///    `central.chains`, `central.loose`, and each class's retained
@@ -47,7 +66,8 @@ pub use stats::{
 ///    unmapping pages that become fully empty.
 /// 2. `os::purge_large_bins` releases every block retained in the global
 ///    `LARGE_BINS_ARR` bucket cache (12 bins, 48 MiB total / 8 MiB per bin)
-///    through the normal `LargeSegmentPool` free path.
+///    through the normal `LargeSegmentPool` free path using the registered
+///    profile's pool parameters.
 /// 3. `os::purge_warm_pools` releases `HugeCache` extents (`1..=8 MiB`) and
 ///    issues `MADV_DONTNEED` for the dirty free slices of the small segment
 ///    pool and the dirty free granules of the large segment pool (only spans
@@ -68,13 +88,14 @@ pub use stats::{
 /// that is provably unreferenced, or that the owning lock protects).
 ///
 /// Explicitly NOT drained by this function:
-/// - per-thread allocator caches: the classical `Tcache` bins/spares and its
-///   8-slot large-block cache (`TCACHE_LARGE_BUDGET = 1 MiB`) — live threads
-///   keep these by design and release them only on thread exit. Retention is
+/// - per-thread allocator caches: the calling thread's bins/spares and its
+///   large-block slots stay cached (live threads release them on thread exit,
+///   or explicitly via [`purge_current_thread`] / [`trim_current_thread`],
+///   which drain or trim **only the calling thread's** cache). Retention is
 ///   bounded by the per-thread budgets (`TCACHE_BIN_BUDGET` / large budget),
 ///   observable via [`cached_bytes_current_thread`],
-/// - any state owned by the experimental modules (`x-freelist`, `x-transfer`,
-///   `x-slab`, `x-arena`, `x-bitmap`): they expose no page-return hook, so no
+/// - any state owned by the experimental modules (`x-freelist`, `x-slab`,
+///   `x-arena`, `x-bitmap`): they expose no page-return hook, so no
 ///   purge is attempted for them rather than faking one,
 /// - the retained hysteresis segments of `SmallSegmentPool` and
 ///   `LargeSegmentPool` (`MAX_EMPTY_LARGE_SEGS` / one small segment) and the
@@ -91,10 +112,10 @@ pub fn purge() -> usize {
     // Highest-level caches first: pages they release fall back into the `os`
     // warm pools, which the final stage advises/unmaps in this same call. The
     // reverse order would leave those pages resident until the next `purge()`.
-    let mut freed = crate::classical::purge_central();
+    let mut freed = crate::classical::purge_central_active();
     // Stage 2 drains the global large-bin cache; stage 3 then advises the
     // granules it just returned to the warm pool, in this same call.
-    freed += crate::os::purge_large_bins();
+    freed += active_purge_large_bins();
     freed += crate::os::purge_warm_pools();
     #[cfg(feature = "c-abi")]
     {
@@ -103,6 +124,54 @@ pub fn purge() -> usize {
     #[cfg(feature = "profile")]
     crate::profile::note_purge_bytes(freed);
     freed
+}
+
+/// Purge the calling thread's allocator cache and return the bytes released.
+///
+/// Drains all small-class bins and spare batches and frees every cached
+/// large-block slot back to the OS pool using the policy of the profile that
+/// armed this thread's cache. Only the calling thread's per-thread cache is
+/// touched: other live threads keep their caches, and [`purge()`] continues to
+/// drain global central/large-bin/warm-pool caches independently.
+///
+/// The thread stays `ARMED`: its next allocation and deallocation reuse and
+/// re-populate the cache normally. Returns `0` on threads whose cache has not
+/// been armed (or was torn down on thread exit).
+///
+/// Typical async runtime integration (Tokio) is `on_thread_park`:
+/// ```
+/// # fn on_thread_park_hook() {
+/// let released_bytes = yimalloc::purge_current_thread();
+/// let _ = released_bytes;
+/// # }
+/// ```
+pub fn purge_current_thread() -> usize {
+    // SAFETY: wrapper is safe to call from any thread at any time; `classical`
+    // reads `CURRENT_TC` via `try_with` and validates `state == ARMED` before
+    // touching thread-local bins/slots. Blocks returned to central pools were
+    // owned exclusively by this thread's cache, so no live user pointers alias.
+    unsafe { crate::classical::purge_current_thread_impl() }
+}
+
+/// Trim the calling thread's allocator cache down to at most `max_bytes` (when
+/// achievable) and return the number of cached bytes released.
+///
+/// Evicts cached large-block slots first (round-robin) and then coldest
+/// non-empty small-class caches (oldest epoch first), keeping the thread
+/// `ARMED` so subsequent allocations/deallocations work and re-cache normally.
+/// Never touches other threads' caches and never sets the thread cache `DEAD`.
+/// `trim_current_thread(0)` releases all cached blocks just like
+/// [`purge_current_thread`], returning the bytes released.
+pub fn trim_current_thread(max_bytes: usize) -> usize {
+    // SAFETY: same guarantees as `purge_current_thread`; `max_bytes` only bounds
+    // how many cached entries are released and cannot affect live blocks.
+    unsafe { crate::classical::trim_current_thread_impl(max_bytes) }
+}
+
+/// Crate-level active-policy large-bin purge shared by `purge()` and `os.rs`'s
+/// OOM reclaim path (`purge_cached_va_on_oom`).
+pub(crate) fn active_purge_large_bins() -> usize {
+    crate::classical::active_purge_large_bins()
 }
 
 /// Bytes currently retained in this thread's classical caches: small-class
@@ -482,8 +551,6 @@ pub(crate) enum Route {
     Big,
     #[cfg(feature = "x-freelist")]
     Freelist,
-    #[cfg(feature = "x-transfer")]
-    Transfer,
     #[cfg(feature = "x-slab")]
     Slab,
     #[cfg(feature = "x-arena")]
@@ -496,10 +563,9 @@ pub(crate) enum Route {
 pub(crate) const BIG_MAX: usize = 16384;
 
 pub(crate) const fn has_experiment() -> bool {
-    !cfg!(feature = "hardening")
+    !cfg!(feature = "hardening-light")
         && cfg!(any(
             feature = "x-freelist",
-            feature = "x-transfer",
             feature = "x-slab",
             feature = "x-arena",
             feature = "x-bitmap"
@@ -529,21 +595,15 @@ pub(crate) fn route(size: usize, align: usize) -> Route {
         {
             Route::Freelist
         }
-        #[cfg(all(not(feature = "x-freelist"), feature = "x-transfer"))]
-        {
-            Route::Transfer
-        }
-        #[cfg(all(
-            not(feature = "x-freelist"),
-            not(feature = "x-transfer"),
-            feature = "x-slab"
-        ))]
+        // `x-transfer` is a deprecated no-op compatibility flag: it never
+        // selects an experimental route and falls through to classical (or
+        // other still-enabled x-* backends below).
+        #[cfg(all(not(feature = "x-freelist"), feature = "x-slab"))]
         {
             Route::Slab
         }
         #[cfg(all(
             not(feature = "x-freelist"),
-            not(feature = "x-transfer"),
             not(feature = "x-slab"),
             feature = "x-arena"
         ))]
@@ -552,7 +612,6 @@ pub(crate) fn route(size: usize, align: usize) -> Route {
         }
         #[cfg(all(
             not(feature = "x-freelist"),
-            not(feature = "x-transfer"),
             not(feature = "x-slab"),
             not(feature = "x-arena"),
             feature = "x-bitmap"
@@ -562,7 +621,6 @@ pub(crate) fn route(size: usize, align: usize) -> Route {
         }
         #[cfg(all(
             not(feature = "x-freelist"),
-            not(feature = "x-transfer"),
             not(feature = "x-slab"),
             not(feature = "x-arena"),
             not(feature = "x-bitmap")
@@ -782,7 +840,6 @@ unsafe fn big_realloc_system_for<P: AllocPolicy + TcacheEngine>(
 
 #[cfg(any(
     feature = "x-freelist",
-    feature = "x-transfer",
     feature = "x-slab",
     feature = "x-arena",
     feature = "x-bitmap"
@@ -793,21 +850,12 @@ unsafe fn experiment_alloc(layout: Layout, idx: u8) -> *mut u8 {
     {
         unsafe { experimental::freelist::alloc(layout, idx) }
     }
-    #[cfg(all(not(feature = "x-freelist"), feature = "x-transfer"))]
-    {
-        return unsafe { experimental::transfer::alloc(layout, idx) };
-    }
-    #[cfg(all(
-        not(feature = "x-freelist"),
-        not(feature = "x-transfer"),
-        feature = "x-slab"
-    ))]
+    #[cfg(all(not(feature = "x-freelist"), feature = "x-slab"))]
     {
         return unsafe { experimental::slab::alloc(layout, idx) };
     }
     #[cfg(all(
         not(feature = "x-freelist"),
-        not(feature = "x-transfer"),
         not(feature = "x-slab"),
         feature = "x-arena"
     ))]
@@ -816,7 +864,6 @@ unsafe fn experiment_alloc(layout: Layout, idx: u8) -> *mut u8 {
     }
     #[cfg(all(
         not(feature = "x-freelist"),
-        not(feature = "x-transfer"),
         not(feature = "x-slab"),
         not(feature = "x-arena"),
         feature = "x-bitmap"
@@ -828,7 +875,6 @@ unsafe fn experiment_alloc(layout: Layout, idx: u8) -> *mut u8 {
 
 #[cfg(any(
     feature = "x-freelist",
-    feature = "x-transfer",
     feature = "x-slab",
     feature = "x-arena",
     feature = "x-bitmap"
@@ -839,23 +885,13 @@ unsafe fn experiment_dealloc(ptr: *mut u8, layout: Layout) {
     {
         unsafe { experimental::freelist::dealloc(ptr, layout) };
     }
-    #[cfg(all(not(feature = "x-freelist"), feature = "x-transfer"))]
-    {
-        unsafe { experimental::transfer::dealloc(ptr, layout) };
-        return;
-    }
-    #[cfg(all(
-        not(feature = "x-freelist"),
-        not(feature = "x-transfer"),
-        feature = "x-slab"
-    ))]
+    #[cfg(all(not(feature = "x-freelist"), feature = "x-slab"))]
     {
         unsafe { experimental::slab::dealloc(ptr, layout) };
         return;
     }
     #[cfg(all(
         not(feature = "x-freelist"),
-        not(feature = "x-transfer"),
         not(feature = "x-slab"),
         feature = "x-arena"
     ))]
@@ -865,7 +901,6 @@ unsafe fn experiment_dealloc(ptr: *mut u8, layout: Layout) {
     }
     #[cfg(all(
         not(feature = "x-freelist"),
-        not(feature = "x-transfer"),
         not(feature = "x-slab"),
         not(feature = "x-arena"),
         feature = "x-bitmap"
@@ -928,7 +963,6 @@ unsafe fn raw_alloc_impl_for<P: AllocPolicy + TcacheEngine>(layout: Layout) -> *
         let idx = class::class_index(size) as u8;
         #[cfg(any(
             feature = "x-freelist",
-            feature = "x-transfer",
             feature = "x-slab",
             feature = "x-arena",
             feature = "x-bitmap"
@@ -999,7 +1033,6 @@ unsafe fn raw_dealloc_impl_for<P: AllocPolicy + TcacheEngine>(ptr: *mut u8, layo
     if size <= BIG_MAX && align <= 16 {
         #[cfg(any(
             feature = "x-freelist",
-            feature = "x-transfer",
             feature = "x-slab",
             feature = "x-arena",
             feature = "x-bitmap"

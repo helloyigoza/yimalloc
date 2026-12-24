@@ -1,6 +1,6 @@
 [package]
 name = "yimalloc"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"
@@ -17,8 +17,10 @@ exclude = [
     "/preload/Cargo.lock",
     "/.cargo/config.toml",
     "/reports",
+    "/tools",
     "/ROADMAP.md",
     "/.opencode",
+    "/.escape-agent",
     "**/*.rs.bk",
 ]
 
@@ -38,8 +40,13 @@ stats = []
 # Per-thread allocation histograms + slow-path counters with safe snapshot API.
 # OFF by default: zero code/overhead when disabled.
 profile = []
-hardening = []
+hardening-light = []
+hardening = ["hardening-light"]
+hardening-quarantine = ["hardening"]
 c-abi = []
+# Nightly-only `core::alloc::Allocator` impls for Yimalloc and the app profiles.
+# OFF by default; enabling requires a Nightly compiler (`feature(allocator_api)`).
+allocator-api = []
 system-backing = []
 x-freelist = []
 x-transfer = []

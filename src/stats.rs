@@ -1,12 +1,38 @@
 //! Global allocator statistics and Linux RSS helpers.
 //!
-//! Accounting is a **compile-time** decision: the four global atomics exist
-//! only when the `stats` cargo feature is enabled (or under `cfg(test)`, so the
-//! crate's own unit tests always exercise the real counters). Without the
-//! feature every `note_alloc`/`note_dealloc` call compiles to nothing and
-//! `heap_stats()` reports zeros — see [`stats_enabled`].
+//! Accounting is a **compile-time** decision: the counters exist only when the
+//! `stats` cargo feature is enabled (or under `cfg(test)`, so the crate's own
+//! unit tests always exercise the real counters). Without the feature every
+//! `note_alloc`/`note_dealloc` call compiles to nothing and `heap_stats()`
+//! reports zeros — see [`stats_enabled`].
 //!
 //! `total_allocated`/`total_deallocated` count *operations*, not bytes.
+//!
+//! ## `stats` v2: per-thread batched counters
+//!
+//! When enabled, each thread accumulates deltas in non-atomic thread-local
+//! counters and flushes them in batches into cache-line-padded global atomics.
+//! A thread flushes once its batch *score* reaches 64, where every operation
+//! adds 1 point and every full KiB of touched bytes adds one more point (a
+//! single point per operation, so a thread that only moves small blocks flushes
+//! every 64 operations; a thread moving 1 KiB blocks flushes every ~32). The
+//! score therefore bounds both the buffered operation count and the buffered
+//! byte volume at roughly 64 KiB, and any remaining deltas are flushed on
+//! thread exit.
+//!
+//! Visibility semantics:
+//!
+//! * On the calling thread, `heap_stats()` merges global totals with that
+//!   thread's own unflushed local deltas, so same-thread deltas are exact.
+//! * Deltas buffered by **other** live threads become visible only after they
+//!   flush (at most every 64 score points, and on thread exit). After all
+//!   worker threads have exited/been joined, global counters are exact and
+//!   balanced churn returns `live_bytes`/`live_allocations` to their pre-churn
+//!   values.
+//! * A snapshot taken while other threads are actively allocating/freeing is
+//!   eventually consistent across fields; other threads' unflushed net gauge
+//!   drift is bounded by roughly `threads * 64 KiB` (plus at most one in-flight
+//!   hook call) and `threads * 64` operations.
 //!
 //! Note for integrators: `cfg(test)` is only set for the crate's own unit tests,
 //! not for integration tests under `tests/`. Those see accounting disabled
@@ -40,66 +66,244 @@ pub struct HeapStats {
 #[cfg(any(feature = "stats", test))]
 mod imp {
     use super::HeapStats;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::thread_local;
 
-    static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-    static LIVE_ALLOCS: AtomicUsize = AtomicUsize::new(0);
-    static TOTAL_ALLOCS: AtomicUsize = AtomicUsize::new(0);
-    static TOTAL_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+    /// Flush the thread-local batch once its score reaches this value.
+    const FLUSH_SCORE: u32 = 64;
 
-    #[inline]
-    pub(crate) fn note_alloc(size: usize) {
-        LIVE_BYTES.fetch_add(size, Ordering::Relaxed);
-        LIVE_ALLOCS.fetch_add(1, Ordering::Relaxed);
-        TOTAL_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    /// Pad every hot-written global atomic onto its own cache line.
+    #[repr(align(64))]
+    struct CachePadded(AtomicUsize);
+
+    static LIVE_BYTES: CachePadded = CachePadded(AtomicUsize::new(0));
+    static LIVE_ALLOCS: CachePadded = CachePadded(AtomicUsize::new(0));
+    static TOTAL_ALLOCS: CachePadded = CachePadded(AtomicUsize::new(0));
+    static TOTAL_DEALLOCS: CachePadded = CachePadded(AtomicUsize::new(0));
+
+    /// Current counter epoch (lock-free: no `Mutex` in `stats`, so `fork()`
+    /// children never inherit a held stats lock from vanished threads).
+    static STATS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+    /// One point per operation plus one point per KiB of touched bytes. Capped
+    /// at 64 so a single absurd size still forces an immediate flush without
+    /// overflowing the score.
+    #[inline(always)]
+    fn score_inc(bytes: usize) -> u32 {
+        1 + ((bytes >> 10).min((FLUSH_SCORE - 1) as usize) as u32)
     }
 
-    /// Three unconditional `fetch_*` operations, no CAS loop.
-    ///
-    /// `GlobalAlloc` guarantees that every deallocation matches an earlier
-    /// allocation with the same layout, so at the moment of a dealloc
-    /// `LIVE_BYTES >= size` and `LIVE_ALLOCS >= 1` for a correct program:
-    /// underflow is impossible and a compare-exchange retry loop was pure cost
-    /// (up to four RMWs per free in the worst case). A `debug_assert!` on the
-    /// shared counters is intentionally absent: it would need an extra load and
-    /// would be racy, because a concurrent dealloc legitimately lowers the
-    /// counter between our load and our subtract. The only way to observe
-    /// wraparound is calling `reset_stats()` while blocks are still live (tests
-    /// do this only around balanced churn).
-    #[inline]
+    struct ThreadStats {
+        /// Net buffered live-byte delta (may be negative when freeing blocks
+        /// allocated before the last flush).
+        live_bytes: i64,
+        live_allocs: i64,
+        total_allocs: u64,
+        total_deallocs: u64,
+        /// Batch score; the thread flushes once it reaches `FLUSH_SCORE`.
+        flush_score: u32,
+        local_epoch: u64,
+    }
+
+    impl ThreadStats {
+        const fn new() -> Self {
+            Self {
+                live_bytes: 0,
+                live_allocs: 0,
+                total_allocs: 0,
+                total_deallocs: 0,
+                flush_score: 0,
+                local_epoch: 0,
+            }
+        }
+
+        #[inline]
+        fn reset_local(&mut self, epoch: u64) {
+            self.live_bytes = 0;
+            self.live_allocs = 0;
+            self.total_allocs = 0;
+            self.total_deallocs = 0;
+            self.flush_score = 0;
+            self.local_epoch = epoch;
+        }
+
+        /// Flush buffered deltas (cold path). If `reset_stats()` advanced the
+        /// epoch since these deltas were buffered, they belong to the previous
+        /// epoch and are discarded rather than polluting post-reset counters.
+        /// Flush buffered deltas into cache-line-padded global atomics using
+        /// only `fetch_add` (Relaxed).
+        #[cold]
+        #[inline(never)]
+        fn flush(&mut self) {
+            let epoch = STATS_EPOCH.load(Ordering::Relaxed);
+            if self.local_epoch == epoch {
+                if self.total_allocs != 0 {
+                    TOTAL_ALLOCS
+                        .0
+                        .fetch_add(self.total_allocs as usize, Ordering::Relaxed);
+                }
+                if self.total_deallocs != 0 {
+                    TOTAL_DEALLOCS
+                        .0
+                        .fetch_add(self.total_deallocs as usize, Ordering::Relaxed);
+                }
+                if self.live_bytes != 0 {
+                    LIVE_BYTES
+                        .0
+                        .fetch_add(self.live_bytes as usize, Ordering::Relaxed);
+                }
+                if self.live_allocs != 0 {
+                    LIVE_ALLOCS
+                        .0
+                        .fetch_add(self.live_allocs as usize, Ordering::Relaxed);
+                }
+            }
+            self.reset_local(epoch);
+        }
+    }
+
+    // Keep `THREAD_STATS` free of `Drop` so rustc lowers it to a native ELF TLS
+    // slot (a single `fs:`-relative load, no lazy-init wrapper on the hot path).
+    // A separate tiny guard handles thread-exit flushing, exactly like the
+    // allocator's own Tcache exit guard.
+    struct StatsExitGuard;
+
+    impl Drop for StatsExitGuard {
+        fn drop(&mut self) {
+            let _ = THREAD_STATS.try_with(|cell| {
+                // SAFETY: this thread's own TLS cell; only atomics are touched
+                // by `flush`, never `Mutex`es or TLS initialisers.
+                unsafe { &mut *cell.get() }.flush();
+            });
+        }
+    }
+
+    thread_local! {
+        static THREAD_STATS: UnsafeCell<ThreadStats> =
+            const { UnsafeCell::new(ThreadStats::new()) };
+        static STATS_GUARD: StatsExitGuard = const { StatsExitGuard };
+    }
+
+    #[inline(always)]
+    fn with_local(f: impl FnOnce(&mut ThreadStats)) {
+        // Const-initialised `UnsafeCell` in TLS: after first touch this is one
+        // TLS pointer load, no lazy-init branch or allocation. `try_with`
+        // returns `Err` only during/after TLS teardown; dropping a counter
+        // update then is harmless (thread is already exiting).
+        let _ = THREAD_STATS.try_with(|cell| {
+            // SAFETY: `cell` is this thread's private TLS cell; hooks never
+            // allocate, panic, or re-enter, so no other reference is live.
+            f(unsafe { &mut *cell.get() });
+        });
+    }
+
+    /// Cold half of the per-operation epoch check: when `clear()` bumped the
+    /// epoch, drop stale pre-reset buffered deltas and re-baseline to the new
+    /// epoch. Kept out of line so the hot path only pays one relaxed global
+    /// load and a compare.
+    #[cold]
+    #[inline(never)]
+    fn cold_reset_local(t: &mut ThreadStats, epoch: u64) {
+        t.reset_local(epoch);
+        // Arm the thread-exit guard once so `THREAD_STATS` itself never needs a
+        // `Drop` wrapper.
+        let _ = STATS_GUARD.try_with(|_| ());
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_alloc(size: usize) {
+        with_local(|t| {
+            let epoch = STATS_EPOCH.load(Ordering::Relaxed);
+            if t.local_epoch != epoch {
+                cold_reset_local(t, epoch);
+            }
+            t.live_bytes = t.live_bytes.wrapping_add(size as i64);
+            t.live_allocs = t.live_allocs.wrapping_add(1);
+            t.total_allocs = t.total_allocs.wrapping_add(1);
+            t.flush_score = t.flush_score.wrapping_add(score_inc(size));
+            if t.flush_score >= FLUSH_SCORE {
+                t.flush();
+            }
+        });
+    }
+
+    #[inline(always)]
     pub(crate) fn note_dealloc(size: usize) {
-        LIVE_BYTES.fetch_sub(size, Ordering::Relaxed);
-        LIVE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
-        TOTAL_DEALLOCS.fetch_add(1, Ordering::Relaxed);
+        with_local(|t| {
+            let epoch = STATS_EPOCH.load(Ordering::Relaxed);
+            if t.local_epoch != epoch {
+                cold_reset_local(t, epoch);
+            }
+            t.live_bytes = t.live_bytes.wrapping_sub(size as i64);
+            t.live_allocs = t.live_allocs.wrapping_sub(1);
+            t.total_deallocs = t.total_deallocs.wrapping_add(1);
+            t.flush_score = t.flush_score.wrapping_add(score_inc(size));
+            if t.flush_score >= FLUSH_SCORE {
+                t.flush();
+            }
+        });
     }
 
     /// In-place resize of a live block (same size class / System realloc):
-    /// adjusts `LIVE_BYTES` only; operation counts are unchanged.
-    #[inline]
+    /// adjusts buffered `live_bytes` only; operation totals are unchanged.
+    #[inline(always)]
     pub(crate) fn note_realloc(old: usize, new: usize) {
-        if new >= old {
-            LIVE_BYTES.fetch_add(new - old, Ordering::Relaxed);
-        } else {
-            LIVE_BYTES.fetch_sub(old - new, Ordering::Relaxed);
-        }
+        with_local(|t| {
+            let epoch = STATS_EPOCH.load(Ordering::Relaxed);
+            if t.local_epoch != epoch {
+                cold_reset_local(t, epoch);
+            }
+            if new >= old {
+                t.live_bytes = t.live_bytes.wrapping_add((new - old) as i64);
+            } else {
+                t.live_bytes = t.live_bytes.wrapping_sub((old - new) as i64);
+            }
+            t.flush_score = t.flush_score.wrapping_add(score_inc(old.abs_diff(new)));
+            if t.flush_score >= FLUSH_SCORE {
+                t.flush();
+            }
+        });
     }
 
     #[inline]
     pub(crate) fn snapshot() -> HeapStats {
-        HeapStats {
-            live_bytes: LIVE_BYTES.load(Ordering::Relaxed),
-            live_allocations: LIVE_ALLOCS.load(Ordering::Relaxed),
-            total_allocated: TOTAL_ALLOCS.load(Ordering::Relaxed),
-            total_deallocated: TOTAL_DEALLOCS.load(Ordering::Relaxed),
-        }
+        let mut s = HeapStats {
+            live_bytes: LIVE_BYTES.0.load(Ordering::Relaxed),
+            live_allocations: LIVE_ALLOCS.0.load(Ordering::Relaxed),
+            total_allocated: TOTAL_ALLOCS.0.load(Ordering::Relaxed),
+            total_deallocated: TOTAL_DEALLOCS.0.load(Ordering::Relaxed),
+        };
+        let epoch = STATS_EPOCH.load(Ordering::Relaxed);
+        let _ = THREAD_STATS.try_with(|cell| {
+            // SAFETY: this thread's own TLS cell; `snapshot` does not flush
+            // or mutate the cell, so a shared read is sufficient.
+            let t = unsafe { &*cell.get() };
+            if t.local_epoch == epoch {
+                s.live_bytes = (s.live_bytes as i64).wrapping_add(t.live_bytes) as usize;
+                s.live_allocations =
+                    (s.live_allocations as i64).wrapping_add(t.live_allocs) as usize;
+                s.total_allocated = s.total_allocated.wrapping_add(t.total_allocs as usize);
+                s.total_deallocated = s.total_deallocated.wrapping_add(t.total_deallocs as usize);
+            }
+        });
+        s
     }
 
     #[inline]
     pub(crate) fn clear() {
-        LIVE_BYTES.store(0, Ordering::Relaxed);
-        LIVE_ALLOCS.store(0, Ordering::Relaxed);
-        TOTAL_ALLOCS.store(0, Ordering::Relaxed);
-        TOTAL_DEALLOCS.store(0, Ordering::Relaxed);
+        // Bump epoch first so other live threads stop adding their old-epoch
+        // local deltas into the reset generation.
+        let epoch = STATS_EPOCH.load(Ordering::Relaxed).wrapping_add(1);
+        STATS_EPOCH.store(epoch, Ordering::Release);
+        LIVE_BYTES.0.store(0, Ordering::Relaxed);
+        LIVE_ALLOCS.0.store(0, Ordering::Relaxed);
+        TOTAL_ALLOCS.0.store(0, Ordering::Relaxed);
+        TOTAL_DEALLOCS.0.store(0, Ordering::Relaxed);
+        let _ = THREAD_STATS.try_with(|cell| {
+            // SAFETY: this thread's own TLS cell; no reference escapes.
+            unsafe { &mut *cell.get() }.reset_local(epoch);
+        });
     }
 }
 
@@ -128,14 +332,24 @@ mod imp {
 pub(crate) use imp::{clear, note_alloc, note_dealloc, note_realloc, snapshot};
 
 /// Current counter snapshot (all zeros when the `stats` feature is disabled).
+///
+/// Includes the calling thread's unflushed local deltas. Other live threads'
+/// deltas become visible in batches (every 64 score points — one point per
+/// operation plus one per KiB touched, so at most 64 operations or ~64 KiB of
+/// byte churn — and on thread exit). Exact after all worker threads have joined.
 pub fn heap_stats() -> HeapStats {
     snapshot()
 }
 
 /// Zero the counters. No-op when the `stats` feature is disabled.
 ///
-/// Only sound for balanced heaps: resetting while blocks are live makes the
-/// later deallocation subtract from a zeroed counter.
+/// Unflushed local deltas buffered by threads before the reset belong to the
+/// previous epoch and are discarded on each thread's next flush/exit, so
+/// pre-reset activity cannot pollute post-reset totals.
+///
+/// Like the pre-v2 counter, this is intended for quiescent/balanced heaps:
+/// resetting while blocks are still live makes their later deallocation
+/// subtract from a zeroed counter.
 pub fn reset_stats() {
     clear()
 }

@@ -223,18 +223,18 @@ pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
 
 /// C23 `free_sized(ptr, size)`.
 #[no_mangle]
-pub unsafe extern "C" fn free_sized(ptr: *mut c_void, _size: usize) {
-    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+pub unsafe extern "C" fn free_sized(ptr: *mut c_void, size: usize) {
+    unsafe { cabi::yi_c_free_sized(ptr.cast::<u8>(), size, 16) }
 }
 
 /// C23 `free_aligned_sized(ptr, alignment, size)`.
 #[no_mangle]
-pub unsafe extern "C" fn free_aligned_sized(ptr: *mut c_void, alignment: usize, _size: usize) {
+pub unsafe extern "C" fn free_aligned_sized(ptr: *mut c_void, alignment: usize, size: usize) {
     if ptr.is_null() {
         return;
     }
     debug_assert!(alignment.is_power_of_two());
-    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+    unsafe { cabi::yi_c_free_aligned_sized(ptr.cast::<u8>(), alignment, size) }
 }
 
 /// C++ `operator delete(void*)`.
@@ -251,14 +251,14 @@ pub unsafe extern "C" fn _ZdaPv(ptr: *mut c_void) {
 
 /// C++14 sized `operator delete(void*, size_t)`.
 #[no_mangle]
-pub unsafe extern "C" fn _ZdlPvm(ptr: *mut c_void, _size: usize) {
-    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+pub unsafe extern "C" fn _ZdlPvm(ptr: *mut c_void, size: usize) {
+    unsafe { cabi::yi_c_free_sized(ptr.cast::<u8>(), size, 16) }
 }
 
 /// C++14 sized `operator delete[](void*, size_t)`.
 #[no_mangle]
-pub unsafe extern "C" fn _ZdaPvm(ptr: *mut c_void, _size: usize) {
-    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+pub unsafe extern "C" fn _ZdaPvm(ptr: *mut c_void, size: usize) {
+    unsafe { cabi::yi_c_free_sized(ptr.cast::<u8>(), size, 16) }
 }
 
 /// True when `alignment` is a valid power-of-two C++17 `std::align_val_t`.
@@ -351,14 +351,14 @@ pub unsafe extern "C" fn _ZdaPvSt11align_val_t(ptr: *mut c_void, _alignment: usi
 
 /// C++17 sized+aligned `operator delete(void*, size_t, std::align_val_t)`.
 #[no_mangle]
-pub unsafe extern "C" fn _ZdlPvmSt11align_val_t(ptr: *mut c_void, _size: usize, _alignment: usize) {
-    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+pub unsafe extern "C" fn _ZdlPvmSt11align_val_t(ptr: *mut c_void, size: usize, alignment: usize) {
+    unsafe { cabi::yi_c_free_aligned_sized(ptr.cast::<u8>(), alignment, size) }
 }
 
 /// C++17 sized+aligned `operator delete[](void*, size_t, std::align_val_t)`.
 #[no_mangle]
-pub unsafe extern "C" fn _ZdaPvmSt11align_val_t(ptr: *mut c_void, _size: usize, _alignment: usize) {
-    unsafe { cabi::yi_c_free(ptr.cast::<u8>()) }
+pub unsafe extern "C" fn _ZdaPvmSt11align_val_t(ptr: *mut c_void, size: usize, alignment: usize) {
+    unsafe { cabi::yi_c_free_aligned_sized(ptr.cast::<u8>(), alignment, size) }
 }
 
 /// C++17 aligned nothrow `operator delete(void*, std::align_val_t, const std::nothrow_t&)`.

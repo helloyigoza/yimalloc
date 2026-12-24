@@ -30,24 +30,31 @@ jobs:
           - features: "x-arena"
           - features: "x-bitmap"
           - features: "c-abi hardening stats"
-          - features: "all"
+          - features: "profile"
+          - features: "hardening-light"
+          - features: "hardening-quarantine"
+          - features: "c-abi hardening-quarantine"
+          - features: "hardening-light stats profile"
+          # Stable toolchains must NEVER pass `--all-features`: the nightly-only
+          # `allocator-api` feature turns on `#![feature(allocator_api)]`, which
+          # stable rustc rejects (E0554). The row below is the explicit
+          # "everything else" list, i.e. `--all-features` minus `allocator-api`.
+          # (`hardening-quarantine` transitively enables `hardening` ->
+          # `hardening-light`, so all three hardening tiers are compiled here.)
+          - features: "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: |
-          if [ "${{ matrix.features }}" = "all" ]; then
-            cargo build --all-features --all-targets
-          elif [ -n "${{ matrix.features }}" ]; then
+          if [ -n "${{ matrix.features }}" ]; then
             cargo build --features "${{ matrix.features }}" --all-targets
           else
             cargo build --all-targets
           fi
       - name: Test
         run: |
-          if [ "${{ matrix.features }}" = "all" ]; then
-            cargo test --all-features
-          elif [ -n "${{ matrix.features }}" ]; then
+          if [ -n "${{ matrix.features }}" ]; then
             cargo test --features "${{ matrix.features }}"
           else
             cargo test
@@ -60,8 +67,43 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # `hardening` double-free detection is release-only meaningful: in debug
-      # builds the `debug_check` assertions fire first.
+      # builds the `debug_check` assertions fire first. `hardening-quarantine`
+      # (UAF-write poison check on ring eviction) is normally preempted by
+      # `debug_check` in debug builds too, so it gets its own release step while
+      # the plain-`hardening` release row above is kept as-is.
       - run: cargo test --release --features "c-abi hardening stats"
+      - name: test / release (hardening-quarantine)
+        run: cargo test --release --features "c-abi hardening-quarantine stats"
+
+  # Nightly is the ONLY place `--all-features` is legal: `allocator-api` enables
+  # `#![feature(allocator_api)]` (`#![allow(stable_features)]` keeps it compiling
+  # on nightly once the feature stabilizes). Every stable job above/below uses an
+  # explicit feature list instead.
+  nightly:
+    name: nightly (all-features + miri)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: check (all features, all targets)
+        run: cargo check --all-features --all-targets
+      - name: presets (all features, incl. allocator-api)
+        run: cargo test --all-features --test presets
+      - name: clippy (all features)
+        run: cargo clippy --all-features --all-targets -- -D warnings
+      - name: miri (lib, no default features)
+        # Raw-syscall paths are `cfg(miri)`-gated onto `std::alloc::System`, so
+        # the lib unit tests run under Miri without emulation gaps.
+        # BOUND: Miri interprets the whole churn/purge/trim test set, so this is
+        # the slowest step in the workflow. Measured locally on this revision
+        # (60 lib tests, 8 vCPU box under load 20-30): 10 tests / ~11 min, 0
+        # failures before a 15 min local bound, i.e. the full suite needs tens of
+        # minutes. 3600 s is the current ceiling; if the runner is slower, either
+        # widen it, split Miri into its own job, or pass
+        # `-- --skip <heavy churn test>` names (the release gate owns that call).
+        run: timeout 3600 cargo miri test --lib --no-default-features
 
   lint:
     name: fmt + clippy + cross-check
@@ -72,22 +114,32 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: aarch64-unknown-linux-gnu, x86_64-pc-windows-gnu
+      - name: Version sync check
+        run: |
+          root_ver=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          preload_ver=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' preload/Cargo.toml | head -n 1)
+          echo "root=$root_ver preload=$preload_ver"
+          test -n "$root_ver" && test "$root_ver" = "$preload_ver"
       - name: rustfmt
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path preload/Cargo.toml --all --check
+      # `hardening-quarantine` transitively enables `hardening` ->
+      # `hardening-light`, so each list below covers all three hardening tiers.
+      # `allocator-api` is intentionally absent from all of them (nightly-only);
+      # the `nightly` job covers `--all-features`.
       - name: clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --features "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap" -- -D warnings
       - name: clippy (no features)
         run: cargo clippy --all-targets -- -D warnings
       - name: clippy (preload)
         run: cargo clippy --manifest-path preload/Cargo.toml --all-targets -- -D warnings
       - name: cross-check aarch64
         run: |
-          cargo check --target aarch64-unknown-linux-gnu --all-features
+          cargo check --target aarch64-unknown-linux-gnu --features "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
           cargo check --target aarch64-unknown-linux-gnu --no-default-features
       - name: cross-check windows fallback
-        run: cargo check --target x86_64-pc-windows-gnu --all-features
+        run: cargo check --target x86_64-pc-windows-gnu --features "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
 
   preload:
     name: preload cdylib + staticlib
@@ -114,13 +166,122 @@ jobs:
           echo "exported T symbols: $count"
           test "$count" -eq 29
 
+  # Native musl execution. Rust ships self-contained musl crt objects and links
+  # with rust-lld, so NO `musl-tools` / `musl-gcc` package is needed (verified
+  # locally: the full suite links and runs natively on x86_64-unknown-linux-musl).
+  test-musl:
+    name: test / musl ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            run_tests: true
+          - target: aarch64-unknown-linux-musl
+            run_tests: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: check (stable feature list, all targets)
+        run: cargo check --target ${{ matrix.target }} --all-targets --features "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
+      - name: Test (default features)
+        if: matrix.run_tests
+        run: cargo test --target ${{ matrix.target }} --no-default-features
+      - name: Test (c-abi stats profile hardening-quarantine)
+        if: matrix.run_tests
+        # tests/deep_stress.rs now runs its soak to a fixed op quota instead of
+        # a 1.2 s wall-clock window, so host load can no longer flake it; no
+        # `--skip soak_rss_stays_bounded_under_churn` workaround is needed.
+        run: cargo test --target ${{ matrix.target }} --features "c-abi stats profile hardening-quarantine"
+      - name: Release build
+        if: matrix.run_tests
+        run: cargo build --release --target ${{ matrix.target }}
+
+  # Native ARM64 runner (`ubuntu-24.04-arm`): the runtime coverage that the
+  # `lint` job's aarch64 cross-`cargo check` cannot provide, because an x86_64
+  # host has no aarch64 cross-gcc/sysroot to link test binaries with.
+  test-aarch64:
+    name: test / native aarch64 (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: ""
+            smoke_preload: true
+          - features: "c-abi"
+            smoke_preload: false
+          - features: "c-abi stats profile hardening"
+            smoke_preload: false
+          - features: "hardening-light"
+            smoke_preload: false
+          - features: "hardening-quarantine"
+            smoke_preload: false
+          - features: "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
+            smoke_preload: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: |
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo test --features "${{ matrix.features }}"
+          else
+            cargo test
+          fi
+      - name: Release hardening tests
+        if: matrix.features == 'c-abi stats profile hardening'
+        run: cargo test --release --features "c-abi stats profile hardening"
+      # The preload crate is feature-independent (its own manifest has no
+      # features), so build + smoke it once, on the default-features row.
+      - name: Build preload cdylib + staticlib
+        if: matrix.smoke_preload
+        run: cargo build --manifest-path preload/Cargo.toml --release
+      - name: Static-link C and C++17 smoke tests
+        if: matrix.smoke_preload
+        run: |
+          cc -O2 preload/smoke.c preload/target/release/libyimalloc_preload.a -lpthread -o /tmp/smoke-arm
+          /tmp/smoke-arm
+          c++ -std=c++17 -O2 preload/smoke_cpp17.cpp preload/target/release/libyimalloc_preload.a -lpthread -o /tmp/smoke_cpp17-arm
+          /tmp/smoke_cpp17-arm
+      - name: LD_PRELOAD C and C++17 smoke tests
+        if: matrix.smoke_preload
+        run: |
+          cc -O2 preload/smoke.c -o /tmp/smoke-dyn-arm
+          LD_PRELOAD=$PWD/preload/target/release/libyimalloc_preload.so /tmp/smoke-dyn-arm
+          c++ -std=c++17 -O2 preload/smoke_cpp17.cpp -o /tmp/smoke_cpp17-dyn-arm
+          LD_PRELOAD=$PWD/preload/target/release/libyimalloc_preload.so /tmp/smoke_cpp17-dyn-arm
+      - name: Export surface check
+        if: matrix.smoke_preload
+        run: |
+          count=$(nm -D --defined-only preload/target/release/libyimalloc_preload.so | grep -c ' T ')
+          echo "exported T symbols: $count"
+          test "$count" -eq 29
+
   msrv:
     name: MSRV 1.80
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.80.0
-      - run: cargo build --all-features
+      # `hardening-quarantine` implies `hardening` -> `hardening-light`; the
+      # declared MSRV (`Cargo.toml` `rust-version = "1.80"`) must compile the
+      # quarantine code, so it is in the list below.
+      #
+      # KNOWN RED (2026-12-24) — RELEASE-GATE BLOCKER, independent of this list:
+      # the merged TLS hook registry does not compile on 1.80 at all. Even
+      # `cargo +1.80.0 build --no-default-features` fails with 8x E0658
+      # "referencing statics in constants is unstable" at `src/classical.rs`
+      # `define_profile_tc!` (`Tcache::new(&PARAMS, &HOOKS, exit_guard::arm)`
+      # inside a `const {}` thread_local initializer). That is
+      # `const_refs_to_static`, stabilized in Rust 1.83, so the tree's real MSRV
+      # is >= 1.83: either bump `rust-version` in Cargo.toml + this toolchain
+      # (owner: root/release gate) or drop the static refs from that const
+      # initializer. Verified green on 1.89.0 with the list below.
+      - run: cargo build --features "c-abi stats profile hardening hardening-quarantine system-backing x-freelist x-transfer x-slab x-arena x-bitmap"
       - run: cargo test --no-default-features
 
   package:

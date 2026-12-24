@@ -3,7 +3,7 @@
 #
 # Variants: classical, x-freelist, x-transfer, x-slab, x-arena, x-bitmap,
 #           classical+stats (observability cost row).
-# Suites:   alloc_churn, multithread, procon, latency, rss, mixed, large, realloc, micro.
+# Suites:   alloc_churn, multithread, procon, latency, rss, mixed, large, realloc, micro, replay.
 # Full mode: YIMALLOC_BENCH_OPS=200000, YIMALLOC_MICRO_ITERS=5000000.
 # Quick:     --quick => YIMALLOC_BENCH_OPS=20000 (micro uses the same reduced count).
 #
@@ -48,7 +48,7 @@ VARIANTS=(
   "x-bitmap|--no-default-features --features x-bitmap"
   "classical+stats|--no-default-features --features stats"
 )
-SUITES=(alloc_churn multithread procon latency rss mixed large realloc micro)
+SUITES=(alloc_churn multithread procon latency rss mixed large realloc micro replay)
 
 export YIMALLOC_BENCH_OPS="$OPS"
 export YIMALLOC_MICRO_ITERS="$MICRO"

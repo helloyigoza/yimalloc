@@ -11,7 +11,7 @@
 //! * a bounded-memory soak that fails if repeated churn leaks pages/segments.
 
 use std::alloc::Layout;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Deterministic pattern: every byte is a function of its offset.
@@ -171,12 +171,25 @@ fn every_class_full_content_canary() {
 /// is deliberately generous (allocator caches are bounded by design) but tight
 /// enough to catch a per-operation leak of even one 64 KiB page every few
 /// hundred operations.
+///
+/// The churn amount is a fixed *operation count*, never a wall-clock deadline:
+/// a time-boxed loop only measures how loaded the machine is (the old 1.2 s
+/// window produced spurious `done > 100_000` failures at load average 30, e.g.
+/// 86_099 ops), while a fixed quota makes the work deterministic and lets a
+/// slow runner take as long as it needs. The elapsed-time assertion at the end
+/// is a pathological-hang guard, not a performance gate.
 #[test]
 fn soak_rss_stays_bounded_under_churn() {
     if !cfg!(target_os = "linux") {
         return;
     }
-    let stop = Arc::new(AtomicBool::new(false));
+    /// Total churn operations across all threads (the old time-boxed loop
+    /// reached ~86_000-500_000 in 1.2 s depending on machine load).
+    const OPS_TARGET: usize = 100_000;
+    /// Pathological-hang guard only: a healthy run is a few seconds even at
+    /// load average 30; 60 s means the allocator (or the runner) is stuck.
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
     let ops = Arc::new(AtomicUsize::new(0));
 
     // Warm up and record a baseline after caches have filled.
@@ -189,9 +202,9 @@ fn soak_rss_stays_bounded_under_churn() {
         yimalloc::current_rss_bytes().unwrap_or(0)
     };
 
+    let started = std::time::Instant::now();
     std::thread::scope(|s| {
         for t in 0..4usize {
-            let stop = stop.clone();
             let ops = ops.clone();
             s.spawn(move || {
                 let mut seed = 0x1234_5678u64 ^ ((t as u64) << 32);
@@ -201,7 +214,10 @@ fn soak_rss_stays_bounded_under_churn() {
                         .wrapping_add(1442695040888963407);
                     seed >> 33
                 };
-                while !stop.load(Ordering::Relaxed) {
+                // Fixed per-thread quota: `fetch_add` also counts the check
+                // itself, so the shared counter overshoots `OPS_TARGET` by at
+                // most one op per thread.
+                while ops.fetch_add(1, Ordering::Relaxed) < OPS_TARGET {
                     // Mix small, pooled-large and standalone-large churn.
                     let size = match next() % 8 {
                         0..=5 => 16 + (next() as usize % 1024),
@@ -215,16 +231,18 @@ fn soak_rss_stays_bounded_under_churn() {
                         // SAFETY: balanced free with the same layout.
                         unsafe { yimalloc::benchmark_dealloc(p, size, 16) };
                     }
-                    ops.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-        stop.store(true, Ordering::Relaxed);
     });
+    let elapsed = started.elapsed();
 
     let done = ops.load(Ordering::Relaxed);
-    assert!(done > 100_000, "soak did not run enough ops: {done}");
+    assert!(done >= OPS_TARGET, "soak did not run enough ops: {done}");
+    assert!(
+        elapsed < HANG_GUARD,
+        "soak ran {done} ops in {elapsed:?}, past the {HANG_GUARD:?} hang guard"
+    );
     // Let the exit guards drain the per-thread caches.
     std::thread::sleep(std::time::Duration::from_millis(50));
     let after = yimalloc::current_rss_bytes().unwrap_or(0);
