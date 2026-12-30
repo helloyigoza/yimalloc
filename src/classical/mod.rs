@@ -44,8 +44,10 @@ use crate::os;
 use crate::profiles::AllocPolicy;
 use crate::stats;
 use crate::sync::{ForkMutex, ForkMutexGuard};
+#[cfg(not(all(target_os = "windows", not(miri))))]
 use core::cell::UnsafeCell;
 use std::alloc::Layout;
+#[cfg(not(all(target_os = "windows", not(miri))))]
 use std::thread_local;
 
 mod api;
@@ -64,6 +66,8 @@ mod tcache;
 mod transfer;
 #[cfg(test)]
 mod unit_tests;
+#[cfg(all(target_os = "windows", not(miri)))]
+mod win_tls;
 
 #[allow(unused_imports)]
 use api::*;
@@ -106,6 +110,7 @@ macro_rules! define_profile_tc {
     ($mod_name:ident, $policy:ty) => {
         pub(crate) mod $mod_name {
             use super::*;
+            #[cfg(not(all(target_os = "windows", not(miri))))]
             use std::thread_local;
 
             // `const` (not `static`): referencing a `static` from the
@@ -126,6 +131,7 @@ macro_rules! define_profile_tc {
                 big_dealloc: os::big_dealloc_for::<$policy>,
             };
 
+            #[cfg(not(all(target_os = "windows", not(miri))))]
             mod exit_guard {
                 use core::cell::Cell;
                 use core::ptr::null_mut;
@@ -149,17 +155,36 @@ macro_rules! define_profile_tc {
                 }
             }
 
+            #[cfg(not(all(target_os = "windows", not(miri))))]
             thread_local! {
                 static TC: UnsafeCell<Tcache> = const {
                     UnsafeCell::new(Tcache::new(&PARAMS, &HOOKS, exit_guard::arm))
                 };
             }
 
+            #[cfg(all(target_os = "windows", not(miri)))]
+            static TC: win_tls::FlsTcacheSlot = win_tls::FlsTcacheSlot::new();
+
+            #[cfg(not(all(target_os = "windows", not(miri))))]
             fn cached_bytes() -> usize {
                 TC.try_with(cached_bytes_from_cell).unwrap_or(0)
             }
 
-            #[cfg(feature = "hardening-light")]
+            #[cfg(all(target_os = "windows", not(miri)))]
+            fn cached_bytes() -> usize {
+                let t = TC.get();
+                if t.is_null() {
+                    0
+                } else {
+                    // SAFETY: `t` is this thread's live `VirtualAlloc`-backed `Tcache`.
+                    cached_bytes_of(unsafe { &*t })
+                }
+            }
+
+            #[cfg(all(
+                feature = "hardening-light",
+                not(all(target_os = "windows", not(miri)))
+            ))]
             unsafe fn fork_rekey(old: usize, new: usize) {
                 let _ = TC.try_with(|cell| {
                     // SAFETY: single-threaded fork child; rekey own Tcache.
@@ -169,6 +194,19 @@ macro_rules! define_profile_tc {
                         unsafe { rekey_next_list(tc.spares[c], old, new) };
                     }
                 });
+            }
+
+            #[cfg(all(feature = "hardening-light", all(target_os = "windows", not(miri))))]
+            unsafe fn fork_rekey(old: usize, new: usize) {
+                let t = TC.get();
+                if t.is_null() {
+                    return;
+                }
+                let tc = unsafe { &mut *t };
+                for c in 0..SMALL_CLASSES {
+                    unsafe { rekey_next_list(tc.bins[c].head, old, new) };
+                    unsafe { rekey_next_list(tc.spares[c], old, new) };
+                }
             }
 
             fn hook_purge_central() -> usize {
@@ -201,10 +239,18 @@ macro_rules! define_profile_tc {
 
             /// Borrow the thread's `TC` pointer without referencing the TLS
             /// static outside this module (keeps local-exec TLS addressing).
+            #[cfg(not(all(target_os = "windows", not(miri))))]
             #[inline(always)]
             #[allow(dead_code)]
             pub(super) fn with_tc<R>(f: impl FnOnce(*mut Tcache) -> R) -> R {
                 TC.with(|cell| f(cell.get()))
+            }
+
+            #[cfg(all(target_os = "windows", not(miri)))]
+            #[inline(always)]
+            #[allow(dead_code)]
+            pub(super) fn with_tc<R>(f: impl FnOnce(*mut Tcache) -> R) -> R {
+                f(TC.get_or_init(&PARAMS, &HOOKS))
             }
 
             pub(crate) fn cached_bytes_impl() -> usize {
@@ -214,27 +260,47 @@ macro_rules! define_profile_tc {
             impl TcacheEngine for $policy {
                 #[inline(always)]
                 unsafe fn tcache_alloc_small(size: usize, c: usize) -> *mut u8 {
-                    // SAFETY: `TC.with` returns this thread's own `TC` cell.
-                    TC.with(|cell| unsafe { alloc_small_for(cell.get(), size, c) })
+                    // SAFETY: `with_tc` returns this thread's own `Tcache` (or null on Windows OOM).
+                    with_tc(|t| {
+                        if t.is_null() {
+                            core::ptr::null_mut()
+                        } else {
+                            unsafe { alloc_small_for(t, size, c) }
+                        }
+                    })
                 }
 
                 #[inline(always)]
                 unsafe fn tcache_dealloc_small(ptr: *mut u8, size: usize, c: usize) {
                     // SAFETY: as above; `ptr` contract forwarded.
-                    TC.with(|cell| unsafe { dealloc_small_for(cell.get(), ptr, size, c) })
+                    with_tc(|t| {
+                        if !t.is_null() {
+                            unsafe { dealloc_small_for(t, ptr, size, c) }
+                        }
+                    })
                 }
 
                 #[inline(always)]
                 fn tcache_large_pop(size: usize, align: usize) -> Option<*mut u8> {
-                    TC.with(|cell| {
-                        // SAFETY: this thread's own `Tcache`.
-                        unsafe { large_cache_pop_for(&mut *cell.get(), size, align) }
+                    with_tc(|t| {
+                        if t.is_null() {
+                            None
+                        } else {
+                            // SAFETY: this thread's own `Tcache`.
+                            unsafe { large_cache_pop_for(&mut *t, size, align) }
+                        }
                     })
                 }
 
                 #[inline(always)]
                 fn tcache_large_push(ptr: *mut u8, size: usize, align: usize) -> bool {
-                    TC.with(|cell| large_cache_push_for(cell.get(), size, align, ptr))
+                    with_tc(|t| {
+                        if t.is_null() {
+                            false
+                        } else {
+                            large_cache_push_for(t, size, align, ptr)
+                        }
+                    })
                 }
 
                 fn tcache_cached_bytes_current_thread() -> usize {
@@ -264,11 +330,11 @@ pub(crate) use arm::purge_current_thread_impl;
 pub(crate) use arm::trim_current_thread_impl;
 #[cfg(feature = "hardening-light")]
 pub(crate) use bits::hardening_alloc_bit;
-#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code, unused_imports))]
 pub(crate) use central::atfork_child;
-#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code, unused_imports))]
 pub(crate) use central::atfork_parent;
-#[cfg_attr(not(feature = "c-abi"), allow(dead_code))]
+#[cfg_attr(not(feature = "c-abi"), allow(dead_code, unused_imports))]
 pub(crate) use central::atfork_prepare;
 pub(crate) use central::lock;
 pub(crate) use central::purge_central;

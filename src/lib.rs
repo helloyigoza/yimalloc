@@ -27,6 +27,7 @@ pub mod buffer;
 pub mod cabi;
 pub mod class;
 pub mod classical;
+pub mod control;
 pub mod experimental;
 pub(crate) mod os;
 pub mod profile;
@@ -38,7 +39,13 @@ pub(crate) mod sync;
 mod allocator_api;
 
 pub use buffer::{
-    buffer_pool_stats, clear_buffer_pool, LocalBufPool, LocalPooledBuf, PoolStats, PooledBuf,
+    buffer_pool_stats, clear_buffer_pool, clear_buffer_pool_bytes, LocalBufPool, LocalPooledBuf,
+    PoolStats, PooledBuf,
+};
+pub use control::{
+    AdaptiveController, AllocatorController, BudgetPolicy, NoopController, PressureLevel,
+    PurgeReport, ReclaimOutcome, ScopedThreadTrim, ThreadBudget, ThreadTrimReport, TrimPolicy,
+    YimallocController,
 };
 pub use profile::{
     align_bucket, flush_profile_thread, heap_histogram, profile_enabled, reset_profile,
@@ -107,24 +114,37 @@ pub use stats::{
 ///
 /// Because live per-thread caches keep their contents, a single call while
 /// threads stay parked may return less than the process's total cached bytes.
-pub fn purge() -> usize {
+/// Release cached global memory back to the OS with a structured per-stage report.
+///
+/// [`purge()`] delegates to this function and returns [`PurgeReport::total_upper_bound`].
+pub fn purge_with_report() -> PurgeReport {
     #[cfg(feature = "profile")]
     crate::profile::note_purge_call();
     // Highest-level caches first: pages they release fall back into the `os`
     // warm pools, which the final stage advises/unmaps in this same call. The
     // reverse order would leave those pages resident until the next `purge()`.
-    let mut freed = crate::classical::purge_central_active();
+    let central_bytes = crate::classical::purge_central_active();
     // Stage 2 drains the global large-bin cache; stage 3 then advises the
     // granules it just returned to the warm pool, in this same call.
-    freed += active_purge_large_bins();
-    freed += crate::os::purge_warm_pools();
+    let large_bin_bytes = active_purge_large_bins();
+    let warm_pool_bytes = crate::os::purge_warm_pools();
     #[cfg(feature = "c-abi")]
-    {
-        freed += crate::cabi::purge_shards();
-    }
+    let cabi_map_bytes = crate::cabi::purge_shards();
+    #[cfg(not(feature = "c-abi"))]
+    let cabi_map_bytes = 0;
+    let report = PurgeReport {
+        central_bytes,
+        large_bin_bytes,
+        warm_pool_bytes,
+        cabi_map_bytes,
+    };
     #[cfg(feature = "profile")]
-    crate::profile::note_purge_bytes(freed);
-    freed
+    crate::profile::note_purge_bytes(report.total_upper_bound());
+    report
+}
+
+pub fn purge() -> usize {
+    purge_with_report().total_upper_bound()
 }
 
 /// Purge the calling thread's allocator cache and return the bytes released.

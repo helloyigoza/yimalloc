@@ -4,6 +4,40 @@ All notable changes to `yimalloc` are documented here. This project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- Modular `#![forbid(unsafe_code)]` manual controller API (`yimalloc::control`):
+  `AllocatorController`, `YimallocController`, `NoopController`, `TrimPolicy`
+  (with `BLOCKING_TASK`, `WORKER_STOP`, and `PARKING` presets), `PurgeReport`,
+  `ThreadTrimReport`, `ThreadBudget`, and RAII `ScopedThreadTrim` (drop- and
+  unwind-safe trimming).
+- Adaptive budget- and RSS-driven reclamation (`BudgetPolicy`, `PressureLevel`,
+  `ReclaimOutcome`, `AdaptiveController`) with zero-syscall fast path when
+  within budget (`maybe_trim_current_thread` for Tokio `on_thread_park`,
+  `reclaim_if_pressured` for periodic memory governors).
+- `yimalloc::purge_with_report() -> PurgeReport` for structured per-stage global
+  reclaim reporting (`purge()` now delegates to it).
+- `yimalloc::clear_buffer_pool_bytes() -> usize` (returns released `PooledBuf`
+  capacity; `clear_buffer_pool()` delegates to it).
+
+### Fixed
+- **Windows `#[global_allocator]` stack-overflow crash:** added Win32 FLS
+  backing (`src/classical/win_tls.rs` using `FlsAlloc` / `FlsGetValue` /
+  `FlsSetValue` + direct `VirtualAlloc`) for `Tcache` and `CURRENT_TC`,
+  eliminating the `std::thread_local!` (`os::Value`) `Box::new` infinite
+  recursion on `x86_64-pc-windows-gnu` (verified live under `wine64`).
+- Windows `src/os/windows/large/`: fixed submodule visibility (`pub(in super::super)`
+  and `super::super::small::`).
+- Windows large-bin memory safety: pooled allocations now always map
+  `bin_canonical_size(bin_idx)` and account `LARGE_BIN_TOTAL_BYTES` / per-bin
+  caps using the canonical bin size (preventing short-block reuse and counter
+  underflow); `try_shrink_standalone` now refuses partial `MEM_DECOMMIT` on
+  large-pool layouts so pooled blocks stay fully committed.
+- Silenced Windows-only unused-import and hardening dead-code warnings across
+  `src/classical/mod.rs`, `src/os/windows/large/bins.rs`, and
+  `src/os/windows/vm.rs`.
+
 ## [0.3.1] - 2026-12-24
 
 ### Added

@@ -40,6 +40,7 @@ pub use local::LocalPooledBuf;
 pub use local::MAX_LOCAL_BUFFERS;
 pub use pool::buffer_pool_stats;
 pub use pool::clear_buffer_pool;
+pub use pool::clear_buffer_pool_bytes;
 pub use pool::PoolStats;
 pub use pool::PooledBuf;
 pub use pool::MAX_POOLED_BUFFERS;

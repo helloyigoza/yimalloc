@@ -19,4 +19,11 @@ use bins::*;
 #[allow(unused_imports)]
 use huge::*;
 
-// Original public surface.
+#[cfg(test)]
+pub(super) use bins::{bin_canonical_size, canonical_large_size, large_bucket_index};
+#[cfg(test)]
+pub(super) use huge::check_large_bins;
+pub(super) use huge::{
+    big_alloc_for, big_alloc_zeroed_for, big_dealloc_for, big_realloc_for, maybe_decay_huge_cache,
+    purge_cached_va_on_oom, purge_huge_cache, purge_large_bins_for, try_big_realloc_in_place_for,
+};

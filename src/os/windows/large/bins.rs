@@ -34,6 +34,7 @@ pub(super) struct HugeSlot {
     pub(super) user: usize,
     pub(super) mapping: Mapping,
     pub(super) mapped: usize,
+    #[cfg_attr(feature = "hardening", allow(dead_code))]
     pub(super) stamp_ms: u64,
 }
 
@@ -55,7 +56,7 @@ pub(super) static HUGE_CACHE: ForkMutex<HugeCache> = ForkMutex::new(HugeCache {
 });
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) const fn canonical_large_size(size: usize) -> usize {
+pub(in super::super) const fn canonical_large_size(size: usize) -> usize {
     if size > 16384 && size <= 1024 * 1024 {
         let bits = usize::BITS - 1 - (size - 1).leading_zeros();
         let step = 1usize << (bits - 1);
@@ -65,7 +66,7 @@ pub(super) const fn canonical_large_size(size: usize) -> usize {
     }
 }
 
-pub(super) const fn bin_canonical_size(idx: usize) -> usize {
+pub(in super::super) const fn bin_canonical_size(idx: usize) -> usize {
     let b = 14 + idx / 2;
     let half = 1usize << (b - 1);
     if idx % 2 == 0 {
@@ -75,7 +76,7 @@ pub(super) const fn bin_canonical_size(idx: usize) -> usize {
     }
 }
 
-pub(super) fn large_bucket_index(size: usize) -> Option<usize> {
+pub(in super::super) fn large_bucket_index(size: usize) -> Option<usize> {
     if size <= 16384 || size > LARGE_POOL_MAX {
         return None;
     }
@@ -121,6 +122,11 @@ pub(super) fn take_standalone(user: *mut u8) -> Option<Mapping> {
 
 pub(super) fn try_shrink_standalone(ptr: *mut u8, old_layout: Layout, new_layout: Layout) -> bool {
     if cfg!(feature = "hardening") {
+        return false;
+    }
+    // Large-pool blocks stay fully committed at their canonical bin size;
+    // partial `MEM_DECOMMIT` would cause access violations on subsequent reuse.
+    if uses_large_pool(old_layout) || uses_large_pool(new_layout) {
         return false;
     }
     if old_layout.align() != new_layout.align() {
@@ -208,7 +214,8 @@ pub(super) unsafe fn unmap_standalone(ptr: *mut u8) {
     }
 }
 
-pub(super) fn pop_bin(bin_idx: usize, size: usize) -> *mut u8 {
+pub(super) fn pop_bin(bin_idx: usize) -> *mut u8 {
+    let canonical = bin_canonical_size(bin_idx);
     let mut bin = LARGE_BINS_ARR[bin_idx].0.lock();
     let head = bin.head;
     if head == 0 {
@@ -217,23 +224,28 @@ pub(super) fn pop_bin(bin_idx: usize, size: usize) -> *mut u8 {
     let next = unsafe { *(head as *const usize) };
     bin.head = next;
     bin.count -= 1;
-    LARGE_BIN_TOTAL_BYTES.fetch_sub(size, Ordering::Release);
+    LARGE_BIN_TOTAL_BYTES.fetch_sub(canonical, Ordering::Release);
     head as *mut u8
 }
 
-pub(super) fn try_push_bin<P: AllocPolicy>(ptr: *mut u8, size: usize, bin_idx: usize) -> bool {
-    if LARGE_BIN_TOTAL_BYTES.load(Ordering::Relaxed) + size
+pub(super) fn try_push_bin<P: AllocPolicy>(ptr: *mut u8, bin_idx: usize) -> bool {
+    let canonical = bin_canonical_size(bin_idx);
+    if LARGE_BIN_TOTAL_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(canonical)
         > <P as AllocPolicy>::LARGE_BIN_MAX_BYTES
     {
         return false;
     }
     let mut bin = LARGE_BINS_ARR[bin_idx].0.lock();
-    if (bin.count + 1) * size > <P as AllocPolicy>::LARGE_BIN_PER_BIN_BYTES {
+    if bin.count.saturating_add(1).saturating_mul(canonical)
+        > <P as AllocPolicy>::LARGE_BIN_PER_BIN_BYTES
+    {
         return false;
     }
     unsafe { *(ptr as *mut usize) = bin.head };
     bin.head = ptr as usize;
     bin.count += 1;
-    LARGE_BIN_TOTAL_BYTES.fetch_add(size, Ordering::Release);
+    LARGE_BIN_TOTAL_BYTES.fetch_add(canonical, Ordering::Release);
     true
 }

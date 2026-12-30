@@ -165,7 +165,7 @@ pub(super) unsafe fn protect_none(ptr: *mut u8, len: usize) -> bool {
     unsafe { VirtualProtect(ptr, len, PAGE_NOACCESS, &mut old) != 0 }
 }
 
-#[cfg_attr(not(feature = "hardening"), allow(dead_code))]
+#[allow(dead_code)]
 pub(super) unsafe fn protect_rw(ptr: *mut u8, len: usize) -> bool {
     let mut old = 0u32;
     // SAFETY: caller guarantees a reserved span covering `[ptr, ptr+len)`.

@@ -90,12 +90,42 @@ impl Tcache {
 }
 
 // Points at the calling thread's active tcache (whichever profile armed it).
-// Cleared on thread exit; `Cell<*mut Tcache>` has no destructor, so teardown
-// ordering never panics. Accessed only on cold paths and public purge/trim.
+// On Windows we use Win32 FLS instead of `std::thread_local!` to avoid
+// `os::Value` heap boxing recursion when installed as `#[global_allocator]`.
+#[cfg(not(all(target_os = "windows", not(miri))))]
 thread_local! {
     pub(super) static CURRENT_TC: core::cell::Cell<*mut Tcache> = const {
         core::cell::Cell::new(core::ptr::null_mut())
     };
+}
+
+#[cfg(all(target_os = "windows", not(miri)))]
+static CURRENT_TC: win_tls::FlsCurrent = win_tls::FlsCurrent::new();
+
+#[inline(always)]
+pub(super) fn get_current_tc() -> *mut Tcache {
+    #[cfg(not(all(target_os = "windows", not(miri))))]
+    {
+        CURRENT_TC
+            .try_with(|c| c.get())
+            .unwrap_or(core::ptr::null_mut())
+    }
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        CURRENT_TC.get()
+    }
+}
+
+#[inline(always)]
+pub(super) fn set_current_tc(ptr: *mut Tcache) {
+    #[cfg(not(all(target_os = "windows", not(miri))))]
+    {
+        let _ = CURRENT_TC.try_with(|cur| cur.set(ptr));
+    }
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        CURRENT_TC.set(ptr);
+    }
 }
 
 #[inline]
@@ -133,6 +163,7 @@ pub(super) fn cached_bytes_of(tc: &Tcache) -> usize {
 
 /// Panic-free per-cache snapshot used by `ProfileHooks::cached_bytes` and
 /// `<P as TcacheEngine>::tcache_cached_bytes_current_thread()`.
+#[cfg(not(all(target_os = "windows", not(miri))))]
 pub(super) fn cached_bytes_from_cell(cell: &UnsafeCell<Tcache>) -> usize {
     // SAFETY: reads the calling thread's own cache state only.
     cached_bytes_of(unsafe { &*cell.get() })

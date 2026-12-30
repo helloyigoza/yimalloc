@@ -357,16 +357,28 @@ pub fn buffer_pool_stats() -> PoolStats {
     .unwrap_or_default()
 }
 
-/// Drop every buffer retained by the calling thread's pool. Counters are
-/// preserved; other threads' pools are unaffected. No-op during TLS teardown.
-pub fn clear_buffer_pool() {
-    let _ = POOL.try_with(|cell| {
+/// Drop every buffer retained by the calling thread's pool and return the
+/// total capacity in bytes that was released. Counters are preserved; other
+/// threads' pools are unaffected. No-op (returns `0`) during TLS teardown.
+pub fn clear_buffer_pool_bytes() -> usize {
+    POOL.try_with(|cell| {
         if let Ok(mut st) = cell.try_borrow_mut() {
+            let released = st.retained_bytes;
             for i in 0..st.len {
                 st.slots[i] = None;
             }
             st.len = 0;
             st.retained_bytes = 0;
+            released
+        } else {
+            0
         }
-    });
+    })
+    .unwrap_or(0)
+}
+
+/// Drop every buffer retained by the calling thread's pool. Counters are
+/// preserved; other threads' pools are unaffected. No-op during TLS teardown.
+pub fn clear_buffer_pool() {
+    let _ = clear_buffer_pool_bytes();
 }

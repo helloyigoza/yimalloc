@@ -65,7 +65,7 @@ pub(super) unsafe fn try_arm(t: *mut Tcache, arm_exit_guard: fn(*mut Tcache) -> 
             tc.hooks_registered = true;
         }
         // Publish on this thread only (cold FRESH -> ARMED transition).
-        let _ = CURRENT_TC.try_with(|cur| cur.set(t));
+        set_current_tc(t);
     }
 }
 
@@ -183,31 +183,23 @@ pub(super) unsafe fn tcache_trim(t: *mut Tcache, max_bytes: usize) -> usize {
 /// Public-facing crate hooks for `lib.rs`.
 pub(crate) unsafe fn purge_current_thread_impl() -> usize {
     quar_flush_to_pages();
-    CURRENT_TC
-        .try_with(|c| {
-            let p = c.get();
-            if p.is_null() {
-                0
-            } else {
-                // SAFETY: `CURRENT_TC` is only set to this thread's live `Tcache`.
-                unsafe { tcache_purge(p) }
-            }
-        })
-        .unwrap_or(0)
+    let p = get_current_tc();
+    if p.is_null() {
+        0
+    } else {
+        // SAFETY: `get_current_tc()` is only set to this thread's live `Tcache`.
+        unsafe { tcache_purge(p) }
+    }
 }
 
 pub(crate) unsafe fn trim_current_thread_impl(max_bytes: usize) -> usize {
-    CURRENT_TC
-        .try_with(|c| {
-            let p = c.get();
-            if p.is_null() {
-                0
-            } else {
-                // SAFETY: as above; `Cell` access is re-entrancy safe.
-                unsafe { tcache_trim(p, max_bytes) }
-            }
-        })
-        .unwrap_or(0)
+    let p = get_current_tc();
+    if p.is_null() {
+        0
+    } else {
+        // SAFETY: as above.
+        unsafe { tcache_trim(p, max_bytes) }
+    }
 }
 
 /// Called by the exit guard: drain small & large caches and run uncached from now on.
@@ -247,9 +239,7 @@ pub(super) fn thread_exit(t: *mut Tcache) {
         }
     }
     // Clear `CURRENT_TC` only if it still points at the exiting cache.
-    let _ = CURRENT_TC.try_with(|cur| {
-        if cur.get() == t {
-            cur.set(core::ptr::null_mut());
-        }
-    });
+    if get_current_tc() == t {
+        set_current_tc(core::ptr::null_mut());
+    }
 }

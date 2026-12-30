@@ -44,7 +44,7 @@ pub(super) fn push_huge<P: AllocPolicy>(ptr: *mut u8, mapped: usize) -> bool {
     true
 }
 
-pub(super) fn maybe_decay_huge_cache<P: AllocPolicy>() {
+pub(in super::super) fn maybe_decay_huge_cache<P: AllocPolicy>() {
     #[cfg(feature = "hardening")]
     {
         let _ = core::marker::PhantomData::<P>;
@@ -77,15 +77,15 @@ pub(super) fn maybe_decay_huge_cache<P: AllocPolicy>() {
     }
 }
 
-pub(super) fn purge_huge_cache() -> usize {
+pub(in super::super) fn purge_huge_cache() -> usize {
     let mut victims = [Mapping::EMPTY; HUGE_CACHE_SLOTS];
     let mut bytes = 0usize;
     let n;
     {
         let mut cache = HUGE_CACHE.lock();
-        for i in 0..cache.len {
-            victims[i] = cache.slots[i].mapping;
-            bytes += cache.slots[i].mapped;
+        for (victim, slot) in victims.iter_mut().zip(cache.slots.iter()).take(cache.len) {
+            *victim = slot.mapping;
+            bytes += slot.mapped;
         }
         n = cache.len;
         cache.len = 0;
@@ -97,7 +97,7 @@ pub(super) fn purge_huge_cache() -> usize {
     bytes
 }
 
-pub(super) fn purge_large_bins_for<P: AllocPolicy>() -> usize {
+pub(in super::super) fn purge_large_bins_for<P: AllocPolicy>() -> usize {
     #[cfg(feature = "profile")]
     crate::profile::note_purge_large_bin_call();
     let _ = core::marker::PhantomData::<P>;
@@ -124,12 +124,12 @@ pub(super) fn purge_large_bins_for<P: AllocPolicy>() -> usize {
     freed
 }
 
-pub(super) unsafe fn big_alloc_for<P: AllocPolicy>(layout: Layout) -> *mut u8 {
+pub(in super::super) unsafe fn big_alloc_for<P: AllocPolicy>(layout: Layout) -> *mut u8 {
     #[cfg(feature = "profile")]
     crate::profile::note_big_alloc();
     if uses_large_pool(layout) {
         if let Some(bin_idx) = large_bucket_index(layout.size()) {
-            let hit = pop_bin(bin_idx, layout.size());
+            let hit = pop_bin(bin_idx);
             if !hit.is_null() {
                 #[cfg(feature = "profile")]
                 crate::profile::note_large_bin_hit();
@@ -137,6 +137,20 @@ pub(super) unsafe fn big_alloc_for<P: AllocPolicy>(layout: Layout) -> *mut u8 {
             }
             #[cfg(feature = "profile")]
             crate::profile::note_large_bin_miss();
+            // Always back pooled allocations at the bin's canonical size so a
+            // smaller block can never be popped for a larger request in the same bin.
+            let canonical_size = bin_canonical_size(bin_idx);
+            let Ok(mapped_layout) = Layout::from_size_align(canonical_size, layout.align()) else {
+                return null_mut();
+            };
+            let p = unsafe { map_standalone(mapped_layout) };
+            if !p.is_null() {
+                return p;
+            }
+            if purge_cached_va_on_oom() {
+                return unsafe { map_standalone(mapped_layout) };
+            }
+            return null_mut();
         }
         let p = unsafe { map_standalone(layout) };
         if !p.is_null() {
@@ -165,7 +179,7 @@ pub(super) unsafe fn big_alloc_for<P: AllocPolicy>(layout: Layout) -> *mut u8 {
     null_mut()
 }
 
-pub(super) unsafe fn big_alloc_zeroed_for<P: AllocPolicy>(
+pub(in super::super) unsafe fn big_alloc_zeroed_for<P: AllocPolicy>(
     layout: Layout,
     zero_len: usize,
 ) -> *mut u8 {
@@ -181,7 +195,7 @@ pub(super) unsafe fn big_alloc_zeroed_for<P: AllocPolicy>(
     p
 }
 
-pub(super) unsafe fn big_dealloc_for<P: AllocPolicy>(ptr: *mut u8, layout: Layout) {
+pub(in super::super) unsafe fn big_dealloc_for<P: AllocPolicy>(ptr: *mut u8, layout: Layout) {
     if ptr.is_null() {
         return;
     }
@@ -189,7 +203,7 @@ pub(super) unsafe fn big_dealloc_for<P: AllocPolicy>(ptr: *mut u8, layout: Layou
     crate::profile::note_big_dealloc();
     if uses_large_pool(layout) {
         if let Some(bin_idx) = large_bucket_index(layout.size()) {
-            if try_push_bin::<P>(ptr, layout.size(), bin_idx) {
+            if try_push_bin::<P>(ptr, bin_idx) {
                 return;
             }
         }
@@ -206,7 +220,7 @@ pub(super) unsafe fn big_dealloc_for<P: AllocPolicy>(ptr: *mut u8, layout: Layou
     unsafe { unmap_standalone(ptr) };
 }
 
-pub(super) unsafe fn big_realloc_for<P: AllocPolicy>(
+pub(in super::super) unsafe fn big_realloc_for<P: AllocPolicy>(
     ptr: *mut u8,
     old_layout: Layout,
     new_layout: Layout,
@@ -227,7 +241,7 @@ pub(super) unsafe fn big_realloc_for<P: AllocPolicy>(
     new_ptr
 }
 
-pub(super) unsafe fn try_big_realloc_in_place_for<P: AllocPolicy>(
+pub(in super::super) unsafe fn try_big_realloc_in_place_for<P: AllocPolicy>(
     ptr: *mut u8,
     old_layout: Layout,
     new_layout: Layout,
@@ -239,10 +253,11 @@ pub(super) unsafe fn try_big_realloc_in_place_for<P: AllocPolicy>(
     try_shrink_standalone(ptr, old_layout, new_layout)
 }
 
-pub(super) fn purge_cached_va_on_oom() -> bool {
+pub(in super::super) fn purge_cached_va_on_oom() -> bool {
     let bins = purge_large_bins_for::<crate::Yimalloc>();
     let huge = purge_huge_cache();
-    let small = super::small::purge_warm_small() + super::small::purge_empty_small_segments();
+    let small =
+        super::super::small::purge_warm_small() + super::super::small::purge_empty_small_segments();
     bins + huge + small > 0
 }
 
@@ -269,7 +284,7 @@ pub(super) fn unlock_fork_child() {
 }
 
 #[cfg(test)]
-pub(super) fn check_large_bins() {
+pub(in super::super) fn check_large_bins() {
     for (idx, slot) in LARGE_BINS_ARR.iter().enumerate() {
         let bin = slot.0.lock();
         let mut n = 0usize;
